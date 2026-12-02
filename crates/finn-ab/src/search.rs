@@ -62,6 +62,7 @@ pub struct TacticalSearcher {
     excluded_moves: [Move; MAX_PLY + 4],
     root_priors: Vec<(Move, f32)>,
     root_parent_hash: Option<u64>,
+    root_history_hashes: Vec<u64>,
     nodes: u64,
     node_limit: u64,
     aborted: bool,
@@ -96,6 +97,7 @@ impl TacticalSearcher {
             excluded_moves: [Move::NONE; MAX_PLY + 4],
             root_priors: Vec::new(),
             root_parent_hash: None,
+            root_history_hashes: Vec::new(),
             nodes: 0,
             node_limit: u64::MAX,
             aborted: false,
@@ -293,6 +295,159 @@ impl TacticalSearcher {
         }
     }
 
+    /// Continuous iterative-deepening root search sharing the transposition table across depths,
+    /// invoking `on_depth` after every completed iteration until `max_depth`, forced mate, or `stop`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn iterative_deepen_root<F>(
+        &mut self,
+        pos: &Position,
+        history_hashes: &[u64],
+        start_depth: u8,
+        max_depth: u8,
+        stop: &AtomicBool,
+        priors: &[(Move, f32)],
+        mut on_depth: F,
+    ) -> TacticalProbe
+    where
+        F: FnMut(&TacticalProbe),
+    {
+        let mut board = *pos;
+        self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.excluded_moves = [Move::NONE; MAX_PLY + 4];
+        self.static_evals = [EVAL_NONE; MAX_PLY + 4];
+        self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
+        self.move_to = [0; MAX_PLY + 4];
+        self.decay_history();
+
+        self.root_priors.clear();
+        self.root_priors.extend_from_slice(priors);
+        self.root_parent_hash = None;
+        self.root_history_hashes.clear();
+        self.root_history_hashes.extend_from_slice(history_hashes);
+
+        self.nodes = 0;
+        self.node_limit = u64::MAX;
+        self.aborted = false;
+        self.root_best_move = Move::NONE;
+        self.path_hashes[0] = board.hash;
+        self.path_floor[0] = 0;
+
+        let mut root_moves = MoveList::new();
+        board.generate_legal_moves(&mut root_moves);
+        if root_moves.is_empty() {
+            self.root_history_hashes.clear();
+            let is_mate = board.in_check();
+            return TacticalProbe {
+                score_cp: if is_mate { -MATE_SCORE } else { 0 },
+                best_move: Move::NONE,
+                depth: 0,
+                bound: ProbeBound::Exact,
+                nodes: 1,
+                is_mate,
+                mate_plies: 0,
+            };
+        }
+
+        self.acc_stack[0].refresh(&board, &self.weights);
+
+        let min_d = start_depth.max(1);
+        let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
+        let mut best_score = 0i32;
+        let mut best_move = root_moves.as_slice()[0];
+        let mut completed_depth = 0u8;
+
+        for cur_depth in min_d..=target_depth {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            self.root_best_move = Move::NONE;
+
+            let (mut alpha, mut beta) =
+                if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
+                    let w = 35;
+                    ((best_score - w).max(-MATE_SCORE), (best_score + w).min(MATE_SCORE))
+                } else {
+                    (-MATE_SCORE, MATE_SCORE)
+                };
+
+            let mut window = 35i32;
+            let mut iter_score;
+            loop {
+                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, stop);
+                if self.aborted {
+                    break;
+                }
+                if iter_score <= alpha {
+                    alpha = if window >= 800 {
+                        -MATE_SCORE
+                    } else {
+                        (iter_score - window).max(-MATE_SCORE)
+                    };
+                    window = window.saturating_mul(2);
+                } else if iter_score >= beta {
+                    beta = if window >= 800 {
+                        MATE_SCORE
+                    } else {
+                        (iter_score + window).min(MATE_SCORE)
+                    };
+                    window = window.saturating_mul(2);
+                } else {
+                    break;
+                }
+            }
+
+            if self.aborted {
+                break;
+            }
+
+            best_score = iter_score;
+            if self.root_best_move != Move::NONE {
+                best_move = self.root_best_move;
+            }
+            completed_depth = cur_depth;
+
+            let is_mate = best_score.abs() >= MATE_THRESHOLD;
+            let mate_plies = if is_mate {
+                let p = (MATE_SCORE - best_score.abs()) as i16;
+                if best_score > 0 { p } else { -p }
+            } else {
+                0
+            };
+            let iter_probe = TacticalProbe {
+                score_cp: best_score,
+                best_move,
+                depth: completed_depth,
+                bound: ProbeBound::Exact,
+                nodes: self.nodes,
+                is_mate,
+                mate_plies,
+            };
+            on_depth(&iter_probe);
+
+            if is_mate && (MATE_SCORE - best_score.abs()) <= cur_depth as i32 {
+                break;
+            }
+        }
+
+        self.root_history_hashes.clear();
+        let is_mate = best_score.abs() >= MATE_THRESHOLD;
+        let mate_plies = if is_mate {
+            let p = (MATE_SCORE - best_score.abs()) as i16;
+            if best_score > 0 { p } else { -p }
+        } else {
+            0
+        };
+        TacticalProbe {
+            score_cp: best_score,
+            best_move,
+            depth: completed_depth,
+            bound: ProbeBound::Exact,
+            nodes: self.nodes,
+            is_mate,
+            mate_plies,
+        }
+    }
+
     /// Evaluates each legal root candidate move from `pos` and returns scores from `pos`'s
     /// side-to-move perspective (with `best_move` holding the opponent's best refutation).
     pub fn verify_root_candidates(
@@ -463,7 +618,15 @@ impl TacticalSearcher {
                 return true;
             }
         }
-        (ply & 1) == 1 && floor == 0 && self.root_parent_hash == Some(hash)
+        if floor == 0 {
+            if (ply & 1) == 1 && self.root_parent_hash == Some(hash) {
+                return true;
+            }
+            if !self.root_history_hashes.is_empty() && self.root_history_hashes.contains(&hash) {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]

@@ -135,6 +135,13 @@ struct PendingLeaf {
     qs_cp: i32,
 }
 
+#[derive(Clone, Copy)]
+struct RootAbState {
+    best_move: Move,
+    score_cp: i32,
+    depth: u8,
+}
+
 struct BoundedAbQueue {
     inner: Mutex<VecDeque<ProbeJob>>,
     cv: Condvar,
@@ -431,17 +438,29 @@ impl HybridEngine {
         );
 
         // Immediate root CPU AB tactical probe clamps mate-in-1/2 and seeds AB best move.
-        let (root_proved, root_ab_best) = self.run_initial_root_probe(
+        let (root_proved, init_ab_best, init_ab_cp, init_ab_depth) = self.run_initial_root_probe(
             root_id,
             root_pos,
             root_gpu_q,
             &stop,
             &stats,
         );
+        let root_ab_state = Mutex::new(RootAbState {
+            best_move: init_ab_best,
+            score_cp: init_ab_cp,
+            depth: init_ab_depth,
+        });
+        let rev_history_hashes = reversible_history_hashes(&root_history);
 
         if !root_proved && !stop.load(Ordering::Relaxed) {
             let gpu_threads = self.config.gpu_threads.max(1);
             let cpu_threads = self.config.cpu_threads;
+            let root_ab_threads = if cpu_threads >= 2 {
+                (cpu_threads / 2).clamp(1, 8)
+            } else {
+                0
+            };
+            let leaf_ab_threads = cpu_threads.saturating_sub(root_ab_threads);
 
             thread::scope(|scope| {
                 for tid in 0..gpu_threads {
@@ -483,7 +502,44 @@ impl HybridEngine {
                     });
                 }
 
-                for _ in 0..cpu_threads {
+                for r_idx in 0..root_ab_threads {
+                    let mcgs = &self.mcgs;
+                    let config = &self.config;
+                    let nnue = Arc::clone(&self.nnue);
+                    let tt = Arc::clone(&self.tt);
+                    let ab_q = &ab_queue;
+                    let stats_ref = &stats;
+                    let local_stop_ref = &local_stop;
+                    let ext_stop = Arc::clone(&stop);
+                    let root_state_ref = &root_ab_state;
+                    let hist_hashes_ref = &rev_history_hashes;
+                    let start_d = init_ab_depth
+                        .saturating_add(1)
+                        .saturating_add((r_idx as u8) % 3)
+                        .max(4);
+
+                    scope.spawn(move || {
+                        cpu_root_ab_worker(
+                            r_idx == 0,
+                            start_d,
+                            root_id,
+                            root_pos,
+                            hist_hashes_ref,
+                            root_gpu_q,
+                            config,
+                            mcgs,
+                            nnue,
+                            tt,
+                            ab_q,
+                            root_state_ref,
+                            stats_ref,
+                            local_stop_ref,
+                            &ext_stop,
+                        );
+                    });
+                }
+
+                for _ in 0..leaf_ab_threads {
                     let mcgs = &self.mcgs;
                     let config = &self.config;
                     let nnue = Arc::clone(&self.nnue);
@@ -537,7 +593,7 @@ impl HybridEngine {
                             last_flip_at_ms = elapsed_ms.max(1);
                         }
                         last_best_move = Some(choice.mv);
-                        if cpu_threads > 0 {
+                        if leaf_ab_threads > 0 {
                             let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
                             enqueue_single_root_move_probe(
                                 &self.mcgs,
@@ -556,7 +612,7 @@ impl HybridEngine {
                         last_disagree_at_ms = elapsed_ms.max(1);
                     }
 
-                    if cpu_threads > 0 {
+                    if leaf_ab_threads > 0 {
                         let delta_root_visits = self
                             .mcgs
                             .arena()
@@ -593,9 +649,13 @@ impl HybridEngine {
                     let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
                     let ext_hit = stop.load(Ordering::Relaxed);
 
+                    let cur_ab_depth = root_ab_state
+                        .lock()
+                        .map(|s| s.depth as u32)
+                        .unwrap_or(0);
                     let depth_hit = limits.max_depth.is_some_and(|max_d| {
                         let sel = stats.seldepth.load(Ordering::Relaxed);
-                        compute_nominal_depth(cur_nodes, 0, sel) >= max_d
+                        compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth) >= max_d
                     });
 
                     let mut soft_stop_hit = false;
@@ -654,7 +714,7 @@ impl HybridEngine {
                     }
 
                     let sel = stats.seldepth.load(Ordering::Relaxed);
-                    let approx_d = compute_nominal_depth(cur_nodes, 0, sel);
+                    let approx_d = compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth);
                     if last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
                         || approx_d > last_reported_depth
                     {
@@ -662,6 +722,7 @@ impl HybridEngine {
                             root_id,
                             root_pos,
                             &root_history,
+                            cur_ab_depth,
                             &stats,
                             start,
                         );
@@ -687,6 +748,15 @@ impl HybridEngine {
             });
         }
 
+        let final_ab = root_ab_state
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(RootAbState {
+                best_move: init_ab_best,
+                score_cp: init_ab_cp,
+                depth: init_ab_depth,
+            });
+
         if self.config.cpu_threads > 0
             && !self.mcgs.arena().node(root_id).bound_kind().is_proved()
             && !stop.load(Ordering::Relaxed)
@@ -695,7 +765,8 @@ impl HybridEngine {
                 root_id,
                 root_pos,
                 &root_history,
-                root_ab_best,
+                final_ab.best_move,
+                final_ab.depth,
                 limits,
                 &stats,
             );
@@ -712,7 +783,14 @@ impl HybridEngine {
             eprintln!("finn disagree_log flush failed: {err}");
         }
 
-        let final_info = self.build_search_info(root_id, root_pos, &root_history, &stats, start);
+        let final_info = self.build_search_info(
+            root_id,
+            root_pos,
+            &root_history,
+            final_ab.depth as u32,
+            &stats,
+            start,
+        );
         on_info(&final_info);
 
         let best_move = self
@@ -838,14 +916,14 @@ impl HybridEngine {
         root_gpu_q: f32,
         stop: &AtomicBool,
         stats: &AtomicStats,
-    ) -> (bool, Move) {
+    ) -> (bool, Move, i32, u8) {
         if self.mcgs.arena().node(root_id).bound_kind().is_proved()
             && self
                 .mcgs
                 .select_best_move(root_id)
                 .is_some_and(|c| c.bound_kind.is_proved())
         {
-            return (true, Move::NONE);
+            return (true, Move::NONE, 0, 0);
         }
 
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
@@ -866,7 +944,7 @@ impl HybridEngine {
         stats.ab_probes.fetch_add(1, Ordering::Relaxed);
 
         if probe.depth == 0 && !probe.is_mate {
-            return (false, Move::NONE);
+            return (false, Move::NONE, 0, 0);
         }
 
         let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
@@ -883,7 +961,7 @@ impl HybridEngine {
         if probe.is_mate {
             apply_mate_clamp(&self.mcgs, root_id, root_pos, &[], &probe);
             stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
-            return (true, probe.best_move);
+            return (true, probe.best_move, probe.score_cp, probe.depth);
         }
 
         let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
@@ -913,18 +991,20 @@ impl HybridEngine {
             );
         }
 
-        (false, probe.best_move)
+        (false, probe.best_move, probe.score_cp, probe.depth)
     }
 
     /// Iteratively verifies `root_ab_best` and the currently selected root move via shallow
     /// Threat-NNUE alpha-beta before final move commit, guaranteeing no unverified blunder can
     /// sneak past already-clamped high-visit candidates.
+    #[allow(clippy::too_many_arguments)]
     fn verify_final_root_candidates(
         &self,
         root_id: NodeId,
         root_pos: &Position,
         root_history: &[Position],
         root_ab_best: Move,
+        root_ab_depth: u8,
         limits: SearchLimits,
         stats: &AtomicStats,
     ) {
@@ -940,7 +1020,7 @@ impl HybridEngine {
             Some(ms) if ms < 80 => 12u64,
             _ => 25u64,
         };
-        let verify_depth = self.config.ab_probe_depth.min(5);
+        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(5, 7);
         let stop_flag = AtomicBool::new(false);
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
         let mut verified_this_pass: Vec<Move> = Vec::with_capacity(32);
@@ -1126,6 +1206,7 @@ impl HybridEngine {
         root_id: NodeId,
         root_pos: &Position,
         root_history: &[Position],
+        ab_depth: u32,
         stats: &AtomicStats,
         start: Instant,
     ) -> SearchInfo {
@@ -1175,11 +1256,12 @@ impl HybridEngine {
         let seldepth = snapshot
             .seldepth
             .max(pv.len() as u32)
+            .max(ab_depth)
             .max(bound_ply.unsigned_abs() as u32);
         let depth = if bound_kind.is_proved() {
             (bound_ply.unsigned_abs() as u32).max(1)
         } else {
-            compute_nominal_depth(snapshot.nodes, pv.len(), seldepth)
+            compute_nominal_depth(snapshot.nodes, pv.len(), seldepth).max(ab_depth)
         };
         let nps = snapshot.nodes.saturating_mul(1000) / elapsed_ms.max(1);
 
@@ -2067,6 +2149,213 @@ fn unwind_in_flight(mcgs: &McgsSearch, path: &[PathStep]) {
         child.in_flight.fetch_sub(1, Ordering::Relaxed);
         edge.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_root_ab_worker(
+    is_primary: bool,
+    start_depth: u8,
+    root_id: NodeId,
+    root_pos: &Position,
+    history_hashes: &[u64],
+    root_gpu_q: f32,
+    config: &HybridConfig,
+    mcgs: &McgsSearch,
+    nnue: Arc<NnueWeights>,
+    tt: Arc<TranspositionTable>,
+    ab_queue: &BoundedAbQueue,
+    root_ab_state: &Mutex<RootAbState>,
+    stats: &AtomicStats,
+    local_stop: &AtomicBool,
+    external_stop: &AtomicBool,
+) {
+    if is_stopped(local_stop, external_stop) {
+        return;
+    }
+
+    let arena = mcgs.arena();
+    let root_node = arena.node(root_id);
+    let priors: Vec<(Move, f32)> = if root_node.is_expanded() {
+        arena
+            .edges(root_node)
+            .iter()
+            .map(|e| (e.mv, e.prior()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut searcher = TacticalSearcher::new(nnue, tt);
+    let mut prev_best = root_ab_state
+        .lock()
+        .map(|s| s.best_move)
+        .unwrap_or(Move::NONE);
+    let mut probed_supersede: Vec<(NodeId, u8)> = Vec::new();
+
+    searcher.iterative_deepen_root(
+        root_pos,
+        history_hashes,
+        start_depth,
+        40,
+        local_stop,
+        &priors,
+        |probe| {
+            if is_stopped(local_stop, external_stop) {
+                return;
+            }
+            stats.ab_probes.fetch_add(1, Ordering::Relaxed);
+
+            let mut updated_deepest = false;
+            if let Ok(mut guard) = root_ab_state.lock()
+                && (probe.depth > guard.depth
+                    || (probe.depth == guard.depth && is_primary)
+                    || probe.is_mate)
+            {
+                guard.best_move = probe.best_move;
+                guard.score_cp = probe.score_cp;
+                guard.depth = probe.depth;
+                updated_deepest = true;
+            }
+
+            if probe.is_mate {
+                apply_mate_clamp(mcgs, root_id, root_pos, &[], probe);
+                stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+                local_stop.store(true, Ordering::Release);
+                ab_queue.notify_all();
+                return;
+            }
+
+            if !updated_deepest || probe.best_move == Move::NONE {
+                return;
+            }
+
+            let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
+            let disagree = (root_gpu_q - ab_q).abs() >= config.disagree_tau;
+            let boost = if probe.depth >= 10 && disagree {
+                0.55
+            } else if probe.depth >= 8 {
+                0.42
+            } else {
+                0.32
+            };
+
+            if probe.score_cp.abs() >= 150 || disagree {
+                let (lo_bp, hi_bp) = clamp_bounds_from_probe(probe);
+                mcgs.apply_hard_clamp(
+                    root_id,
+                    BoundKind::HardClamp,
+                    0,
+                    lo_bp,
+                    hi_bp,
+                    clamp_cp_i16(probe.score_cp),
+                    Some(probe.best_move),
+                    boost,
+                );
+            } else {
+                mcgs.apply_hard_clamp(
+                    root_id,
+                    BoundKind::None,
+                    0,
+                    -10_000,
+                    10_000,
+                    clamp_cp_i16(probe.score_cp),
+                    Some(probe.best_move),
+                    boost,
+                );
+            }
+
+            // Re-probe any superseded best move so stale clamps from shallower depths refresh.
+            if prev_best != Move::NONE && prev_best != probe.best_move {
+                enqueue_single_root_move_probe(
+                    mcgs,
+                    root_id,
+                    root_pos,
+                    prev_best,
+                    probe.depth.min(WATCHDOG_MAX_DEPTH),
+                    ab_queue,
+                    &mut probed_supersede,
+                );
+            }
+
+            // Anchor the deepest AB best move's child node so select_best_move has an
+            // up-to-date tactical rescue baseline at deep horizons.
+            if probe.depth >= 7
+                && root_node.is_expanded()
+                && let Some(edge_idx) = arena
+                    .edges(root_node)
+                    .iter()
+                    .position(|e| e.mv == probe.best_move)
+            {
+                let edge = &arena.edges(root_node)[edge_idx];
+                let mut child_pos = *root_pos;
+                child_pos.make_move(probe.best_move);
+                let child_id = {
+                    let linked = edge.child_id();
+                    if !linked.is_none() {
+                        Some(linked)
+                    } else if let Some((created, _)) = arena.get_or_create_node(child_pos.hash) {
+                        match edge.child.compare_exchange(
+                            NodeId::NONE.0,
+                            created.0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => Some(created),
+                            Err(actual) => Some(NodeId(actual)),
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cid) = child_id
+                    && !arena.node(cid).bound_kind().is_proved()
+                {
+                    let child_probe = TacticalProbe {
+                        score_cp: -probe.score_cp,
+                        best_move: Move::NONE,
+                        depth: probe.depth.saturating_sub(1),
+                        bound: ProbeBound::Exact,
+                        nodes: probe.nodes,
+                        is_mate: false,
+                        mate_plies: 0,
+                    };
+                    let (c_lo, c_hi) = clamp_bounds_from_probe(&child_probe);
+                    mcgs.apply_hard_clamp(
+                        cid,
+                        BoundKind::HardClamp,
+                        0,
+                        c_lo,
+                        c_hi,
+                        clamp_cp_i16(child_probe.score_cp),
+                        None,
+                        0.0,
+                    );
+                    let path = [PathStep {
+                        parent: root_id,
+                        edge_idx: edge_idx as u32,
+                        child: cid,
+                        pos_hash: child_pos.hash,
+                    }];
+                    mcgs.propagate_path_bounds(&path);
+                    stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            prev_best = probe.best_move;
+        },
+    );
+}
+
+fn reversible_history_hashes(history: &[Position]) -> Vec<u64> {
+    if history.len() <= 1 {
+        return Vec::new();
+    }
+    let last_idx = history.len() - 1;
+    let mut start = last_idx;
+    while start > 0 && history[start].halfmove > 0 {
+        start -= 1;
+    }
+    history[start..last_idx].iter().map(|p| p.hash).collect()
 }
 
 fn normalize_history(root_pos: &Position, history: &[Position]) -> Vec<Position> {
