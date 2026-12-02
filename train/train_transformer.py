@@ -320,6 +320,7 @@ def train_stage1(
     compile_model: bool = False,
     zero_history_init: bool = False,
     symmetric_stm: bool = False,
+    ema_decay: float = 0.0,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
@@ -335,7 +336,12 @@ def train_stage1(
     model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
     if resume_ckpt is not None and resume_ckpt.is_file():
         ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
-        state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        if isinstance(ckpt, dict) and "ema_model" in ckpt:
+            state = ckpt["ema_model"]
+        elif isinstance(ckpt, dict) and "model" in ckpt:
+            state = ckpt["model"]
+        else:
+            state = ckpt
         model.load_state_dict(state)
     if zero_history_init:
         with torch.no_grad():
@@ -343,6 +349,13 @@ def train_stage1(
     if symmetric_stm:
         with torch.no_grad():
             model.input_proj.weight[:, 108].zero_()
+
+    use_ema = 0.0 < ema_decay < 1.0
+    ema_state: dict[str, torch.Tensor] | None = (
+        {k: v.detach().float().clone() for k, v in model.state_dict().items()}
+        if use_ema
+        else None
+    )
 
     optimizer = MuonAdamW.from_model(
         model,
@@ -432,7 +445,10 @@ def train_stage1(
             batch = make_synthetic_batch(batch_size, seed=seed + step, device=device)
         else:
             assert dataset is not None and perm is not None
-            if cursor >= n_samples:
+            exhausted = cursor >= n_samples or (
+                n_samples >= batch_size and cursor + batch_size > n_samples
+            )
+            if exhausted:
                 if base_shards:
                     _load_next_window()
                     assert dataset is not None and perm is not None
@@ -475,6 +491,17 @@ def train_stage1(
         if symmetric_stm:
             with torch.no_grad():
                 model.input_proj.weight[:, 108].zero_()
+        if ema_state is not None:
+            eff_decay = min(ema_decay, (1.0 + step) / (10.0 + step))
+            alpha = 1.0 - eff_decay
+            with torch.no_grad():
+                for k, v in model.state_dict().items():
+                    if v.is_floating_point():
+                        ema_state[k].lerp_(v.detach().float(), alpha)
+                    else:
+                        ema_state[k].copy_(v.detach())
+                if symmetric_stm and "input_proj.weight" in ema_state:
+                    ema_state["input_proj.weight"][:, 108].zero_()
 
         with torch.no_grad():
             pred_top1 = out_t2.policy_logits.argmax(dim=-1)
@@ -499,7 +526,10 @@ def train_stage1(
         if save_every > 0 and save_ckpt is not None and (step + 1) % save_every == 0 and (step + 1) < steps:
             save_ckpt.parent.mkdir(parents=True, exist_ok=True)
             tmp_ckpt = save_ckpt.with_suffix(".pt.tmp")
-            torch.save({"model": model.state_dict(), "step": step + 1}, tmp_ckpt)
+            payload: dict[str, object] = {"model": model.state_dict(), "step": step + 1}
+            if ema_state is not None:
+                payload["ema_model"] = ema_state
+            torch.save(payload, tmp_ckpt)
             tmp_ckpt.replace(save_ckpt)
 
     summary = {
@@ -516,9 +546,14 @@ def train_stage1(
 
     if save_ckpt is not None:
         save_ckpt.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"model": model.state_dict(), "step": steps}, save_ckpt)
+        final_payload: dict[str, object] = {"model": model.state_dict(), "step": steps}
+        if ema_state is not None:
+            final_payload["ema_model"] = ema_state
+        torch.save(final_payload, save_ckpt)
 
     if output_finn is not None:
+        if ema_state is not None:
+            model.load_state_dict(ema_state)
         model.eval()
         export_info = export_finn_weights(model, output_finn, quant_mode=quant_mode)
         summary["exported_bytes"] = float(export_info["bytes"])
@@ -556,6 +591,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Keep input_proj channel 108 (is_black) zeroed for White/Black perspective symmetry",
     )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="Exponential moving average decay for exported weights (0=disabled, e.g. 0.999)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -586,6 +627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         compile_model=args.compile,
         zero_history_init=args.zero_history_init,
         symmetric_stm=args.symmetric_stm,
+        ema_decay=args.ema_decay,
         seed=args.seed,
     )
     print(

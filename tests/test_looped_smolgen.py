@@ -226,3 +226,27 @@ def test_co_train_upweights_ab_refutations_and_emits_nnue_targets(tmp_path: Path
         qat_start_step=1,
     )
     assert math.isfinite(stage1_stats["final_loss"])
+
+
+def test_train_stage1_ema_and_symmetric_stm(tmp_path: Path) -> None:
+    ckpt_path = tmp_path / "micro_ema.pt"
+    finn_path = tmp_path / "micro_ema.finn"
+    stats = train_stage1(
+        LoopedSmolgenConfig.micro(),
+        smoke=True,
+        steps=4,
+        batch_size=4,
+        symmetric_stm=True,
+        ema_decay=0.95,
+        save_ckpt=ckpt_path,
+        output_finn=finn_path,
+        quant_mode="fp16",
+    )
+    assert math.isfinite(stats["final_loss"])
+    assert finn_path.is_file() and finn_path.stat().st_size > 64
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert "model" in ckpt and "ema_model" in ckpt
+    assert float(ckpt["model"]["input_proj.weight"][:, 108].abs().max()) == 0.0
+    assert float(ckpt["ema_model"]["input_proj.weight"][:, 108].abs().max()) == 0.0
+

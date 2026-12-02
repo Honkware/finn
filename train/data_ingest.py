@@ -977,6 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_v6.add_argument("--max-positions", type=int, default=200_000)
     p_v6.add_argument("--shard-size", type=int, default=50_000)
     p_v6.add_argument("--stride", type=int, default=2)
+    p_v6.add_argument("--result-blend", type=float, default=0.5)
     p_v6.add_argument("--sparse-top-k", type=int, default=32)
     p_v6.add_argument("--workers", type=int, default=1)
 
@@ -996,6 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_positions=args.max_positions,
             shard_size=args.shard_size,
             stride=args.stride,
+            result_blend=args.result_blend,
             sparse_top_k=args.sparse_top_k,
             workers=args.workers,
         )
