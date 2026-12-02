@@ -110,6 +110,7 @@ __global__ void finn_mha_64x64_kernel(
     extern __shared__ __half smem[];
     __half* s_k = smem;
     __half* s_v = smem + kBoardSquares * d_head;
+    __shared__ float s_w[4][kBoardSquares];
 
     const int head = blockIdx.x;
     const int b = blockIdx.y;
@@ -148,10 +149,12 @@ __global__ void finn_mha_64x64_kernel(
 
         float dot0 = 0.0f;
         float dot1 = 0.0f;
+        const __half* k0_ptr = s_k + k0 * d_head;
+        const __half* k1_ptr = s_k + k1 * d_head;
         for (int d = 0; d < d_head; ++d) {
             const float qv = __half2float(q_ptr[d]);
-            dot0 += qv * __half2float(s_k[k0 * d_head + d]);
-            dot1 += qv * __half2float(s_k[k1 * d_head + d]);
+            dot0 += qv * __half2float(k0_ptr[d]);
+            dot1 += qv * __half2float(k1_ptr[d]);
         }
 
         const float s0 = dot0 * scale + bias_bh[q * kBoardSquares + k0];
@@ -161,19 +164,21 @@ __global__ void finn_mha_64x64_kernel(
         const float p0 = __expf(s0 - row_max);
         const float p1 = __expf(s1 - row_max);
         const float inv_sum = 1.0f / warp_reduce_sum(p0 + p1);
-        const float w0 = p0 * inv_sum;
-        const float w1 = p1 * inv_sum;
+        s_w[warp][k0] = p0 * inv_sum;
+        s_w[warp][k1] = p1 * inv_sum;
+        __syncwarp();
 
         __half* out_row =
             out + (static_cast<size_t>(b) * kBoardSquares + q) * d_model + head * d_head;
-        for (int d = 0; d < d_head; ++d) {
-            const float v_part =
-                w0 * __half2float(s_v[k0 * d_head + d]) + w1 * __half2float(s_v[k1 * d_head + d]);
-            const float v_sum = warp_reduce_sum(v_part);
-            if (lane == 0) {
-                out_row[d] = __float2half(v_sum);
+        for (int d = lane; d < d_head; d += 32) {
+            float acc = 0.0f;
+            #pragma unroll 8
+            for (int k = 0; k < kBoardSquares; ++k) {
+                acc += s_w[warp][k] * __half2float(s_v[k * d_head + d]);
             }
+            out_row[d] = __float2half(acc);
         }
+        __syncwarp();
     }
 }
 
