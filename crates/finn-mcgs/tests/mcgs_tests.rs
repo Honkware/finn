@@ -1,0 +1,609 @@
+use std::sync::atomic::Ordering;
+use std::thread;
+
+use finn_core::{Move, MoveList, Position};
+use finn_mcgs::{
+    BoundKind, GraphArena, McgsConfig, McgsSearch, NodeId, PathStep, SelectOutcome, UNPROBED_CP,
+};
+
+fn uniform_priors(n: usize) -> Vec<f32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    vec![1.0 / n as f32; n]
+}
+
+fn expand_with_biased_move(
+    search: &McgsSearch,
+    node_id: NodeId,
+    pos: &Position,
+    favored_uci: Option<&str>,
+    wdl: [f32; 3],
+) {
+    let mut list = MoveList::new();
+    pos.generate_legal_moves(&mut list);
+    let moves = list.as_slice();
+    let mut priors = if let Some(uci) = favored_uci {
+        let target = Move::from_uci(pos, uci).expect("favored move must be legal");
+        moves
+            .iter()
+            .map(|&m| if m == target { 0.99 } else { 0.01 / moves.len().max(1) as f32 })
+            .collect::<Vec<_>>()
+    } else {
+        uniform_priors(moves.len())
+    };
+    let sum: f32 = priors.iter().sum();
+    if sum > 0.0 {
+        for p in &mut priors {
+            *p /= sum;
+        }
+    }
+    search.apply_eval(node_id, wdl, 0.1, 1.0, 20.0, moves, &priors);
+}
+
+#[test]
+fn transposition_dag_shares_node_and_visits() {
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let start = Position::startpos();
+    let root = search.get_or_create_root(&start).expect("root alloc");
+
+    // Expand startpos with only the two move-order roots: e2e4 and g1f3.
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let nf3 = Move::from_uci(&start, "g1f3").unwrap();
+    search.apply_eval(root, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e4, nf3], &[0.8, 0.2]);
+
+    // Path A: 1. e4 e5 2. Nf3 Nc6 3. Bc4
+    let mut p_a1 = start;
+    p_a1.make_move(e4);
+    let e5_a = Move::from_uci(&p_a1, "e7e5").unwrap();
+    let mut p_a2 = p_a1;
+    p_a2.make_move(e5_a);
+    let nf3_a = Move::from_uci(&p_a2, "g1f3").unwrap();
+    let mut p_a3 = p_a2;
+    p_a3.make_move(nf3_a);
+    let nc6_a = Move::from_uci(&p_a3, "b8c6").unwrap();
+    let mut p_a4 = p_a3;
+    p_a4.make_move(nc6_a);
+    let bc4_a = Move::from_uci(&p_a4, "f1c4").unwrap();
+    let mut p_trans_a = p_a4;
+    p_trans_a.make_move(bc4_a);
+
+    // Path B: 1. Nf3 Nc6 2. e4 e5 3. Bc4 (3. Bc4 clears the e6 ep_sq set by 2...e5)
+    let mut p_b1 = start;
+    p_b1.make_move(nf3);
+    let nc6_b = Move::from_uci(&p_b1, "b8c6").unwrap();
+    let mut p_b2 = p_b1;
+    p_b2.make_move(nc6_b);
+    let e4_b = Move::from_uci(&p_b2, "e2e4").unwrap();
+    let mut p_b3 = p_b2;
+    p_b3.make_move(e4_b);
+    let e5_b = Move::from_uci(&p_b3, "e7e5").unwrap();
+    let mut p_b4 = p_b3;
+    p_b4.make_move(e5_b);
+    let bc4_b = Move::from_uci(&p_b4, "f1c4").unwrap();
+    let mut p_trans_b = p_b4;
+    p_trans_b.make_move(bc4_b);
+
+    assert_eq!(p_trans_a.hash, p_trans_b.hash);
+
+    let mut seen_a = NodeId::NONE;
+    for _ in 0..60 {
+        match search.select(root, &start, &[]) {
+            SelectOutcome::Leaf { node, path, pos, needs_expand, .. } => {
+                if needs_expand {
+                    if pos.hash == p_a1.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e5_a], &[1.0]);
+                    } else if pos.hash == p_a2.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nf3_a], &[1.0]);
+                    } else if pos.hash == p_a3.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nc6_a], &[1.0]);
+                    } else if pos.hash == p_a4.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[bc4_a], &[1.0]);
+                    } else if pos.hash == p_b1.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nc6_b], &[1.0]);
+                    } else if pos.hash == p_b2.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e4_b], &[1.0]);
+                    } else if pos.hash == p_b3.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e5_b], &[1.0]);
+                    } else if pos.hash == p_b4.hash {
+                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[bc4_b], &[1.0]);
+                    } else {
+                        if pos.hash == p_trans_a.hash && seen_a.is_none() {
+                            seen_a = node;
+                        }
+                        expand_with_biased_move(&search, node, &pos, None, [0.45, 0.35, 0.20]);
+                    }
+                }
+                search.backup_path(&path, [0.45, 0.35, 0.20], None);
+            }
+            SelectOutcome::Terminal { path, outcome_q, bound_kind, bound_ply, .. } => {
+                let wdl = [(1.0 + outcome_q) * 0.5, 0.0, (1.0 - outcome_q) * 0.5];
+                search.backup_path(&path, wdl, Some((bound_kind, bound_ply)));
+            }
+        }
+    }
+
+    let id_a4 = search.arena().lookup_node(p_a4.hash).expect("a4 exists");
+    let id_b4 = search.arena().lookup_node(p_b4.hash).expect("b4 exists");
+    let edge_a4 = &search.arena().edges(search.arena().node(id_a4))[0];
+    let edge_b4 = &search.arena().edges(search.arena().node(id_b4))[0];
+
+    let child_a = edge_a4.child_id();
+    let child_b = edge_b4.child_id();
+    assert!(!child_a.is_none());
+    assert_eq!(child_a, child_b, "transposed paths must point to identical NodeId");
+    if !seen_a.is_none() {
+        assert_eq!(seen_a, child_a);
+    }
+
+    let edge_visits_a = edge_a4.visits.load(Ordering::Relaxed);
+    let edge_visits_b = edge_b4.visits.load(Ordering::Relaxed);
+    let shared_visits = search.arena().node(child_a).visits.load(Ordering::Relaxed);
+    assert!(edge_visits_a > 0 && edge_visits_b > 0);
+    assert_eq!(
+        shared_visits,
+        edge_visits_a + edge_visits_b,
+        "transposed node must accumulate visits from both incoming edges"
+    );
+    assert!(search.arena().stats().tt_hits > 0);
+}
+
+#[test]
+fn path_dependent_ghi_repetition_does_not_pollute_transposed_node() {
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let start = Position::startpos();
+    let root = search.get_or_create_root(&start).expect("root");
+
+    // Force a 4-ply knight shuffle cycle back to startpos: 1. Nf3 Nf6 2. Ng1 Ng8.
+    let nf3 = Move::from_uci(&start, "g1f3").unwrap();
+    let mut p1 = start;
+    p1.make_move(nf3);
+    let nf6 = Move::from_uci(&p1, "g8f6").unwrap();
+    let mut p2 = p1;
+    p2.make_move(nf6);
+    let ng1 = Move::from_uci(&p2, "f3g1").unwrap();
+    let mut p3 = p2;
+    p3.make_move(ng1);
+    let ng8 = Move::from_uci(&p3, "f6g8").unwrap();
+    let mut p4 = p3;
+    p4.make_move(ng8);
+    assert_eq!(p4.hash, start.hash);
+
+    search.apply_eval(root, [0.7, 0.2, 0.1], 0.1, 0.2, 40.0, &[nf3], &[1.0]);
+
+    let mut saw_rep_draw = false;
+    for _ in 0..8 {
+        match search.select(root, &start, &[]) {
+            SelectOutcome::Leaf { node, path, pos, needs_expand, .. } => {
+                if needs_expand {
+                    if pos.hash == p1.hash {
+                        search.apply_eval(node, [0.2, 0.2, 0.6], 0.1, 0.2, 40.0, &[nf6], &[1.0]);
+                    } else if pos.hash == p2.hash {
+                        search.apply_eval(node, [0.7, 0.2, 0.1], 0.1, 0.2, 40.0, &[ng1], &[1.0]);
+                    } else if pos.hash == p3.hash {
+                        search.apply_eval(node, [0.2, 0.2, 0.6], 0.1, 0.2, 40.0, &[ng8], &[1.0]);
+                    } else {
+                        panic!("unexpected leaf position");
+                    }
+                }
+                search.backup_path(&path, [0.5, 0.3, 0.2], None);
+            }
+            SelectOutcome::Terminal {
+                node,
+                path,
+                outcome_q,
+                bound_kind,
+                bound_ply,
+            } => {
+                assert_eq!(node, root);
+                assert_eq!(bound_kind, BoundKind::ProvedDraw);
+                assert_eq!(outcome_q, 0.0);
+                saw_rep_draw = true;
+                search.backup_path(&path, [0.0, 1.0, 0.0], Some((bound_kind, bound_ply)));
+                break;
+            }
+        }
+    }
+
+    assert!(saw_rep_draw, "cycle back to root must trigger Terminal(ProvedDraw)");
+    let root_node = search.arena().node(root);
+    assert_eq!(
+        root_node.bound_kind(),
+        BoundKind::None,
+        "shared transposed node must NOT be permanently marked ProvedDraw by a cyclic path"
+    );
+    assert!(!root_node.is_terminal());
+    assert_eq!(root_node.in_flight.load(Ordering::Relaxed), 0);
+
+    // Also verify 3-fold detection when game_history already contains the position twice.
+    let mut single_step_pos = start;
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    single_step_pos.make_move(e4);
+    let search2 = McgsSearch::with_mb(16, McgsConfig::default());
+    let r2 = search2.get_or_create_root(&start).unwrap();
+    search2.apply_eval(r2, [0.6, 0.3, 0.1], 0.1, 0.2, 40.0, &[e4], &[1.0]);
+    let game_hist = [single_step_pos, single_step_pos];
+    match search2.select(r2, &start, &game_hist) {
+        SelectOutcome::Terminal {
+            node,
+            path,
+            outcome_q,
+            bound_kind,
+            bound_ply,
+        } => {
+            assert_eq!(bound_kind, BoundKind::ProvedDraw);
+            assert_eq!(outcome_q, 0.0);
+            search2.backup_path(&path, [0.0, 1.0, 0.0], Some((bound_kind, bound_ply)));
+            assert_eq!(search2.arena().node(node).bound_kind(), BoundKind::None);
+            assert_eq!(search2.arena().node(node).in_flight.load(Ordering::Relaxed), 0);
+        }
+        other => panic!("expected Terminal(ProvedDraw) on 3-fold game history, got {other:?}"),
+    }
+}
+
+#[test]
+fn asymmetric_hard_clamp_overrides_high_visit_blunder() {
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let start = Position::startpos();
+    let root = search.get_or_create_root(&start).unwrap();
+
+    let bad_mv = Move::from_uci(&start, "f2f3").unwrap();
+    let safe_mv = Move::from_uci(&start, "e2e4").unwrap();
+    search.apply_eval(root, [0.5, 0.4, 0.1], 0.1, 0.5, 30.0, &[bad_mv, safe_mv], &[0.9, 0.1]);
+
+    let mut pos_bad = start;
+    pos_bad.make_move(bad_mv);
+    let mut pos_safe = start;
+    pos_safe.make_move(safe_mv);
+
+    let (bad_child, _) = search.arena().get_or_create_node(pos_bad.hash).unwrap();
+    let (safe_child, _) = search.arena().get_or_create_node(pos_safe.hash).unwrap();
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].child.store(bad_child.0, Ordering::Release);
+    edges[1].child.store(safe_child.0, Ordering::Release);
+
+    // Give bad_mv 10,000 visits with high averaged Q (+0.8 from root perspective => -0.8 at child).
+    let step_bad = [PathStep {
+        parent: root,
+        edge_idx: 0,
+        child: bad_child,
+        pos_hash: pos_bad.hash,
+    }];
+    for _ in 0..10_000 {
+        edges[0].in_flight.fetch_add(1, Ordering::Relaxed);
+        search.arena().node(bad_child).in_flight.fetch_add(1, Ordering::Relaxed);
+        search.backup_path(&step_bad, [0.10, 0.0, 0.90], None);
+    }
+
+    // Give safe_mv 500 visits with modest Q (+0.1 from root perspective => -0.1 at child).
+    let step_safe = [PathStep {
+        parent: root,
+        edge_idx: 1,
+        child: safe_child,
+        pos_hash: pos_safe.hash,
+    }];
+    for _ in 0..500 {
+        edges[1].in_flight.fetch_add(1, Ordering::Relaxed);
+        search.arena().node(safe_child).in_flight.fetch_add(1, Ordering::Relaxed);
+        search.backup_path(&step_safe, [0.45, 0.0, 0.55], None);
+    }
+
+    let before = search.select_best_move(root).expect("choice before clamp");
+    assert_eq!(before.mv, bad_mv);
+
+    // Apply HardClamp to bad_child: opponent is at least +0.70 (root <= -0.70).
+    search.apply_hard_clamp(
+        bad_child,
+        BoundKind::HardClamp,
+        0,
+        7_000,
+        10_000,
+        700,
+        None,
+        0.0,
+    );
+    let after_clamp = search.select_best_move(root).expect("choice after hard clamp");
+    assert_eq!(
+        after_clamp.mv, safe_mv,
+        "HardClamp must immediately override 10,000 high-Q visits"
+    );
+
+    // Also test ProvedWin on bad_child (opponent forced mate) plus refutation prior boost.
+    let mut bad_moves = MoveList::new();
+    pos_bad.generate_legal_moves(&mut bad_moves);
+    let refutation = Move::from_uci(&pos_bad, "e7e5").unwrap();
+    let low_priors = uniform_priors(bad_moves.len());
+    search.apply_eval(bad_child, [0.1, 0.0, 0.9], 0.1, 1.0, 20.0, bad_moves.as_slice(), &low_priors);
+    search.apply_hard_clamp(
+        bad_child,
+        BoundKind::ProvedWin,
+        3,
+        10_000,
+        10_000,
+        30_000,
+        Some(refutation),
+        0.95,
+    );
+
+    let after_proved = search.select_best_move(root).expect("choice after proved mate");
+    assert_eq!(after_proved.mv, safe_mv);
+
+    let ref_edge = search
+        .arena()
+        .edges(search.arena().node(bad_child))
+        .iter()
+        .find(|e| e.mv == refutation)
+        .expect("refutation edge exists");
+    assert!(ref_edge.prior() >= 0.94, "refutation prior must be boosted");
+}
+
+#[test]
+fn exact_mate_propagation_and_ply_increment() {
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+
+    // Parent P has 2 moves: m1 -> C1, m2 -> C2.
+    // 1) If C1 is ProvedLoss(ply = 0), P becomes ProvedWin(ply = 1).
+    let start = Position::startpos();
+    let p_win = search.get_or_create_root(&start).unwrap();
+    let m1 = Move::from_uci(&start, "e2e4").unwrap();
+    let m2 = Move::from_uci(&start, "d2d4").unwrap();
+    search.apply_eval(p_win, [0.5, 0.4, 0.1], 0.1, 0.5, 20.0, &[m1, m2], &[0.5, 0.5]);
+
+    let mut pos1 = start;
+    pos1.make_move(m1);
+    let (c1, _) = search.arena().get_or_create_node(pos1.hash).unwrap();
+    let edges_win = search.arena().edges(search.arena().node(p_win));
+    edges_win[0].child.store(c1.0, Ordering::Release);
+    edges_win[0].in_flight.fetch_add(1, Ordering::Relaxed);
+    search.arena().node(c1).in_flight.fetch_add(1, Ordering::Relaxed);
+
+    search.backup_path(
+        &[PathStep {
+            parent: p_win,
+            edge_idx: 0,
+            child: c1,
+            pos_hash: pos1.hash,
+        }],
+        [0.0, 0.0, 1.0],
+        Some((BoundKind::ProvedLoss, 0)),
+    );
+
+    let p_win_node = search.arena().node(p_win);
+    assert_eq!(p_win_node.bound_kind(), BoundKind::ProvedWin);
+    assert_eq!(p_win_node.bound_ply.load(Ordering::Acquire), 1);
+
+    // 2) Separate graph: Grandparent G -> only move -> Parent P -> two moves (C1, C2).
+    // When BOTH C1 (ProvedWin ply 2) and C2 (ProvedWin ply 4) are proved opponent wins,
+    // P becomes ProvedLoss(ply = 5) and G becomes ProvedWin(ply = 6).
+    let search2 = McgsSearch::with_mb(16, McgsConfig::default());
+    let g = search2.get_or_create_root(&start).unwrap();
+    let gm = Move::from_uci(&start, "e2e4").unwrap();
+    search2.apply_eval(g, [0.5, 0.4, 0.1], 0.1, 0.5, 20.0, &[gm], &[1.0]);
+
+    let mut pos_p = start;
+    pos_p.make_move(gm);
+    let (p, _) = search2.arena().get_or_create_node(pos_p.hash).unwrap();
+    search2.arena().edges(search2.arena().node(g))[0]
+        .child
+        .store(p.0, Ordering::Release);
+
+    let pm1 = Move::from_uci(&pos_p, "e7e5").unwrap();
+    let pm2 = Move::from_uci(&pos_p, "c7c5").unwrap();
+    search2.apply_eval(p, [0.5, 0.4, 0.1], 0.1, 0.5, 20.0, &[pm1, pm2], &[0.5, 0.5]);
+
+    let mut pos_c1 = pos_p;
+    pos_c1.make_move(pm1);
+    let mut pos_c2 = pos_p;
+    pos_c2.make_move(pm2);
+    let (gc1, _) = search2.arena().get_or_create_node(pos_c1.hash).unwrap();
+    let (gc2, _) = search2.arena().get_or_create_node(pos_c2.hash).unwrap();
+    let p_edges = search2.arena().edges(search2.arena().node(p));
+    p_edges[0].child.store(gc1.0, Ordering::Release);
+    p_edges[1].child.store(gc2.0, Ordering::Release);
+
+    // Backup first losing child C1 (ProvedWin ply 2): P is NOT yet ProvedLoss.
+    let g_edges = search2.arena().edges(search2.arena().node(g));
+    g_edges[0].in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.arena().node(p).in_flight.fetch_add(1, Ordering::Relaxed);
+    p_edges[0].in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.arena().node(gc1).in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.backup_path(
+        &[
+            PathStep {
+                parent: g,
+                edge_idx: 0,
+                child: p,
+                pos_hash: pos_p.hash,
+            },
+            PathStep {
+                parent: p,
+                edge_idx: 0,
+                child: gc1,
+                pos_hash: pos_c1.hash,
+            },
+        ],
+        [1.0, 0.0, 0.0],
+        Some((BoundKind::ProvedWin, 2)),
+    );
+    assert_eq!(search2.arena().node(p).bound_kind(), BoundKind::None);
+
+    // Backup second losing child C2 (ProvedWin ply 4): P becomes ProvedLoss(5), G becomes ProvedWin(6).
+    g_edges[0].in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.arena().node(p).in_flight.fetch_add(1, Ordering::Relaxed);
+    p_edges[1].in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.arena().node(gc2).in_flight.fetch_add(1, Ordering::Relaxed);
+    search2.backup_path(
+        &[
+            PathStep {
+                parent: g,
+                edge_idx: 0,
+                child: p,
+                pos_hash: pos_p.hash,
+            },
+            PathStep {
+                parent: p,
+                edge_idx: 1,
+                child: gc2,
+                pos_hash: pos_c2.hash,
+            },
+        ],
+        [1.0, 0.0, 0.0],
+        Some((BoundKind::ProvedWin, 4)),
+    );
+
+    assert_eq!(search2.arena().node(p).bound_kind(), BoundKind::ProvedLoss);
+    assert_eq!(search2.arena().node(p).bound_ply.load(Ordering::Acquire), 5);
+    assert_eq!(search2.arena().node(g).bound_kind(), BoundKind::ProvedWin);
+    assert_eq!(search2.arena().node(g).bound_ply.load(Ordering::Acquire), 6);
+}
+
+#[test]
+fn multithread_lock_free_stress_on_kiwipete() {
+    const KIWIPETE: &str =
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+    let kiwipete = Position::from_fen(KIWIPETE).expect("valid kiwipete FEN");
+    let search = McgsSearch::with_mb(32, McgsConfig::default());
+    let root = search.get_or_create_root(&kiwipete).expect("root");
+
+    let threads = 8usize;
+    let total_iters = 20_000usize;
+    let per_thread = total_iters / threads;
+
+    thread::scope(|scope| {
+        for tid in 0..threads {
+            let search_ref = &search;
+            scope.spawn(move || {
+                let mut list = MoveList::new();
+                for iter in 0..per_thread {
+                    match search_ref.select(root, &kiwipete, &[]) {
+                        SelectOutcome::Leaf {
+                            node,
+                            path,
+                            pos,
+                            needs_expand,
+                            ..
+                        } => {
+                            let eval_q = (((pos.hash >> 12) & 0xFF) as f32 / 255.0) * 0.6 - 0.3;
+                            let wdl = [
+                                ((1.0 + eval_q) * 0.45).clamp(0.0, 1.0),
+                                0.10,
+                                ((1.0 - eval_q) * 0.45).clamp(0.0, 1.0),
+                            ];
+                            if needs_expand {
+                                list.clear();
+                                pos.generate_legal_moves(&mut list);
+                                let moves = list.as_slice();
+                                let priors = uniform_priors(moves.len());
+                                search_ref.apply_eval(
+                                    node,
+                                    wdl,
+                                    0.15,
+                                    1.2,
+                                    24.0,
+                                    moves,
+                                    &priors,
+                                );
+                            }
+                            if (iter + tid) % 25 == 0 && !path.is_empty() {
+                                let lo = ((eval_q - 0.25).clamp(-1.0, 1.0) * 10_000.0) as i16;
+                                let hi = ((eval_q + 0.25).clamp(-1.0, 1.0) * 10_000.0) as i16;
+                                search_ref.apply_hard_clamp(
+                                    node,
+                                    BoundKind::HardClamp,
+                                    0,
+                                    lo,
+                                    hi,
+                                    UNPROBED_CP,
+                                    None,
+                                    0.0,
+                                );
+                            }
+                            search_ref.backup_path(&path, wdl, None);
+                        }
+                        SelectOutcome::Terminal {
+                            path,
+                            outcome_q,
+                            bound_kind,
+                            bound_ply,
+                            ..
+                        } => {
+                            let wdl = if bound_kind == BoundKind::ProvedDraw {
+                                [0.0, 1.0, 0.0]
+                            } else {
+                                [
+                                    ((1.0 + outcome_q) * 0.5).clamp(0.0, 1.0),
+                                    0.0,
+                                    ((1.0 - outcome_q) * 0.5).clamp(0.0, 1.0),
+                                ]
+                            };
+                            search_ref.backup_path(&path, wdl, Some((bound_kind, bound_ply)));
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // At quiescence, zero nodes and zero edges may retain leaked in_flight counts.
+    let arena = search.arena();
+    let stats = arena.stats();
+    assert!(stats.nodes_used > 10);
+    for idx in 0..stats.nodes_used {
+        let node = arena.node(NodeId(idx));
+        assert_eq!(
+            node.in_flight.load(Ordering::Relaxed),
+            0,
+            "node {idx} leaked in_flight"
+        );
+        for edge in arena.edges(node) {
+            assert_eq!(
+                edge.in_flight.load(Ordering::Relaxed),
+                0,
+                "edge under node {idx} leaked in_flight"
+            );
+        }
+    }
+
+    // Verify select_best_move and extract_pv produce a legal PV on Kiwipete.
+    let best = search.select_best_move(root).expect("best move on kiwipete");
+    assert!(best.visits > 0);
+    let pv = search.extract_pv(root, 16);
+    assert!(!pv.is_empty());
+    assert_eq!(pv[0], best.mv);
+
+    let mut replay = kiwipete;
+    let mut legal = MoveList::new();
+    for mv in pv {
+        legal.clear();
+        replay.generate_legal_moves(&mut legal);
+        assert!(
+            legal.as_slice().contains(&mv),
+            "PV move {} must be legal",
+            mv.to_uci()
+        );
+        replay.make_move(mv);
+    }
+}
+
+#[test]
+fn arena_exhaustion_and_reset_do_not_panic() {
+    let mut arena = GraphArena::with_capacities(4, 16);
+    let mut ids = Vec::new();
+    for h in 1u64..=4 {
+        let (id, is_new) = arena.get_or_create_node(h).expect("fits in capacity");
+        assert!(is_new);
+        ids.push(id);
+    }
+    // Existing hash still succeeds when arena is full.
+    assert_eq!(arena.get_or_create_node(2), Some((ids[1], false)));
+    // New hash cleanly returns None without panicking.
+    assert_eq!(arena.get_or_create_node(999), None);
+
+    // Reset restores full capacity.
+    arena.reset();
+    assert_eq!(arena.node_count(), 0);
+    assert_eq!(arena.edge_count(), 0);
+    let (reused, is_new) = arena.get_or_create_node(999).expect("available after reset");
+    assert!(is_new);
+    assert_eq!(reused, NodeId(0));
+}
