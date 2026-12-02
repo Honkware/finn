@@ -204,3 +204,33 @@ def test_quiet_position_filter_rejects_captures_checks_and_promotions() -> None:
     # Promotion move -> non-quiet.
     assert not _is_quiet_position("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q")
 
+
+def test_streaming_shard_window_rotation(tmp_path: Path) -> None:
+    from train.models.looped_smolgen import LoopedSmolgenConfig
+    from train.train_transformer import train_stage1
+
+    rng = np.random.default_rng(7)
+    for name in ("lichess_0000.npz", "lichess_0001.npz", "phase4_disagree.npz"):
+        n = 4
+        planes = rng.integers(0, 2, size=(n, 112, 64), dtype=np.uint8)
+        wdl = np.tile(np.array([[0.5, 0.3, 0.2]], dtype=np.float32), (n, 1))
+        pol = (
+            np.eye(1858, dtype=np.float32)[:n]
+            if name.startswith("phase4_")
+            else np.arange(n, dtype=np.int64)
+        )
+        mlh = np.full((n,), 25.0, dtype=np.float32)
+        np.savez(tmp_path / name, planes=planes, wdl=wdl, policy=pol, mlh=mlh)
+
+    stats = train_stage1(
+        LoopedSmolgenConfig.micro(),
+        data_path=tmp_path,
+        steps=4,
+        batch_size=4,
+        max_ram_shards=1,
+        seed=3,
+    )
+    assert stats["steps"] == 4.0
+    assert np.isfinite(stats["final_loss"])
+
+

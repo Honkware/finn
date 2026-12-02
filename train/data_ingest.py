@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import math
 import struct
@@ -482,6 +483,141 @@ def _is_quiet_position(fen: str, best_move_uci: str) -> bool:
     return True
 
 
+def _ingest_row_group_worker(
+    args: tuple[str, int, int, int, int, bool, bool, str | None],
+) -> dict[str, Any]:
+    """Process one Parquet row group independently, writing Transformer shards directly to disk."""
+    import pyarrow.parquet as pq
+
+    ppath_str, rg_idx, rg_num, quota, min_depth, want_nnue, quiet_nnue_only, tf_dir_str = args
+    pf = pq.ParquetFile(ppath_str)
+    cols = [c for c in ("fen", "cp", "mate", "depth", "line") if c in pf.schema.names]
+
+    w_indices: list[int] = []
+    w_lens: list[int] = []
+    b_indices: list[int] = []
+    b_lens: list[int] = []
+    stms: list[int] = []
+    cps: list[float] = []
+
+    tf_planes: list[np.ndarray] = []
+    tf_wdl: list[tuple[float, float, float]] = []
+    tf_pol: list[int] = []
+    tf_mlh: list[float] = []
+
+    kept = 0
+    cur_fen: str | None = None
+    cur_best_stm_cp = -1e9
+    cur_best_mlh = 30.0
+    cur_best_move = ""
+    cur_is_black = False
+
+    def emit() -> None:
+        nonlocal kept
+        if cur_fen is None or kept >= quota:
+            return
+        if want_nnue:
+            is_quiet = (
+                (not quiet_nnue_only)
+                or (abs(cur_best_stm_cp) < 2500.0 and _is_quiet_position(cur_fen, cur_best_move))
+            )
+            if is_quiet:
+                wf, bf, stm = extract_fen_features(cur_fen)
+                w_indices.extend(wf)
+                w_lens.append(len(wf))
+                b_indices.extend(bf)
+                b_lens.append(len(bf))
+                stms.append(stm)
+                cps.append(cur_best_stm_cp)
+        if tf_dir_str is not None and cur_best_move:
+            pol_idx = uci_to_policy_index(cur_best_move, black_to_move=cur_is_black)
+            if pol_idx is not None and 0 <= pol_idx < POLICY_SIZE:
+                planes_arr, _ = encode_fen_planes(cur_fen)
+                tf_planes.append(planes_arr)
+                tf_wdl.append(cp_to_wdl_triplet(cur_best_stm_cp))
+                tf_pol.append(pol_idx)
+                tf_mlh.append(cur_best_mlh)
+        kept += 1
+
+    for batch in pf.iter_batches(batch_size=8192, row_groups=[rg_idx], columns=cols):
+        if kept >= quota:
+            break
+        rows = batch.to_pydict()
+        fens = rows["fen"]
+        cp_col = rows.get("cp", [None] * len(fens))
+        mate_col = rows.get("mate", [None] * len(fens))
+        depth_col = rows.get("depth", [min_depth] * len(fens))
+        line_col = rows.get("line", [""] * len(fens))
+
+        for fen, cp_val, mate_val, depth_val, line_val in zip(
+            fens, cp_col, mate_col, depth_col, line_col
+        ):
+            if kept >= quota:
+                break
+            if depth_val is not None and int(depth_val) < min_depth:
+                continue
+            parts = fen.split()
+            if len(parts) < 2:
+                continue
+            is_black = parts[1] == "b"
+            if mate_val is not None:
+                m_int = int(mate_val)
+                white_cp = 3000.0 if m_int > 0 else -3000.0
+                est_mlh = min(60.0, float(abs(m_int) * 2))
+            elif cp_val is not None:
+                white_cp = float(cp_val)
+                est_mlh = 30.0
+            else:
+                continue
+            stm_cp = -white_cp if is_black else white_cp
+            first_mv = ""
+            if line_val:
+                tok = str(line_val).strip().split()[0]
+                if 4 <= len(tok) <= 5:
+                    first_mv = tok
+
+            if fen != cur_fen:
+                emit()
+                if kept >= quota:
+                    cur_fen = None
+                    break
+                cur_fen = fen
+                cur_best_stm_cp = stm_cp
+                cur_best_mlh = est_mlh
+                cur_best_move = first_mv
+                cur_is_black = is_black
+            elif stm_cp > cur_best_stm_cp or (not cur_best_move and first_mv):
+                cur_best_stm_cp = stm_cp
+                cur_best_mlh = est_mlh
+                if first_mv:
+                    cur_best_move = first_mv
+
+    emit()
+
+    tf_shards = 0
+    if tf_dir_str is not None and tf_planes:
+        out_p = Path(tf_dir_str) / f"lichess_sf_rg_{rg_num:04d}.npz"
+        np.savez(
+            out_p,
+            planes=np.stack(tf_planes, axis=0),
+            wdl=np.asarray(tf_wdl, dtype=np.float32),
+            policy=np.asarray(tf_pol, dtype=np.int64),
+            mlh=np.asarray(tf_mlh, dtype=np.float32),
+            weight=np.ones(len(tf_mlh), dtype=np.float32),
+        )
+        tf_shards = 1
+
+    res: dict[str, Any] = {"kept": kept, "tf_shards": tf_shards, "nnue_kept": len(stms)}
+    if want_nnue:
+        res["w_indices"] = np.asarray(w_indices, dtype=np.int16)
+        res["w_lens"] = np.asarray(w_lens, dtype=np.int32)
+        res["b_indices"] = np.asarray(b_indices, dtype=np.int16)
+        res["b_lens"] = np.asarray(b_lens, dtype=np.int32)
+        res["stm"] = np.asarray(stms, dtype=np.uint8)
+        res["cp"] = np.asarray(cps, dtype=np.float32)
+    return res
+
+
 def convert_lichess_parquet_to_shards(
     parquet_paths: Sequence[Path],
     *,
@@ -491,9 +627,86 @@ def convert_lichess_parquet_to_shards(
     min_depth: int = 16,
     shard_size: int = 50_000,
     quiet_nnue_only: bool = True,
+    workers: int = 1,
 ) -> dict[str, int]:
     """Convert HuggingFace Lichess/chess-position-evaluations Parquet files to NNUE and/or Transformer shards."""
     import pyarrow.parquet as pq
+
+    rg_plan: list[tuple[Path, int]] = []
+    for ppath in parquet_paths:
+        pf = pq.ParquetFile(ppath)
+        for rg_idx in range(pf.num_row_groups):
+            rg_plan.append((ppath, rg_idx))
+
+    total_rgs = max(1, len(rg_plan))
+    per_rg_quota = max(1, (max_positions + total_rgs - 1) // total_rgs)
+
+    if workers > 1 and len(rg_plan) > 1:
+        if transformer_out_dir is not None:
+            transformer_out_dir.mkdir(parents=True, exist_ok=True)
+        tasks = []
+        remaining = max_positions
+        for rg_num, (ppath, rg_idx) in enumerate(rg_plan):
+            q = min(remaining, per_rg_quota)
+            if q <= 0:
+                break
+            remaining -= q
+            tasks.append(
+                (
+                    str(ppath),
+                    rg_idx,
+                    rg_num,
+                    q,
+                    min_depth,
+                    nnue_out_npz is not None,
+                    quiet_nnue_only,
+                    str(transformer_out_dir) if transformer_out_dir is not None else None,
+                )
+            )
+        w_parts: list[np.ndarray] = []
+        w_len_parts: list[np.ndarray] = []
+        b_parts: list[np.ndarray] = []
+        b_len_parts: list[np.ndarray] = []
+        stm_parts: list[np.ndarray] = []
+        cp_parts: list[np.ndarray] = []
+        total_kept = 0
+        total_nnue = 0
+        total_shards = 0
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            for r in pool.map(_ingest_row_group_worker, tasks):
+                total_kept += int(r["kept"])
+                total_nnue += int(r["nnue_kept"])
+                total_shards += int(r["tf_shards"])
+                if nnue_out_npz is not None and r["nnue_kept"] > 0:
+                    w_parts.append(r["w_indices"])
+                    w_len_parts.append(r["w_lens"])
+                    b_parts.append(r["b_indices"])
+                    b_len_parts.append(r["b_lens"])
+                    stm_parts.append(r["stm"])
+                    cp_parts.append(r["cp"])
+        if nnue_out_npz is not None:
+            nnue_out_npz.parent.mkdir(parents=True, exist_ok=True)
+            w_idx_arr = np.concatenate(w_parts) if w_parts else np.empty(0, dtype=np.int16)
+            b_idx_arr = np.concatenate(b_parts) if b_parts else np.empty(0, dtype=np.int16)
+            w_lens_all = np.concatenate(w_len_parts) if w_len_parts else np.empty(0, dtype=np.int32)
+            b_lens_all = np.concatenate(b_len_parts) if b_len_parts else np.empty(0, dtype=np.int32)
+            w_off = np.empty(len(w_lens_all) + 1, dtype=np.int32)
+            b_off = np.empty(len(b_lens_all) + 1, dtype=np.int32)
+            w_off[0] = 0
+            b_off[0] = 0
+            if len(w_lens_all) > 0:
+                np.cumsum(w_lens_all, out=w_off[1:])
+                np.cumsum(b_lens_all, out=b_off[1:])
+            np.savez(
+                nnue_out_npz,
+                w_indices=w_idx_arr,
+                w_offsets=w_off,
+                b_indices=b_idx_arr,
+                b_offsets=b_off,
+                stm=np.concatenate(stm_parts) if stm_parts else np.empty(0, dtype=np.uint8),
+                cp=np.concatenate(cp_parts) if cp_parts else np.empty(0, dtype=np.float32),
+            )
+        return {"positions": total_kept, "nnue_positions": total_nnue, "transformer_shards": total_shards}
 
     w_indices: list[int] = []
     w_offsets: list[int] = [0]
@@ -570,16 +783,6 @@ def convert_lichess_parquet_to_shards(
 
         kept += 1
 
-    # Distribute target budget across all Parquet row groups so openings, middlegames, and
-    # endgames are sampled uniformly rather than concentrating in row group 0.
-    rg_plan: list[tuple[Path, int]] = []
-    for ppath in parquet_paths:
-        pf = pq.ParquetFile(ppath)
-        for rg_idx in range(pf.num_row_groups):
-            rg_plan.append((ppath, rg_idx))
-
-    total_rgs = max(1, len(rg_plan))
-    per_rg_quota = max(1, (max_positions + total_rgs - 1) // total_rgs)
     pf_cache: dict[Path, Any] = {}
 
     for rg_num, (ppath, rg_idx) in enumerate(rg_plan):
@@ -684,6 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_li.add_argument("--transformer-out", type=Path, default=None)
     p_li.add_argument("--max-positions", type=int, default=500_000)
     p_li.add_argument("--min-depth", type=int, default=16)
+    p_li.add_argument("--workers", type=int, default=1)
 
     args = parser.parse_args(argv)
     if args.cmd == "lc0-v6":
@@ -701,6 +905,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             transformer_out_dir=args.transformer_out,
             max_positions=args.max_positions,
             min_depth=args.min_depth,
+            workers=args.workers,
         )
     print(f"data_ingest summary: {summary}")
     return 0

@@ -125,11 +125,11 @@ def compute_multitask_loss(
 class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
     """Loads one or more .npz shards containing planes, wdl, policy, mlh, and optional weights."""
 
-    def __init__(self, path: Path) -> None:
-        if path.is_dir():
-            shard_paths = sorted(path.glob("*.npz"))
+    def __init__(self, path: Path | Sequence[Path]) -> None:
+        if isinstance(path, Path):
+            shard_paths = sorted(path.glob("*.npz")) if path.is_dir() else [path]
         else:
-            shard_paths = [path]
+            shard_paths = list(path)
         if not shard_paths:
             raise FileNotFoundError(f"no .npz shards found at {path}")
 
@@ -242,6 +242,7 @@ def train_stage1(
     resume_ckpt: Path | None = None,
     save_ckpt: Path | None = None,
     save_every: int = 0,
+    max_ram_shards: int = 0,
     log_every: int = 0,
     compile_model: bool = False,
     seed: int = 42,
@@ -289,11 +290,46 @@ def train_stage1(
     perm: torch.Tensor | None = None
     cursor = 0
     perm_gen = torch.Generator(device="cpu").manual_seed(seed)
-    if not smoke and data_path is not None:
-        dataset = NpzShardDataset(data_path)
+    base_shards: list[Path] = []
+    priority_shards: list[Path] = []
+    shard_cursor = 0
+    shard_rng = np.random.default_rng(seed)
+
+    def _load_next_window() -> None:
+        nonlocal dataset, n_samples, perm, cursor, shard_cursor
+        if not base_shards:
+            window = list(priority_shards)
+        else:
+            win_sz = max_ram_shards if max_ram_shards > 0 else len(base_shards)
+            if shard_cursor >= len(base_shards):
+                shard_rng.shuffle(base_shards)
+                shard_cursor = 0
+            window = base_shards[shard_cursor : shard_cursor + win_sz]
+            shard_cursor += len(window)
+            if priority_shards:
+                window = [*window, *priority_shards]
+        dataset = NpzShardDataset(window)
         n_samples = len(dataset)
         perm = torch.randperm(n_samples, generator=perm_gen)
         cursor = 0
+
+    if not smoke and data_path is not None:
+        all_shards = sorted(data_path.glob("*.npz")) if data_path.is_dir() else [data_path]
+        if not all_shards:
+            raise FileNotFoundError(f"no .npz shards found at {data_path}")
+        if max_ram_shards > 0 and len(all_shards) > max_ram_shards:
+            for sp in all_shards:
+                if sp.name.startswith(("phase4_", "selfplay_")):
+                    priority_shards.append(sp)
+                else:
+                    base_shards.append(sp)
+            shard_rng.shuffle(base_shards)
+            _load_next_window()
+        else:
+            dataset = NpzShardDataset(all_shards)
+            n_samples = len(dataset)
+            perm = torch.randperm(n_samples, generator=perm_gen)
+            cursor = 0
 
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
@@ -316,8 +352,12 @@ def train_stage1(
         else:
             assert dataset is not None and perm is not None
             if cursor >= n_samples:
-                perm = torch.randperm(n_samples, generator=perm_gen)
-                cursor = 0
+                if base_shards:
+                    _load_next_window()
+                    assert dataset is not None and perm is not None
+                else:
+                    perm = torch.randperm(n_samples, generator=perm_gen)
+                    cursor = 0
             end = min(n_samples, cursor + batch_size)
             idx = perm[cursor:end]
             cursor = end
@@ -403,6 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--resume-ckpt", type=Path, default=None)
     parser.add_argument("--save-ckpt", type=Path, default=None)
     parser.add_argument("--save-every", type=int, default=0, help="Periodic checkpoint interval in steps")
+    parser.add_argument("--max-ram-shards", type=int, default=0, help="Rotate through N shards at a time to bound host RAM (0=load all)")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
@@ -430,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume_ckpt=args.resume_ckpt,
         save_ckpt=args.save_ckpt,
         save_every=args.save_every,
+        max_ram_shards=args.max_ram_shards,
         log_every=args.log_every,
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
