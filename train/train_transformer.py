@@ -26,12 +26,12 @@ from train.muon import MuonAdamW
 
 @dataclass(slots=True, frozen=True)
 class LossConfig:
-    wdl_weight: float = 1.0
-    uncertainty_weight: float = 0.25
+    wdl_weight: float = 1.5
+    uncertainty_weight: float = 0.20
     policy_weight: float = 1.0
-    mlh_weight: float = 0.05
-    tier1_wdl_weight: float = 0.5
-    consistency_weight: float = 0.5
+    mlh_weight: float = 0.005
+    tier1_wdl_weight: float = 0.75
+    consistency_weight: float = 0.35
     huber_delta: float = 10.0
 
 

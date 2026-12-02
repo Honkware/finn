@@ -882,6 +882,25 @@ impl McgsSearch {
     /// Ceres-style Q-based root selection: prefers shortest forced win, avoids proved losses,
     /// and otherwise picks highest effective Q among mature moves (`visits >= 0.15 * max_visits`).
     pub fn select_best_move(&self, root: NodeId) -> Option<RootChoice> {
+        self.select_best_move_inner(root, None)
+    }
+
+    /// Root selection with immediate 3-fold repetition and 50-move draw awareness so reused
+    /// DAG edges never walk into an accidental repetition draw while winning.
+    pub fn select_best_move_with_history(
+        &self,
+        root: NodeId,
+        root_pos: &Position,
+        game_history: &[Position],
+    ) -> Option<RootChoice> {
+        self.select_best_move_inner(root, Some((root_pos, game_history)))
+    }
+
+    fn select_best_move_inner(
+        &self,
+        root: NodeId,
+        hist_ctx: Option<(&Position, &[Position])>,
+    ) -> Option<RootChoice> {
         let root_node = self.arena.node(root);
         let edges = self.arena.edges(root_node);
         if edges.is_empty() {
@@ -915,7 +934,20 @@ impl McgsSearch {
                 Some(self.arena.node(cid))
             };
 
-            if let Some(child) = child_opt {
+            let mut immediate_draw = false;
+            if let Some((root_pos, game_history)) = hist_ctx {
+                let mut next_pos = *root_pos;
+                next_pos.make_move(edge.mv);
+                let reps = game_history
+                    .iter()
+                    .filter(|p| p.hash == next_pos.hash)
+                    .count();
+                if reps >= 2 || next_pos.is_fifty_move_draw() {
+                    immediate_draw = true;
+                }
+            }
+
+            if !immediate_draw && let Some(child) = child_opt {
                 let ck = child.bound_kind();
                 let cply = child.bound_ply.load(Ordering::Acquire);
                 if ck == BoundKind::ProvedLoss {
@@ -973,20 +1005,24 @@ impl McgsSearch {
             } else {
                 -1.0
             };
-            let q = if visits > 0 {
-                self.edge_effective_q(edge, child_opt)
-            } else {
-                raw_q
-            };
 
-            let (bound_kind, bound_ply, clamped_down) = match child_opt {
-                Some(child) => {
-                    let ck = child.bound_kind();
-                    let ply = child.bound_ply.load(Ordering::Acquire);
-                    let down = ck == BoundKind::HardClamp && q < raw_q - 1e-4;
-                    (ck, ply, down)
+            let (q, bound_kind, bound_ply, clamped_down) = if immediate_draw {
+                (0.0f32, BoundKind::ProvedDraw, 0i16, raw_q > 1e-4)
+            } else {
+                let q = if visits > 0 {
+                    self.edge_effective_q(edge, child_opt)
+                } else {
+                    raw_q
+                };
+                match child_opt {
+                    Some(child) => {
+                        let ck = child.bound_kind();
+                        let ply = child.bound_ply.load(Ordering::Acquire);
+                        let down = ck == BoundKind::HardClamp && q < raw_q - 1e-4;
+                        (q, ck, ply, down)
+                    }
+                    None => (q, BoundKind::None, 0, false),
                 }
-                None => (BoundKind::None, 0, false),
             };
 
             if visits > max_visits_non_losing {

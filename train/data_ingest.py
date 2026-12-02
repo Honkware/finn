@@ -424,12 +424,46 @@ def convert_lichess_parquet_to_shards(
         tf_mlh.clear()
 
     kept = 0
+    cur_fen: str | None = None
+    cur_best_stm_cp = -1e9
+    cur_best_mlh = 30.0
+    cur_best_move = ""
+    cur_is_black = False
+
+    def emit_unique_position() -> None:
+        nonlocal kept
+        if cur_fen is None or kept >= max_positions:
+            return
+        if nnue_out_npz is not None:
+            wf, bf, stm = extract_fen_features(cur_fen)
+            w_indices.extend(wf)
+            w_offsets.append(len(w_indices))
+            b_indices.extend(bf)
+            b_offsets.append(len(b_indices))
+            stms.append(stm)
+            cps.append(cur_best_stm_cp)
+
+        if transformer_out_dir is not None and cur_best_move:
+            pol_idx = uci_to_policy_index(cur_best_move, black_to_move=cur_is_black)
+            if pol_idx is not None and 0 <= pol_idx < POLICY_SIZE:
+                planes_arr, _ = encode_fen_planes(cur_fen)
+                tf_planes.append(planes_arr)
+                tf_wdl.append(cp_to_wdl_triplet(cur_best_stm_cp))
+                tf_pol.append(pol_idx)
+                tf_mlh.append(cur_best_mlh)
+                if len(tf_planes) >= shard_size:
+                    flush_tf()
+
+        kept += 1
+
     for ppath in parquet_paths:
         if kept >= max_positions:
             break
         pf = pq.ParquetFile(ppath)
         cols = [c for c in ("fen", "cp", "mate", "depth", "line") if c in pf.schema.names]
         for batch in pf.iter_batches(batch_size=8192, columns=cols):
+            if kept >= max_positions:
+                break
             rows = batch.to_pydict()
             fens = rows["fen"]
             cp_col = rows.get("cp", [None] * len(fens))
@@ -444,7 +478,6 @@ def convert_lichess_parquet_to_shards(
                     break
                 if depth_val is not None and int(depth_val) < min_depth:
                     continue
-                # Lichess Parquet cp/mate is White-perspective; convert to side-to-move perspective.
                 parts = fen.split()
                 if len(parts) < 2:
                     continue
@@ -459,31 +492,29 @@ def convert_lichess_parquet_to_shards(
                 else:
                     continue
                 stm_cp = -white_cp if is_black else white_cp
+                first_mv = ""
+                if line_val:
+                    tok = str(line_val).strip().split()[0]
+                    if 4 <= len(tok) <= 5:
+                        first_mv = tok
 
-                if nnue_out_npz is not None:
-                    wf, bf, stm = extract_fen_features(fen)
-                    w_indices.extend(wf)
-                    w_offsets.append(len(w_indices))
-                    b_indices.extend(bf)
-                    b_offsets.append(len(b_indices))
-                    stms.append(stm)
-                    cps.append(stm_cp)
+                if fen != cur_fen:
+                    emit_unique_position()
+                    if kept >= max_positions:
+                        cur_fen = None
+                        break
+                    cur_fen = fen
+                    cur_best_stm_cp = stm_cp
+                    cur_best_mlh = est_mlh
+                    cur_best_move = first_mv
+                    cur_is_black = is_black
+                elif stm_cp > cur_best_stm_cp or (not cur_best_move and first_mv):
+                    cur_best_stm_cp = stm_cp
+                    cur_best_mlh = est_mlh
+                    if first_mv:
+                        cur_best_move = first_mv
 
-                if transformer_out_dir is not None and line_val:
-                    first_mv = str(line_val).strip().split()[0]
-                    if 4 <= len(first_mv) <= 5:
-                        pol_idx = uci_to_policy_index(first_mv, black_to_move=is_black)
-                        if pol_idx is not None and 0 <= pol_idx < POLICY_SIZE:
-                            planes_arr, _ = encode_fen_planes(fen)
-                            tf_planes.append(planes_arr)
-                            tf_wdl.append(cp_to_wdl_triplet(stm_cp))
-                            tf_pol.append(pol_idx)
-                            tf_mlh.append(est_mlh)
-                            if len(tf_planes) >= shard_size:
-                                flush_tf()
-
-                kept += 1
-
+    emit_unique_position()
     flush_tf()
     if nnue_out_npz is not None:
         nnue_out_npz.parent.mkdir(parents=True, exist_ok=True)

@@ -29,7 +29,7 @@ const QS_PREFILTER_MAX_NODES: u64 = 256;
 const COORDINATOR_POLL_MS: u64 = 2;
 const INFO_INTERVAL_MS: u64 = 50;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
-const WATCHDOG_INITIAL_VISITS: u32 = 64;
+const WATCHDOG_INITIAL_VISITS: u32 = 16;
 const WATCHDOG_MAX_DEPTH: u8 = 12;
 
 type DisagreeLogHandle = Arc<Mutex<BufWriter<File>>>;
@@ -428,8 +428,8 @@ impl HybridEngine {
             &stats,
         );
 
-        // Immediate root CPU AB tactical probe clamps mate-in-1/2 and root traps right away.
-        let root_proved = self.run_initial_root_probe(
+        // Immediate root CPU AB tactical probe clamps mate-in-1/2 and seeds AB best move.
+        let (root_proved, root_ab_best) = self.run_initial_root_probe(
             root_id,
             root_pos,
             root_gpu_q,
@@ -513,7 +513,10 @@ impl HybridEngine {
                 let mut last_reported_depth = 0u32;
                 let mut watchdog_next_visits = WATCHDOG_INITIAL_VISITS;
                 let mut watchdog_probed: Vec<(NodeId, u8)> = Vec::new();
-                let mut last_best_move = self.mcgs.select_best_move(root_id).map(|c| c.mv);
+                let mut last_best_move = self
+                    .mcgs
+                    .select_best_move_with_history(root_id, root_pos, &root_history)
+                    .map(|c| c.mv);
                 let mut last_flip_at_ms = 0u64;
                 let mut last_disagree_count = stats.disagree_triggers.load(Ordering::Relaxed);
                 let mut last_disagree_at_ms = 0u64;
@@ -522,13 +525,32 @@ impl HybridEngine {
                     let elapsed_ms = start.elapsed().as_millis() as u64;
                     let cur_nodes = stats.nodes.load(Ordering::Relaxed);
 
-                    if let Some(choice) = self.mcgs.select_best_move(root_id) {
+                    if let Some(choice) =
+                        self.mcgs
+                            .select_best_move_with_history(root_id, root_pos, &root_history)
+                    {
                         if let Some(prev) = last_best_move
                             && prev != choice.mv
                         {
                             last_flip_at_ms = elapsed_ms.max(1);
                         }
                         last_best_move = Some(choice.mv);
+                        if cpu_threads > 0 {
+                            let probe_depth = self
+                                .config
+                                .ab_probe_depth
+                                .saturating_add(2)
+                                .min(WATCHDOG_MAX_DEPTH);
+                            enqueue_single_root_move_probe(
+                                &self.mcgs,
+                                root_id,
+                                root_pos,
+                                choice.mv,
+                                probe_depth,
+                                &ab_queue,
+                                &mut watchdog_probed,
+                            );
+                        }
                     }
                     let cur_disagree = stats.disagree_triggers.load(Ordering::Relaxed);
                     if cur_disagree > last_disagree_count {
@@ -658,6 +680,13 @@ impl HybridEngine {
             });
         }
 
+        if self.config.cpu_threads > 0
+            && !self.mcgs.arena().node(root_id).bound_kind().is_proved()
+            && !stop.load(Ordering::Relaxed)
+        {
+            self.verify_final_root_candidates(root_id, root_pos, root_ab_best, &stats);
+        }
+
         let root_mlh = self.mcgs.arena().node(root_id).mlh();
         if root_mlh > 0.0 && root_mlh.is_finite() {
             self.last_root_mlh = Some(root_mlh);
@@ -674,7 +703,7 @@ impl HybridEngine {
 
         let best_move = self
             .mcgs
-            .select_best_move(root_id)
+            .select_best_move_with_history(root_id, root_pos, &root_history)
             .map(|c| c.mv)
             .or_else(|| final_info.pv.first().copied())
             .unwrap_or(root_moves.as_slice()[0]);
@@ -795,14 +824,14 @@ impl HybridEngine {
         root_gpu_q: f32,
         stop: &AtomicBool,
         stats: &AtomicStats,
-    ) -> bool {
+    ) -> (bool, Move) {
         if self.mcgs.arena().node(root_id).bound_kind().is_proved()
             && self
                 .mcgs
                 .select_best_move(root_id)
                 .is_some_and(|c| c.bound_kind.is_proved())
         {
-            return true;
+            return (true, Move::NONE);
         }
 
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
@@ -823,7 +852,7 @@ impl HybridEngine {
         stats.ab_probes.fetch_add(1, Ordering::Relaxed);
 
         if probe.depth == 0 && !probe.is_mate {
-            return false;
+            return (false, Move::NONE);
         }
 
         let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
@@ -840,12 +869,12 @@ impl HybridEngine {
         if probe.is_mate {
             apply_mate_clamp(&self.mcgs, root_id, root_pos, &[], &probe);
             stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
-            return true;
+            return (true, probe.best_move);
         }
 
-        if probe.score_cp.abs() >= 250 || disagree {
+        let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
+        if probe.score_cp.abs() >= 150 || disagree {
             let (lo_bp, hi_bp) = clamp_bounds_from_probe(&probe);
-            let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
             self.mcgs.apply_hard_clamp(
                 root_id,
                 BoundKind::HardClamp,
@@ -865,12 +894,153 @@ impl HybridEngine {
                 -10_000,
                 10_000,
                 clamp_cp_i16(probe.score_cp),
-                None,
-                0.0,
+                refutation,
+                0.22,
             );
         }
 
-        false
+        (false, probe.best_move)
+    }
+
+    /// Verifies top root candidates and `root_ab_best` via shallow Threat-NNUE alpha-beta before
+    /// final move commit so surging unprobed moves can never hang material or miss tactical refutations.
+    fn verify_final_root_candidates(
+        &self,
+        root_id: NodeId,
+        root_pos: &Position,
+        root_ab_best: Move,
+        stats: &AtomicStats,
+    ) {
+        let arena = self.mcgs.arena();
+        let root_node = arena.node(root_id);
+        let edges = arena.edges(root_node);
+        if edges.is_empty() {
+            return;
+        }
+
+        let mut ranked: Vec<(usize, u32, u16)> = edges
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                (
+                    idx,
+                    e.visits.load(Ordering::Relaxed),
+                    e.prior_q15.load(Ordering::Relaxed),
+                )
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+        let mut to_check: Vec<(usize, Move)> = Vec::with_capacity(5);
+        for &(idx, _, _) in ranked.iter().take(4) {
+            to_check.push((idx, edges[idx].mv));
+        }
+        if root_ab_best != Move::NONE
+            && !to_check.iter().any(|&(_, mv)| mv == root_ab_best)
+            && let Some(idx) = edges.iter().position(|e| e.mv == root_ab_best)
+        {
+            to_check.push((idx, root_ab_best));
+        }
+
+        let mut unprobed_moves: Vec<(usize, Move, NodeId)> = Vec::with_capacity(to_check.len());
+        for (edge_idx, mv) in to_check {
+            let edge = &edges[edge_idx];
+            let mut child_pos = *root_pos;
+            child_pos.make_move(mv);
+            let cid = {
+                let linked = edge.child_id();
+                if !linked.is_none() {
+                    linked
+                } else if let Some((created, _)) = arena.get_or_create_node(child_pos.hash) {
+                    match edge.child.compare_exchange(
+                        NodeId::NONE.0,
+                        created.0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => created,
+                        Err(actual) => NodeId(actual),
+                    }
+                } else {
+                    continue;
+                }
+            };
+            let cnode = arena.node(cid);
+            if cnode.bound_kind().is_proved() {
+                continue;
+            }
+            if cnode.ab_eval_cp.load(Ordering::Relaxed) == UNPROBED_CP {
+                unprobed_moves.push((edge_idx, mv, cid));
+            }
+        }
+        if unprobed_moves.is_empty() {
+            return;
+        }
+
+        let candidates: Vec<Move> = unprobed_moves.iter().map(|&(_, mv, _)| mv).collect();
+        let stop_flag = AtomicBool::new(false);
+        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let verified = searcher.verify_root_candidates(
+            root_pos,
+            &candidates,
+            self.config.ab_probe_depth.min(6),
+            6_000,
+            &stop_flag,
+        );
+        stats
+            .ab_probes
+            .fetch_add(verified.len() as u64, Ordering::Relaxed);
+
+        for (mv, root_probe) in verified {
+            let Some(&(edge_idx, _, child_id)) = unprobed_moves.iter().find(|&&(_, m, _)| m == mv)
+            else {
+                continue;
+            };
+            let mut child_pos = *root_pos;
+            child_pos.make_move(mv);
+            let child_probe = TacticalProbe {
+                score_cp: -root_probe.score_cp,
+                depth: root_probe.depth,
+                nodes: root_probe.nodes,
+                best_move: root_probe.best_move,
+                is_mate: root_probe.is_mate,
+                mate_plies: if root_probe.is_mate {
+                    -root_probe.mate_plies
+                } else {
+                    0
+                },
+                bound: root_probe.bound,
+            };
+            let path = [PathStep {
+                parent: root_id,
+                edge_idx: edge_idx as u32,
+                child: child_id,
+                pos_hash: child_pos.hash,
+            }];
+
+            if child_probe.is_mate {
+                apply_mate_clamp(&self.mcgs, child_id, &child_pos, &path, &child_probe);
+                stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // Clamp every verified root candidate tightly so tactical losses cannot hide behind
+                // optimistic neural priors or early unverified visits.
+                let (lo_bp, hi_bp) = clamp_bounds_from_probe(&child_probe);
+                let refutation =
+                    (child_probe.best_move != Move::NONE).then_some(child_probe.best_move);
+                self.mcgs.apply_hard_clamp(
+                    child_id,
+                    BoundKind::HardClamp,
+                    0,
+                    lo_bp,
+                    hi_bp,
+                    clamp_cp_i16(child_probe.score_cp),
+                    refutation,
+                    0.35,
+                );
+                self.mcgs.propagate_path_bounds(&path);
+                stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn build_search_info(
@@ -1321,7 +1491,7 @@ fn cpu_ab_worker(
         if probe.is_mate {
             apply_mate_clamp(mcgs, job.node_id, &job.pos, &job.path, &probe);
             stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
-        } else if probe.score_cp.abs() >= 250 || disagree {
+        } else if probe.score_cp.abs() >= 150 || disagree {
             let (lo_bp, hi_bp) = clamp_bounds_from_probe(&probe);
             let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
             mcgs.apply_hard_clamp(
@@ -1351,7 +1521,100 @@ fn cpu_ab_worker(
     }
 }
 
-/// Enqueues the top-3 root candidate child positions into the CPU AB worker queue at
+fn push_root_edge_probe(
+    mcgs: &McgsSearch,
+    root_id: NodeId,
+    root_pos: &Position,
+    edge_idx: usize,
+    probe_depth: u8,
+    ab_queue: &BoundedAbQueue,
+    already_probed: &mut Vec<(NodeId, u8)>,
+) {
+    let arena = mcgs.arena();
+    let edges = arena.edges(arena.node(root_id));
+    let Some(edge) = edges.get(edge_idx) else {
+        return;
+    };
+    let mut child_pos = *root_pos;
+    child_pos.make_move(edge.mv);
+
+    let child_id = {
+        let linked = edge.child_id();
+        if !linked.is_none() {
+            linked
+        } else {
+            let Some((created, _)) = arena.get_or_create_node(child_pos.hash) else {
+                return;
+            };
+            match edge.child.compare_exchange(
+                NodeId::NONE.0,
+                created.0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => created,
+                Err(actual) => NodeId(actual),
+            }
+        }
+    };
+
+    let child_node = arena.node(child_id);
+    if child_node.bound_kind().is_proved() {
+        return;
+    }
+    if already_probed
+        .iter()
+        .any(|&(nid, d)| nid == child_id && d >= probe_depth)
+    {
+        return;
+    }
+    already_probed.push((child_id, probe_depth));
+
+    let gpu_q = if child_node.visits.load(Ordering::Relaxed) > 0 {
+        child_node.avg_q()
+    } else {
+        -edge.avg_q()
+    };
+    let path = vec![PathStep {
+        parent: root_id,
+        edge_idx: edge_idx as u32,
+        child: child_id,
+        pos_hash: child_pos.hash,
+    }];
+    ab_queue.push_priority(ProbeJob {
+        node_id: child_id,
+        pos: child_pos,
+        path,
+        depth: probe_depth,
+        gpu_q,
+    });
+}
+
+/// Immediately enqueues a single surging root candidate at priority if not yet probed.
+fn enqueue_single_root_move_probe(
+    mcgs: &McgsSearch,
+    root_id: NodeId,
+    root_pos: &Position,
+    mv: Move,
+    probe_depth: u8,
+    ab_queue: &BoundedAbQueue,
+    already_probed: &mut Vec<(NodeId, u8)>,
+) {
+    let edges = mcgs.arena().edges(mcgs.arena().node(root_id));
+    if let Some(edge_idx) = edges.iter().position(|e| e.mv == mv) {
+        push_root_edge_probe(
+            mcgs,
+            root_id,
+            root_pos,
+            edge_idx,
+            probe_depth,
+            ab_queue,
+            already_probed,
+        );
+    }
+}
+
+/// Enqueues the top-5 root candidate child positions into the CPU AB worker queue at
 /// priority so sharp refutations at root are hard-clamped before visits accumulate.
 fn enqueue_root_watchdog_probes(
     mcgs: &McgsSearch,
@@ -1381,61 +1644,16 @@ fn enqueue_root_watchdog_probes(
         .collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
 
-    for &(edge_idx, _, _) in ranked.iter().take(3) {
-        let edge = &edges[edge_idx];
-        let mut child_pos = *root_pos;
-        child_pos.make_move(edge.mv);
-
-        let child_id = {
-            let linked = edge.child_id();
-            if !linked.is_none() {
-                linked
-            } else {
-                let Some((created, _)) = arena.get_or_create_node(child_pos.hash) else {
-                    continue;
-                };
-                match edge.child.compare_exchange(
-                    NodeId::NONE.0,
-                    created.0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => created,
-                    Err(actual) => NodeId(actual),
-                }
-            }
-        };
-
-        let child_node = arena.node(child_id);
-        if child_node.bound_kind().is_proved() {
-            continue;
-        }
-        if already_probed
-            .iter()
-            .any(|&(nid, d)| nid == child_id && d >= probe_depth)
-        {
-            continue;
-        }
-        already_probed.push((child_id, probe_depth));
-
-        let gpu_q = if child_node.visits.load(Ordering::Relaxed) > 0 {
-            child_node.avg_q()
-        } else {
-            -edge.avg_q()
-        };
-        let path = vec![PathStep {
-            parent: root_id,
-            edge_idx: edge_idx as u32,
-            child: child_id,
-            pos_hash: child_pos.hash,
-        }];
-        ab_queue.push_priority(ProbeJob {
-            node_id: child_id,
-            pos: child_pos,
-            path,
-            depth: probe_depth,
-            gpu_q,
-        });
+    for &(edge_idx, _, _) in ranked.iter().take(5) {
+        push_root_edge_probe(
+            mcgs,
+            root_id,
+            root_pos,
+            edge_idx,
+            probe_depth,
+            ab_queue,
+            already_probed,
+        );
     }
 }
 
