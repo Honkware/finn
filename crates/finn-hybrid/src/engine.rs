@@ -468,7 +468,7 @@ impl HybridEngine {
             let gpu_threads = self.config.gpu_threads.max(1);
             let cpu_threads = self.config.cpu_threads;
             let root_ab_threads = if cpu_threads >= 2 {
-                (cpu_threads / 2).clamp(1, 8)
+                (cpu_threads / 2).clamp(1, 32)
             } else {
                 0
             };

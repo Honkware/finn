@@ -56,7 +56,9 @@ pub struct TacticalSearcher {
     cont_hist: Box<[i16]>,
     cont_hist2: Box<[i16]>,
     pawn_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
+    non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
     static_evals: [i32; MAX_PLY + 4],
+    double_exts: [u8; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
     path_floor: [usize; MAX_PLY + 8],
     move_piece12: [u8; MAX_PLY + 4],
@@ -78,6 +80,11 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("pawn_corr side count");
+        let non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
+            vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
+                .into_boxed_slice()
+                .try_into()
+                .expect("non_pawn_corr side count");
         let capture_hist: Box<[[[i16; 6]; 64]; 12]> = vec![[[0i16; 6]; 64]; 12]
             .into_boxed_slice()
             .try_into()
@@ -97,7 +104,9 @@ impl TacticalSearcher {
             cont_hist: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist2: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             pawn_corr,
+            non_pawn_corr,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
+            double_exts: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
             path_floor: [0; MAX_PLY + 8],
             move_piece12: [NO_PREV_PIECE; MAX_PLY + 4],
@@ -739,8 +748,13 @@ impl TacticalSearcher {
             }
         }
 
+        if ply == 0 {
+            self.double_exts[0] = 0;
+        }
         let side_i = pos.side.index();
         let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+        let np_w_idx = non_pawn_corr_idx(pos, Color::White);
+        let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
         let raw_static_eval = if in_check {
             EVAL_NONE
         } else {
@@ -753,7 +767,9 @@ impl TacticalSearcher {
         let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
-            let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256;
+            let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256
+                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
+                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320;
             (raw_static_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
         self.static_evals[ply] = corrected_eval;
@@ -825,6 +841,7 @@ impl TacticalSearcher {
             let r = 2 + u8::from(depth >= 6) + ((corrected_eval - beta) / 250).clamp(0, 2) as u8;
             let undo = pos.make_null_move();
             self.acc_stack[ply + 1] = self.acc_stack[ply];
+            self.double_exts[ply + 1] = self.double_exts[ply];
             self.path_floor[ply + 1] = ply + 1;
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
             self.move_to[ply + 1] = 0;
@@ -842,7 +859,26 @@ impl TacticalSearcher {
                 return 0;
             }
             if score >= beta {
-                return if score >= MATE_THRESHOLD { beta } else { score };
+                let verified = if depth >= 12 {
+                    let v = self.pvs(
+                        pos,
+                        ply,
+                        depth.saturating_sub(1 + r),
+                        beta - 1,
+                        beta,
+                        false,
+                        stop,
+                    );
+                    if self.aborted {
+                        return 0;
+                    }
+                    v >= beta
+                } else {
+                    true
+                };
+                if verified {
+                    return if score >= MATE_THRESHOLD { beta } else { score };
+                }
             }
         }
 
@@ -994,8 +1030,8 @@ impl TacticalSearcher {
                 0
             };
 
-            // Singular extensions and multi-cut verification on deep TT moves.
-            let mut extension = 0u8;
+            // Singular extensions, double extensions, negative extensions, and multi-cut on deep TT moves.
+            let mut extension: i8 = 0;
             if ply > 0
                 && ply < MAX_PLY - 4
                 && depth >= 7
@@ -1025,9 +1061,18 @@ impl TacticalSearcher {
                         return 0;
                     }
                     if se_score < singular_beta {
-                        extension = 1;
+                        if !is_pv
+                            && se_score < singular_beta - 32
+                            && self.double_exts[ply] < 6
+                        {
+                            extension = 2;
+                        } else {
+                            extension = 1;
+                        }
                     } else if singular_beta >= beta {
                         return singular_beta;
+                    } else if tt_score >= beta || tt_score <= alpha {
+                        extension = -1;
                     }
                 }
             }
@@ -1079,6 +1124,8 @@ impl TacticalSearcher {
 
             self.acc_stack[ply + 1] = self.acc_stack[ply];
             self.acc_stack[ply + 1].update_for_move(&prev, mv, pos, &self.weights);
+            self.double_exts[ply + 1] =
+                self.double_exts[ply].saturating_add(u8::from(extension == 2));
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
                 ply + 1
             } else {
@@ -1087,7 +1134,7 @@ impl TacticalSearcher {
             self.move_piece12[ply + 1] = cur_pc12 as u8;
             self.move_to[ply + 1] = mv.to().index() as u8;
 
-            let new_depth = (depth - 1).saturating_add(extension);
+            let new_depth = ((depth as i16) - 1 + (extension as i16)).clamp(0, 120) as u8;
             let mut score;
 
             if moves_searched == 0 {
@@ -1265,11 +1312,10 @@ impl TacticalSearcher {
                 let residual = (best_score - raw_static_eval).clamp(-1_024, 1_024);
                 let weight =
                     ((depth as i32) * (depth as i32) + 2 * (depth as i32) + 1).min(128);
-                let entry = &mut self.pawn_corr[side_i][pawn_idx];
-                let old = *entry as i32;
-                let target = (residual * 256).clamp(-HIST_MAX, HIST_MAX);
-                let updated = (old * (256 - weight) + target * weight) / 256;
-                *entry = updated.clamp(-HIST_MAX, HIST_MAX) as i16;
+                update_corr_entry(&mut self.pawn_corr[side_i][pawn_idx], residual, weight);
+                let np_weight = (weight * 3 / 4).max(1);
+                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
+                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
             }
 
             let eval_to_store = if in_check { 0 } else { raw_static_eval };
@@ -1762,4 +1808,30 @@ pub fn static_exchange_eval(pos: &Position, mv: Move) -> i32 {
         gain[d] = -(-gain[d]).max(gain[d + 1]);
     }
     gain[0]
+}
+
+#[inline]
+fn non_pawn_corr_idx(pos: &Position, color: Color) -> usize {
+    let cbb = pos.color_bb[color.index()];
+    let n = cbb & pos.piece_bb[Piece::Knight.index()];
+    let b = cbb & pos.piece_bb[Piece::Bishop.index()];
+    let r = cbb & pos.piece_bb[Piece::Rook.index()];
+    let q = cbb & pos.piece_bb[Piece::Queen.index()];
+    let k = cbb & pos.piece_bb[Piece::King.index()];
+    let mut h = n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ r.wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ q.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ k.wrapping_mul(0xA5A3_564E_27F8_862D);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
+}
+
+#[inline]
+fn update_corr_entry(entry: &mut i16, residual: i32, weight: i32) {
+    let old = *entry as i32;
+    let target = (residual * 256).clamp(-HIST_MAX, HIST_MAX);
+    let updated = (old * (256 - weight) + target * weight) / 256;
+    *entry = updated.clamp(-HIST_MAX, HIST_MAX) as i16;
 }
