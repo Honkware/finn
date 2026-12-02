@@ -84,8 +84,10 @@ __global__ void finn_rmsnorm_kernel(
     const int warp = tid >> 5;
     const int nwarps = blockDim.x >> 5;
 
+    const bool row_aligned2 =
+        ((d_model & 1) == 0) && ((reinterpret_cast<uintptr_t>(row) & 3u) == 0);
     float local = 0.0f;
-    if ((d_model & 1) == 0) {
+    if (row_aligned2) {
         const int half2_n = d_model >> 1;
         const __half2* row2 = reinterpret_cast<const __half2*>(row);
         for (int i = tid; i < half2_n; i += blockDim.x) {
@@ -117,7 +119,11 @@ __global__ void finn_rmsnorm_kernel(
     __syncthreads();
 
     const float inv_rms = s_inv_rms;
-    if ((d_model & 1) == 0) {
+    const bool dst_aligned2 =
+        row_aligned2 && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0);
+    const bool gam_aligned2 =
+        dst_aligned2 && ((reinterpret_cast<uintptr_t>(gamma) & 3u) == 0);
+    if (gam_aligned2) {
         const int half2_n = d_model >> 1;
         const __half2* row2 = reinterpret_cast<const __half2*>(row);
         const __half2* gam2 = reinterpret_cast<const __half2*>(gamma);
@@ -126,6 +132,16 @@ __global__ void finn_rmsnorm_kernel(
             const float2 xv = __half22float2(row2[i]);
             const float2 gv = __half22float2(gam2[i]);
             dst2[i] = __floats2half2_rn(xv.x * inv_rms * gv.x, xv.y * inv_rms * gv.y);
+        }
+    } else if (dst_aligned2) {
+        const int half2_n = d_model >> 1;
+        const __half2* row2 = reinterpret_cast<const __half2*>(row);
+        __half2* dst2 = reinterpret_cast<__half2*>(dst);
+        for (int i = tid; i < half2_n; i += blockDim.x) {
+            const float2 xv = __half22float2(row2[i]);
+            const float g0 = __half2float(gamma[i * 2]);
+            const float g1 = __half2float(gamma[i * 2 + 1]);
+            dst2[i] = __floats2half2_rn(xv.x * inv_rms * g0, xv.y * inv_rms * g1);
         }
     } else {
         for (int d = tid; d < d_model; d += blockDim.x) {
@@ -177,17 +193,26 @@ __global__ void finn_swiglu_mul_kernel(
 ) {
     const size_t pair_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = pair_idx * 2;
-    if (base + 1 < n_elems) {
+    const bool aligned2 =
+        (((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up)) & 3u) == 0);
+    if (aligned2 && base + 1 < n_elems) {
         const __half2 g2 = reinterpret_cast<const __half2*>(gate)[pair_idx];
         const __half2 u2 = reinterpret_cast<const __half2*>(up)[pair_idx];
         const float2 gf = __half22float2(g2);
         const float2 uf = __half22float2(u2);
         reinterpret_cast<__half2*>(gate)[pair_idx] =
             __floats2half2_rn(silu_f(gf.x) * uf.x, silu_f(gf.y) * uf.y);
-    } else if (base < n_elems) {
-        const float g = __half2float(gate[base]);
-        const float u = __half2float(up[base]);
-        gate[base] = __float2half(silu_f(g) * u);
+    } else {
+        if (base < n_elems) {
+            const float g = __half2float(gate[base]);
+            const float u = __half2float(up[base]);
+            gate[base] = __float2half(silu_f(g) * u);
+        }
+        if (base + 1 < n_elems) {
+            const float g = __half2float(gate[base + 1]);
+            const float u = __half2float(up[base + 1]);
+            gate[base + 1] = __float2half(silu_f(g) * u);
+        }
     }
 }
 
