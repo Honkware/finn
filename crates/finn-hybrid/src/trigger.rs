@@ -34,7 +34,7 @@ impl Default for HybridConfig {
             cache_mb: 32,
             max_batch_size: 64,
             tier2_uncertainty_tau: 0.22,
-            tier2_entropy_tau: 1.6,
+            tier2_entropy_tau: 2.8,
             ab_probe_depth: 6,
             ab_probe_max_nodes: 25_000,
             disagree_tau: 0.25,

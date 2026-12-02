@@ -319,6 +319,7 @@ def train_stage1(
     log_every: int = 0,
     compile_model: bool = False,
     zero_history_init: bool = False,
+    symmetric_stm: bool = False,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
@@ -339,6 +340,9 @@ def train_stage1(
     if zero_history_init:
         with torch.no_grad():
             model.input_proj.weight[:, 13:104].zero_()
+    if symmetric_stm:
+        with torch.no_grad():
+            model.input_proj.weight[:, 108].zero_()
 
     optimizer = MuonAdamW.from_model(
         model,
@@ -463,9 +467,14 @@ def train_stage1(
             loss, metrics = compute_multitask_loss(out_t1, out_t2, batch, cfg=loss_cfg)
 
         loss.backward()
+        if symmetric_stm and model.input_proj.weight.grad is not None:
+            model.input_proj.weight.grad[:, 108].zero_()
         if grad_clip > 0.0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
+        if symmetric_stm:
+            with torch.no_grad():
+                model.input_proj.weight[:, 108].zero_()
 
         with torch.no_grad():
             pred_top1 = out_t2.policy_logits.argmax(dim=-1)
@@ -542,6 +551,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Zero input_proj history channels [13:104] after loading resume checkpoint",
     )
+    parser.add_argument(
+        "--symmetric-stm",
+        action="store_true",
+        help="Keep input_proj channel 108 (is_black) zeroed for White/Black perspective symmetry",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -571,6 +585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         quant_mode=args.quant_mode,
         compile_model=args.compile,
         zero_history_init=args.zero_history_init,
+        symmetric_stm=args.symmetric_stm,
         seed=args.seed,
     )
     print(
