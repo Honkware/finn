@@ -1,0 +1,553 @@
+"""Looped Smolgen chess transformer with Tier-1/Tier-2 state handoff and FINNWT01 export."""
+
+from __future__ import annotations
+
+import math
+import struct
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+FINN_MAGIC = b"FINNWT01"
+FINN_FORMAT_VERSION = 1
+FINN_HEADER_SIZE = 64
+FINN_ENTRY_SIZE = 64
+FINN_TENSOR_ALIGN = 64
+
+QUANT_MODE_IDS: dict[str, int] = {"fp16": 0, "int8": 1}
+DTYPE_F32 = 0
+DTYPE_F16 = 1
+DTYPE_I8 = 2
+DTYPE_SIZES: dict[int, int] = {DTYPE_F32: 4, DTYPE_F16: 2, DTYPE_I8: 1}
+
+BOARD_SQUARES = 64
+BASE_POLICY_MOVES = 1792
+POLICY_SIZE = 1858
+
+
+@dataclass(slots=True, frozen=True)
+class LoopedSmolgenConfig:
+    d_model: int
+    n_heads: int
+    d_ff: int
+    n_prelude: int
+    n_loop_layers: int
+    k_tier1: int
+    k_tier2: int
+    n_coda: int
+    smolgen_hidden: int
+    smolgen_gen_sz: int
+    input_planes: int = 112
+    policy_size: int = POLICY_SIZE
+    dropout: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.d_model <= 0 or self.n_heads <= 0 or self.d_model % self.n_heads != 0:
+            raise ValueError(
+                f"d_model ({self.d_model}) must be positive and divisible by n_heads ({self.n_heads})"
+            )
+        if self.k_tier1 < 1 or self.k_tier2 < self.k_tier1:
+            raise ValueError(f"invalid loop counts: k_tier1={self.k_tier1}, k_tier2={self.k_tier2}")
+        if self.policy_size != POLICY_SIZE:
+            raise ValueError(f"policy_size must be {POLICY_SIZE}, got {self.policy_size}")
+
+    @classmethod
+    def frontier(cls) -> LoopedSmolgenConfig:
+        """~118M unique parameters: 20 effective layers at Tier-1, 36 at Tier-2."""
+        return cls(
+            d_model=768,
+            n_heads=24,
+            d_ff=2048,
+            n_prelude=2,
+            n_loop_layers=8,
+            k_tier1=2,
+            k_tier2=4,
+            n_coda=2,
+            smolgen_hidden=64,
+            smolgen_gen_sz=256,
+        )
+
+    @classmethod
+    def micro(cls) -> LoopedSmolgenConfig:
+        """Small CPU-friendly config for fast unit and weight-export parity tests."""
+        return cls(
+            d_model=64,
+            n_heads=4,
+            d_ff=128,
+            n_prelude=1,
+            n_loop_layers=2,
+            k_tier1=1,
+            k_tier2=2,
+            n_coda=1,
+            smolgen_hidden=16,
+            smolgen_gen_sz=32,
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class ModelOutput:
+    wdl_logits: torch.Tensor
+    uncertainty_logvar: torch.Tensor
+    mlh: torch.Tensor
+    policy_logits: torch.Tensor
+
+
+def build_policy_index_tables() -> tuple[list[int], list[int], list[int], list[int]]:
+    """Build canonical White-perspective 1858-move tables matching crates/finn-core/src/encode.rs.
+
+    Returns (from_sq, to_sq, underpromo_to_file, underpromo_kind) where:
+    - from_sq, to_sq have length 1858 (indices 0..1792 base moves, 1792..1858 underpromotions).
+    - underpromo_to_file, underpromo_kind have length 66 (destination file 0..7, promo N/B/R 0..2).
+    """
+    queen_dirs = ((0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1))
+    knight_dirs = ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2))
+
+    from_sq: list[int] = []
+    to_sq: list[int] = []
+    for from_i in range(BOARD_SQUARES):
+        f0 = from_i & 7
+        r0 = from_i >> 3
+        for df, dr in queen_dirs:
+            f = f0 + df
+            r = r0 + dr
+            while 0 <= f < 8 and 0 <= r < 8:
+                from_sq.append(from_i)
+                to_sq.append(r * 8 + f)
+                f += df
+                r += dr
+        for df, dr in knight_dirs:
+            f = f0 + df
+            r = r0 + dr
+            if 0 <= f < 8 and 0 <= r < 8:
+                from_sq.append(from_i)
+                to_sq.append(r * 8 + f)
+
+    assert len(from_sq) == BASE_POLICY_MOVES
+
+    underpromo_to_file: list[int] = []
+    underpromo_kind: list[int] = []
+    for file_idx in range(8):
+        src = 6 * 8 + file_idx
+        for df in (-1, 0, 1):
+            tf = file_idx + df
+            if not (0 <= tf < 8):
+                continue
+            dst = 7 * 8 + tf
+            for kind in range(3):
+                from_sq.append(src)
+                to_sq.append(dst)
+                underpromo_to_file.append(tf)
+                underpromo_kind.append(kind)
+
+    assert len(from_sq) == POLICY_SIZE
+    return from_sq, to_sq, underpromo_to_file, underpromo_kind
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x_f32 = x.float()
+        rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f32 * rms).to(orig_dtype) * self.weight
+
+
+class QatLinear(nn.Linear):
+    """Linear layer with optional symmetric per-channel INT8 straight-through fake quantization."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = True,
+        qat_enabled: bool = False,
+    ) -> None:
+        super().__init__(in_features, out_features, bias=bias)
+        self.qat_enabled = qat_enabled
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight
+        if self.qat_enabled:
+            scale = weight.detach().abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127.0
+            quantized = torch.clamp(torch.round(weight / scale), -127.0, 127.0) * scale
+            weight = weight + (quantized - weight).detach()
+        return F.linear(x, weight, self.bias)
+
+
+class SmolgenAttention(nn.Module):
+    """Multi-head self-attention with dynamic board-level Smolgen logit bias."""
+
+    def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
+        super().__init__()
+        self.d_model = cfg.d_model
+        self.n_heads = cfg.n_heads
+        self.d_head = cfg.d_model // cfg.n_heads
+        self.smolgen_hidden = cfg.smolgen_hidden
+        self.smolgen_gen_sz = cfg.smolgen_gen_sz
+        self.dropout = cfg.dropout
+
+        self.qkv = QatLinear(cfg.d_model, 3 * cfg.d_model, bias=False, qat_enabled=qat_enabled)
+        self.out_proj = QatLinear(cfg.d_model, cfg.d_model, bias=False, qat_enabled=qat_enabled)
+
+        self.smolgen_compress = QatLinear(
+            cfg.d_model, cfg.smolgen_hidden, bias=False, qat_enabled=qat_enabled
+        )
+        self.smolgen_fc1 = QatLinear(
+            BOARD_SQUARES * cfg.smolgen_hidden,
+            cfg.smolgen_gen_sz,
+            bias=True,
+            qat_enabled=qat_enabled,
+        )
+        self.smolgen_norm = nn.LayerNorm(cfg.smolgen_gen_sz)
+        self.smolgen_fc2 = QatLinear(
+            cfg.smolgen_gen_sz,
+            cfg.n_heads * cfg.smolgen_gen_sz,
+            bias=True,
+            qat_enabled=qat_enabled,
+        )
+
+    def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
+        bsz = x.shape[0]
+        comp = self.smolgen_compress(x).reshape(bsz, BOARD_SQUARES * self.smolgen_hidden)
+        mid = F.silu(self.smolgen_norm(self.smolgen_fc1(comp)))
+        head_gen = F.silu(self.smolgen_fc2(mid)).view(bsz, self.n_heads, self.smolgen_gen_sz)
+        bias = torch.matmul(head_gen, smolgen_weight_gen).view(
+            bsz, self.n_heads, BOARD_SQUARES, BOARD_SQUARES
+        )
+
+        qkv = self.qkv(x).view(bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        attn_out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=bias.to(q.dtype),
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        merged = attn_out.transpose(1, 2).reshape(bsz, BOARD_SQUARES, self.d_model)
+        return self.out_proj(merged)
+
+
+class TransformerBlock(nn.Module):
+    """Pre-RMSNorm Smolgen attention block paired with a Pre-RMSNorm SwiGLU FFN."""
+
+    def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
+        super().__init__()
+        self.qat_enabled = qat_enabled
+        self.norm_attn = RMSNorm(cfg.d_model)
+        self.attn = SmolgenAttention(cfg, qat_enabled=qat_enabled)
+        self.norm_ffn = RMSNorm(cfg.d_model)
+        self.w_gate = QatLinear(cfg.d_model, cfg.d_ff, bias=False, qat_enabled=qat_enabled)
+        self.w_up = QatLinear(cfg.d_model, cfg.d_ff, bias=False, qat_enabled=qat_enabled)
+        self.w_down = QatLinear(cfg.d_ff, cfg.d_model, bias=False, qat_enabled=qat_enabled)
+        self.resid_drop = nn.Dropout(cfg.dropout) if cfg.dropout > 0.0 else nn.Identity()
+
+    def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
+        x = x + self.resid_drop(self.attn(self.norm_attn(x), smolgen_weight_gen))
+        h = self.norm_ffn(x)
+        ffn = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
+        return x + self.resid_drop(ffn)
+
+
+class PolicyHead(nn.Module):
+    """Factorized bilinear from/to policy head gathered into 1858 canonical Lc0 moves."""
+
+    def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
+        super().__init__()
+        d_policy = max(32, cfg.d_model // 6)
+        self.scale = d_policy**-0.5
+        self.from_proj = QatLinear(cfg.d_model, d_policy, bias=False, qat_enabled=qat_enabled)
+        self.to_proj = QatLinear(cfg.d_model, d_policy, bias=False, qat_enabled=qat_enabled)
+        self.underpromo_proj = QatLinear(d_policy, 3, bias=True, qat_enabled=qat_enabled)
+
+        from_sq, to_sq, promo_file, promo_kind = build_policy_index_tables()
+        self.register_buffer("from_idx", torch.tensor(from_sq, dtype=torch.long), persistent=False)
+        self.register_buffer("to_idx", torch.tensor(to_sq, dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "underpromo_to_file", torch.tensor(promo_file, dtype=torch.long), persistent=False
+        )
+        self.register_buffer(
+            "underpromo_kind", torch.tensor(promo_kind, dtype=torch.long), persistent=False
+        )
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        from_feat = self.from_proj(tokens)
+        to_feat = self.to_proj(tokens)
+        pair_logits = torch.matmul(from_feat, to_feat.transpose(-1, -2)) * self.scale
+        base_logits = pair_logits[:, self.from_idx, self.to_idx]
+
+        promo_rank = self.underpromo_proj(to_feat[:, 56:64, :])
+        promo_delta = promo_rank[:, self.underpromo_to_file, self.underpromo_kind]
+        return torch.cat(
+            [base_logits[:, :BASE_POLICY_MOVES], base_logits[:, BASE_POLICY_MOVES:] + promo_delta],
+            dim=-1,
+        )
+
+
+class LoopedSmolgenNet(nn.Module):
+    """Prelude -> weight-tied recurrent loop core -> coda transformer with 4 chess heads."""
+
+    def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+        self.input_proj = QatLinear(cfg.input_planes, cfg.d_model, bias=True, qat_enabled=qat_enabled)
+        self.pos_embed = nn.Parameter(torch.empty(1, BOARD_SQUARES, cfg.d_model))
+        self.smolgen_weight_gen = nn.Parameter(
+            torch.empty(cfg.smolgen_gen_sz, BOARD_SQUARES * BOARD_SQUARES)
+        )
+
+        self.prelude = nn.ModuleList(
+            [TransformerBlock(cfg, qat_enabled=qat_enabled) for _ in range(cfg.n_prelude)]
+        )
+        self.loop_blocks = nn.ModuleList(
+            [TransformerBlock(cfg, qat_enabled=qat_enabled) for _ in range(cfg.n_loop_layers)]
+        )
+        self.loop_step_embed = nn.Parameter(torch.empty(cfg.k_tier2, 1, cfg.d_model))
+        self.coda = nn.ModuleList(
+            [TransformerBlock(cfg, qat_enabled=qat_enabled) for _ in range(cfg.n_coda)]
+        )
+        self.final_norm = RMSNorm(cfg.d_model)
+
+        self.wdl_head = nn.Sequential(
+            QatLinear(cfg.d_model, cfg.d_model // 2, bias=True, qat_enabled=qat_enabled),
+            nn.SiLU(),
+            QatLinear(cfg.d_model // 2, 3, bias=True, qat_enabled=qat_enabled),
+        )
+        self.uncertainty_head = nn.Sequential(
+            QatLinear(cfg.d_model, max(16, cfg.d_model // 4), bias=True, qat_enabled=qat_enabled),
+            nn.SiLU(),
+            QatLinear(max(16, cfg.d_model // 4), 1, bias=True, qat_enabled=qat_enabled),
+        )
+        self.mlh_head = nn.Sequential(
+            QatLinear(cfg.d_model, max(16, cfg.d_model // 4), bias=True, qat_enabled=qat_enabled),
+            nn.SiLU(),
+            QatLinear(max(16, cfg.d_model // 4), 1, bias=True, qat_enabled=qat_enabled),
+        )
+        self.policy_head = PolicyHead(cfg, qat_enabled=qat_enabled)
+
+        self._reset_parameters()
+
+    def _reset_parameters(self) -> None:
+        if self.pos_embed.device.type == "meta":
+            return
+        nn.init.normal_(self.pos_embed, mean=0.0, std=0.02)
+        nn.init.normal_(self.loop_step_embed, mean=0.0, std=0.02)
+        nn.init.normal_(self.smolgen_weight_gen, mean=0.0, std=1.0 / math.sqrt(self.cfg.smolgen_gen_sz))
+
+        depth_scale = 1.0 / math.sqrt(
+            2.0 * (self.cfg.n_prelude + self.cfg.n_loop_layers * self.cfg.k_tier2 + self.cfg.n_coda)
+        )
+        for mod in self.modules():
+            if isinstance(mod, nn.Linear):
+                nn.init.normal_(mod.weight, mean=0.0, std=0.02)
+                if mod.bias is not None:
+                    nn.init.zeros_(mod.bias)
+        for block in (*self.prelude, *self.loop_blocks, *self.coda):
+            nn.init.normal_(block.attn.out_proj.weight, mean=0.0, std=0.02 * depth_scale)
+            nn.init.normal_(block.w_down.weight, mean=0.0, std=0.02 * depth_scale)
+
+    def set_qat(self, enabled: bool) -> None:
+        for mod in self.modules():
+            if isinstance(mod, (QatLinear, TransformerBlock)):
+                mod.qat_enabled = enabled
+
+    def _run_prelude(self, planes: torch.Tensor) -> torch.Tensor:
+        tokens = planes.transpose(1, 2).to(dtype=self.input_proj.weight.dtype)
+        x = self.input_proj(tokens) + self.pos_embed
+        for block in self.prelude:
+            x = block(x, self.smolgen_weight_gen)
+        return x
+
+    def _run_loops(self, state: torch.Tensor, start_k: int, end_k: int) -> torch.Tensor:
+        x = state
+        for step_idx in range(start_k, end_k):
+            x = x + self.loop_step_embed[step_idx]
+            for block in self.loop_blocks:
+                x = block(x, self.smolgen_weight_gen)
+        return x
+
+    def _run_coda_and_heads(self, state: torch.Tensor) -> ModelOutput:
+        x = state
+        for block in self.coda:
+            x = block(x, self.smolgen_weight_gen)
+        h = self.final_norm(x)
+        pooled = h.mean(dim=1)
+        return ModelOutput(
+            wdl_logits=self.wdl_head(pooled),
+            uncertainty_logvar=self.uncertainty_head(pooled).squeeze(-1).clamp(-8.0, 4.0),
+            mlh=F.softplus(self.mlh_head(pooled).squeeze(-1)),
+            policy_logits=self.policy_head(h),
+        )
+
+    def forward_tier1(self, planes: torch.Tensor) -> tuple[ModelOutput, torch.Tensor]:
+        """Run prelude + k_tier1 loops, cache loop_state before coda, and return Tier-1 output."""
+        x = self._run_prelude(planes)
+        loop_state = self._run_loops(x, 0, self.cfg.k_tier1)
+        return self._run_coda_and_heads(loop_state), loop_state
+
+    def forward_tier2(self, loop_state: torch.Tensor) -> ModelOutput:
+        """Resume from cached Tier-1 loop_state for loops k_tier1..k_tier2, then coda + heads."""
+        refined = self._run_loops(loop_state, self.cfg.k_tier1, self.cfg.k_tier2)
+        return self._run_coda_and_heads(refined)
+
+    def forward_full(self, planes: torch.Tensor, k_loops: int | None = None) -> ModelOutput:
+        """Single-call forward running prelude, k_loops (default k_tier2), coda, and heads."""
+        steps = self.cfg.k_tier2 if k_loops is None else k_loops
+        if steps < 0 or steps > self.cfg.k_tier2:
+            raise ValueError(f"k_loops ({steps}) must be in [0, {self.cfg.k_tier2}]")
+        x = self._run_prelude(planes)
+        loop_state = self._run_loops(x, 0, steps)
+        return self._run_coda_and_heads(loop_state)
+
+    def forward(self, planes: torch.Tensor, k_loops: int | None = None) -> ModelOutput:
+        return self.forward_full(planes, k_loops=k_loops)
+
+
+def _fnv1a_64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for byte in data:
+        h ^= byte
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _export_tensor_name(raw_name: str) -> str:
+    if raw_name.startswith("loop_blocks."):
+        return "loop." + raw_name[len("loop_blocks.") :]
+    if raw_name == "smolgen_weight_gen":
+        return "smolgen.weight_gen"
+    return raw_name
+
+
+def export_finn_weights(
+    model: LoopedSmolgenNet,
+    output_path: Path,
+    quant_mode: str = "int8",
+) -> dict[str, int]:
+    """Serialize LoopedSmolgenNet state_dict into 64-byte-aligned CRC32 FINNWT01 v1 binary format."""
+    if quant_mode not in QUANT_MODE_IDS:
+        raise ValueError(f"unsupported quant_mode {quant_mode!r}; choose from {sorted(QUANT_MODE_IDS)}")
+
+    cfg = model.cfg
+    records: list[tuple[str, int, tuple[int, ...], bytes]] = []
+    quantized_count = 0
+
+    with torch.no_grad():
+        state = model.state_dict()
+        for raw_name in sorted(state):
+            tensor = state[raw_name].detach().to(device="cpu", dtype=torch.float32).contiguous()
+            shape = tuple(int(d) for d in tensor.shape)
+            if len(shape) > 4:
+                raise ValueError(f"tensor {raw_name!r} has {len(shape)} dims (max 4)")
+            out_name = _export_tensor_name(raw_name)
+
+            if quant_mode == "int8" and tensor.ndim == 2:
+                max_abs = tensor.abs().amax(dim=1)
+                scales = torch.where(max_abs > 0.0, max_abs / 127.0, torch.full_like(max_abs, 1e-8))
+                q_int8 = torch.clamp(torch.round(tensor / scales.unsqueeze(1)), -127.0, 127.0).to(
+                    torch.int8
+                )
+                q_bytes = q_int8.numpy().tobytes()
+                s_bytes = scales.numpy().astype("<f4", copy=False).tobytes()
+                records.append((out_name, DTYPE_I8, shape, q_bytes))
+                records.append((f"{out_name}.scale", DTYPE_F32, (shape[0],), s_bytes))
+                quantized_count += 1
+            else:
+                clamped = tensor.clamp(-65504.0, 65504.0)
+                f16_bytes = clamped.numpy().astype("<f2").tobytes()
+                records.append((out_name, DTYPE_F16, shape, f16_bytes))
+
+    string_table = bytearray()
+    name_spans: list[tuple[int, int]] = []
+    for name, dtype, shape, payload in records:
+        expected_bytes = math.prod(shape) * DTYPE_SIZES[dtype]
+        if len(payload) != expected_bytes:
+            raise ValueError(f"tensor {name!r} size {len(payload)} != expected {expected_bytes}")
+        raw_utf8 = name.encode("utf-8")
+        name_spans.append((len(string_table), len(raw_utf8)))
+        string_table.extend(raw_utf8)
+
+    meta_end = FINN_HEADER_SIZE + len(records) * FINN_ENTRY_SIZE + len(string_table)
+    cursor = (meta_end + FINN_TENSOR_ALIGN - 1) & ~(FINN_TENSOR_ALIGN - 1)
+    offsets: list[int] = []
+    for _, _, _, payload in records:
+        offsets.append(cursor)
+        cursor = (cursor + len(payload) + FINN_TENSOR_ALIGN - 1) & ~(FINN_TENSOR_ALIGN - 1)
+
+    out = bytearray()
+    out.extend(FINN_MAGIC)
+    out.extend(
+        struct.pack(
+            "<14I",
+            FINN_FORMAT_VERSION,
+            cfg.d_model,
+            cfg.n_heads,
+            cfg.d_ff,
+            cfg.n_prelude,
+            cfg.n_loop_layers,
+            cfg.k_tier1,
+            cfg.k_tier2,
+            cfg.n_coda,
+            cfg.smolgen_hidden,
+            cfg.smolgen_gen_sz,
+            QUANT_MODE_IDS[quant_mode],
+            0,
+            len(records),
+        )
+    )
+    assert len(out) == FINN_HEADER_SIZE
+
+    for idx, (name, dtype, shape, payload) in enumerate(records):
+        shape4 = list(shape) + [0] * (4 - len(shape))
+        name_off, name_len = name_spans[idx]
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        out.extend(
+            struct.pack(
+                "<Q6I2Q4I",
+                _fnv1a_64(name.encode("utf-8")),
+                dtype,
+                len(shape),
+                shape4[0],
+                shape4[1],
+                shape4[2],
+                shape4[3],
+                offsets[idx],
+                len(payload),
+                crc,
+                name_off,
+                name_len,
+                0,
+            )
+        )
+
+    out.extend(string_table)
+    for idx, (_, _, _, payload) in enumerate(records):
+        if len(out) < offsets[idx]:
+            out.extend(b"\x00" * (offsets[idx] - len(out)))
+        out.extend(payload)
+    if len(out) < cursor:
+        out.extend(b"\x00" * (cursor - len(out)))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(bytes(out))
+
+    unique_params = sum(p.numel() for p in set(model.parameters()))
+    return {
+        "tensors": len(records),
+        "quantized_tensors": quantized_count,
+        "bytes": len(out),
+        "params": unique_params,
+    }

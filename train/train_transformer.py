@@ -1,0 +1,368 @@
+"""Stage-1 training loop for LoopedSmolgenNet with multi-head loss, MuonAdamW, and INT8 QAT."""
+
+from __future__ import annotations
+
+import argparse
+import math
+from collections.abc import Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from train.models.looped_smolgen import (
+    LoopedSmolgenConfig,
+    LoopedSmolgenNet,
+    ModelOutput,
+    POLICY_SIZE,
+    export_finn_weights,
+)
+from train.muon import MuonAdamW
+
+
+@dataclass(slots=True, frozen=True)
+class LossConfig:
+    wdl_weight: float = 1.0
+    uncertainty_weight: float = 0.25
+    policy_weight: float = 1.0
+    mlh_weight: float = 0.05
+    tier1_wdl_weight: float = 0.5
+    consistency_weight: float = 0.5
+    huber_delta: float = 10.0
+
+
+@dataclass(slots=True, frozen=True)
+class TrainingBatch:
+    planes: torch.Tensor
+    wdl: torch.Tensor
+    policy: torch.Tensor
+    mlh: torch.Tensor
+    weight: torch.Tensor
+
+    def to(self, device: torch.device | str) -> TrainingBatch:
+        return TrainingBatch(
+            planes=self.planes.to(device, non_blocking=True),
+            wdl=self.wdl.to(device, non_blocking=True),
+            policy=self.policy.to(device, non_blocking=True),
+            mlh=self.mlh.to(device, non_blocking=True),
+            weight=self.weight.to(device, non_blocking=True),
+        )
+
+
+def compute_multitask_loss(
+    out_t1: ModelOutput,
+    out_t2: ModelOutput,
+    batch: TrainingBatch,
+    cfg: LossConfig = LossConfig(),
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute weighted WDL CE, heteroscedastic NLL, policy KL/CE, MLH Huber, and Tier-1->2 consistency."""
+    sample_w = batch.weight.float().clamp_min(1e-6)
+    norm_w = sample_w / sample_w.mean().clamp_min(1e-6)
+
+    target_wdl = batch.wdl.float()
+    wdl_t2_per = -(target_wdl * F.log_softmax(out_t2.wdl_logits.float(), dim=-1)).sum(dim=-1)
+    wdl_t1_per = -(target_wdl * F.log_softmax(out_t1.wdl_logits.float(), dim=-1)).sum(dim=-1)
+
+    probs_t2 = F.softmax(out_t2.wdl_logits.float(), dim=-1)
+    q_pred = probs_t2[:, 0] - probs_t2[:, 2]
+    q_target = target_wdl[:, 0] - target_wdl[:, 2]
+    logvar = out_t2.uncertainty_logvar.float()
+    het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred - q_target).pow(2) + logvar)
+
+    if batch.policy.ndim == 1:
+        policy_per = F.cross_entropy(out_t2.policy_logits.float(), batch.policy.long(), reduction="none")
+    else:
+        policy_target = batch.policy.float()
+        policy_per = -(policy_target * F.log_softmax(out_t2.policy_logits.float(), dim=-1)).sum(dim=-1)
+
+    mlh_per = F.huber_loss(
+        out_t2.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
+    )
+
+    # Gate Tier-1->Tier-2 distillation by position confidence so easy boards align closely
+    # while hard tactical positions retain extra Tier-2 depth capacity.
+    easy_gate = torch.exp(-2.0 * (q_pred.detach() - q_target).abs())
+    t2_wdl_probs = probs_t2.detach()
+    t2_pol_probs = F.softmax(out_t2.policy_logits.float().detach(), dim=-1)
+    cons_wdl = F.kl_div(
+        F.log_softmax(out_t1.wdl_logits.float(), dim=-1), t2_wdl_probs, reduction="none"
+    ).sum(dim=-1)
+    cons_pol = F.kl_div(
+        F.log_softmax(out_t1.policy_logits.float(), dim=-1), t2_pol_probs, reduction="none"
+    ).sum(dim=-1)
+    cons_per = easy_gate * (cons_wdl + 0.5 * cons_pol)
+
+    wdl_loss = (wdl_t2_per * norm_w).mean()
+    wdl_t1_loss = (wdl_t1_per * norm_w).mean()
+    het_loss = (het_nll_per * norm_w).mean()
+    policy_loss = (policy_per * norm_w).mean()
+    mlh_loss = (mlh_per * norm_w).mean()
+    consistency_loss = (cons_per * norm_w).mean()
+
+    total = (
+        cfg.wdl_weight * wdl_loss
+        + cfg.tier1_wdl_weight * wdl_t1_loss
+        + cfg.uncertainty_weight * het_loss
+        + cfg.policy_weight * policy_loss
+        + cfg.mlh_weight * mlh_loss
+        + cfg.consistency_weight * consistency_loss
+    )
+    metrics = {
+        "total": float(total.detach().item()),
+        "wdl": float(wdl_loss.detach().item()),
+        "uncertainty_nll": float(het_loss.detach().item()),
+        "policy": float(policy_loss.detach().item()),
+        "mlh": float(mlh_loss.detach().item()),
+        "consistency": float(consistency_loss.detach().item()),
+    }
+    return total, metrics
+
+
+class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
+    """Loads one or more .npz shards containing planes, wdl, policy, mlh, and optional weights."""
+
+    def __init__(self, path: Path) -> None:
+        if path.is_dir():
+            shard_paths = sorted(path.glob("*.npz"))
+        else:
+            shard_paths = [path]
+        if not shard_paths:
+            raise FileNotFoundError(f"no .npz shards found at {path}")
+
+        planes_list: list[np.ndarray] = []
+        wdl_list: list[np.ndarray] = []
+        policy_list: list[np.ndarray] = []
+        mlh_list: list[np.ndarray] = []
+        weight_list: list[np.ndarray] = []
+
+        for shard in shard_paths:
+            with np.load(shard) as data:
+                planes_arr = np.asarray(data["planes"], dtype=np.float32)
+                wdl_arr = np.asarray(data["wdl"], dtype=np.float32)
+                pol_raw = data["policy"]
+                policy_arr = (
+                    np.asarray(pol_raw, dtype=np.int64)
+                    if pol_raw.ndim == 1
+                    else np.asarray(pol_raw, dtype=np.float32)
+                )
+                mlh_arr = np.asarray(data["mlh"], dtype=np.float32)
+                if "weight" in data:
+                    w_arr = np.asarray(data["weight"], dtype=np.float32)
+                else:
+                    w_arr = np.ones(planes_arr.shape[0], dtype=np.float32)
+
+                planes_list.append(planes_arr)
+                wdl_list.append(wdl_arr)
+                policy_list.append(policy_arr)
+                mlh_list.append(mlh_arr)
+                weight_list.append(w_arr)
+
+        self.planes = torch.from_numpy(np.concatenate(planes_list, axis=0))
+        self.wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
+        self.policy = torch.from_numpy(np.concatenate(policy_list, axis=0))
+        self.mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
+        self.weight = torch.from_numpy(np.concatenate(weight_list, axis=0))
+
+    def __len__(self) -> int:
+        return int(self.planes.shape[0])
+
+    def __getitem__(
+        self, idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            self.planes[idx],
+            self.wdl[idx],
+            self.policy[idx],
+            self.mlh[idx],
+            self.weight[idx],
+        )
+
+
+def make_synthetic_batch(
+    batch_size: int,
+    seed: int = 0,
+    device: torch.device | str = "cpu",
+    soft_policy: bool = False,
+) -> TrainingBatch:
+    """Create a deterministic synthetic training batch for smoke runs and unit tests."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    planes = torch.bernoulli(torch.full((batch_size, 112, 64), 0.12), generator=gen)
+    wdl_logits = torch.randn((batch_size, 3), generator=gen)
+    wdl = F.softmax(wdl_logits, dim=-1)
+    if soft_policy:
+        policy = F.softmax(torch.randn((batch_size, POLICY_SIZE), generator=gen), dim=-1)
+    else:
+        policy = torch.randint(0, POLICY_SIZE, (batch_size,), generator=gen, dtype=torch.long)
+    mlh = torch.rand((batch_size,), generator=gen) * 60.0 + 4.0
+    weight = torch.ones((batch_size,), dtype=torch.float32)
+    return TrainingBatch(planes=planes, wdl=wdl, policy=policy, mlh=mlh, weight=weight).to(device)
+
+
+def cosine_lr_multiplier(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    min_ratio: float = 0.1,
+) -> float:
+    if total_steps <= 1:
+        return 1.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, progress))
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
+def train_stage1(
+    cfg: LoopedSmolgenConfig,
+    *,
+    data_path: Path | None = None,
+    smoke: bool = False,
+    steps: int = 20,
+    batch_size: int = 16,
+    lr: float = 3e-3,
+    adamw_lr: float = 3e-4,
+    weight_decay: float = 0.01,
+    grad_clip: float = 1.0,
+    warmup_steps: int = 4,
+    qat_start_step: int | None = None,
+    loss_cfg: LossConfig = LossConfig(),
+    output_finn: Path | None = None,
+    quant_mode: str = "int8",
+    seed: int = 42,
+) -> dict[str, float]:
+    """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
+    if not smoke and data_path is None:
+        raise ValueError("pass either data_path or smoke=True")
+
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
+    optimizer = MuonAdamW.from_model(
+        model,
+        lr=lr,
+        adamw_lr=adamw_lr,
+        weight_decay=weight_decay,
+    )
+    base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
+
+    loader_iter = None
+    loader = None
+    if not smoke and data_path is not None:
+        dataset = NpzShardDataset(data_path)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
+        loader_iter = iter(loader)
+
+    first_loss = 0.0
+    last_metrics: dict[str, float] = {}
+    model.train()
+
+    for step in range(steps):
+        if qat_start_step is not None and step == qat_start_step:
+            model.set_qat(True)
+
+        mult = cosine_lr_multiplier(step, steps, warmup_steps)
+        for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
+            group["lr"] = base_lr * mult
+
+        if smoke:
+            batch = make_synthetic_batch(batch_size, seed=seed + step, device=device)
+        else:
+            assert loader is not None and loader_iter is not None
+            try:
+                raw_planes, raw_wdl, raw_pol, raw_mlh, raw_w = next(loader_iter)
+            except StopIteration:
+                loader_iter = iter(loader)
+                raw_planes, raw_wdl, raw_pol, raw_mlh, raw_w = next(loader_iter)
+            batch = TrainingBatch(
+                planes=raw_planes,
+                wdl=raw_wdl,
+                policy=raw_pol,
+                mlh=raw_mlh,
+                weight=raw_w,
+            ).to(device)
+
+        optimizer.zero_grad(set_to_none=True)
+        autocast_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if use_bf16
+            else nullcontext()
+        )
+        with autocast_ctx:
+            out_t1, loop_state = model.forward_tier1(batch.planes)
+            out_t2 = model.forward_tier2(loop_state)
+            loss, metrics = compute_multitask_loss(out_t1, out_t2, batch, cfg=loss_cfg)
+
+        loss.backward()
+        if grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        optimizer.step()
+
+        if step == 0:
+            first_loss = metrics["total"]
+        last_metrics = metrics
+
+    summary = {
+        "steps": float(steps),
+        "initial_loss": first_loss,
+        "final_loss": last_metrics.get("total", 0.0),
+        "wdl": last_metrics.get("wdl", 0.0),
+        "uncertainty_nll": last_metrics.get("uncertainty_nll", 0.0),
+        "policy": last_metrics.get("policy", 0.0),
+        "mlh": last_metrics.get("mlh", 0.0),
+        "consistency": last_metrics.get("consistency", 0.0),
+    }
+
+    if output_finn is not None:
+        model.eval()
+        export_info = export_finn_weights(model, output_finn, quant_mode=quant_mode)
+        summary["exported_bytes"] = float(export_info["bytes"])
+        summary["exported_tensors"] = float(export_info["tensors"])
+
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
+    parser.add_argument("--config", choices=("micro", "frontier"), default="micro")
+    parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
+    parser.add_argument("--smoke", action="store_true", help="Run synthetic smoke training")
+    parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=3e-3, help="Muon LR for 2D hidden weights")
+    parser.add_argument("--adamw-lr", type=float, default=3e-4, help="AdamW LR for heads/norms/embeds")
+    parser.add_argument("--qat-start-step", type=int, default=None)
+    parser.add_argument("--output-finn", type=Path, default=None)
+    parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    cfg = LoopedSmolgenConfig.frontier() if args.config == "frontier" else LoopedSmolgenConfig.micro()
+    stats = train_stage1(
+        cfg,
+        data_path=args.data_dir,
+        smoke=args.smoke,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        adamw_lr=args.adamw_lr,
+        qat_start_step=args.qat_start_step,
+        output_finn=args.output_finn,
+        quant_mode=args.quant_mode,
+        seed=args.seed,
+    )
+    print(
+        f"stage1 done steps={int(stats['steps'])} "
+        f"initial_loss={stats['initial_loss']:.4f} final_loss={stats['final_loss']:.4f}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
