@@ -688,3 +688,59 @@ fn mcgs_tree_reuse_preserves_subtree_across_moves() {
     assert_eq!(fresh, NodeId(0));
     assert_eq!(tight.arena().node_count(), 1);
 }
+
+#[test]
+fn mlh_utility_prefers_fast_wins_and_stubborn_losses() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+
+    // Winning root (Q > 0): identical Q and priors, but e4 has shorter MLH (6 vs 40).
+    let win_search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = win_search.get_or_create_root(&start).unwrap();
+    win_search.apply_eval(root, [0.9, 0.05, 0.05], 0.0, 0.2, 25.0, &[e4, d4], &[0.5, 0.5]);
+    for _ in 0..2 {
+        if let SelectOutcome::Leaf { node, path, pos, .. } = win_search.select(root, &start, &[]) {
+            let mut after_e4 = start;
+            after_e4.make_move(e4);
+            let mlh = if pos.hash == after_e4.hash { 6.0 } else { 40.0 };
+            let mut replies = MoveList::new();
+            pos.generate_legal_moves(&mut replies);
+            let p = vec![1.0 / replies.len() as f32; replies.len()];
+            win_search.apply_eval(node, [0.05, 0.05, 0.9], 0.0, 0.2, mlh, replies.as_slice(), &p);
+            win_search.backup_path(&path, [0.05, 0.05, 0.9], None);
+        }
+    }
+    match win_search.select(root, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => {
+            let chosen = win_search.arena().edges(win_search.arena().node(root))[path[0].edge_idx as usize].mv;
+            assert_eq!(chosen, e4, "winning position should prefer shorter-MLH move");
+        }
+        other => panic!("expected Leaf, got {other:?}"),
+    }
+
+    // Losing root (Q < 0): identical Q and priors, d4 has longer MLH (45 vs 5) -> preferred.
+    let lose_search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root2 = lose_search.get_or_create_root(&start).unwrap();
+    lose_search.apply_eval(root2, [0.05, 0.05, 0.9], 0.0, 0.2, 25.0, &[e4, d4], &[0.5, 0.5]);
+    for _ in 0..2 {
+        if let SelectOutcome::Leaf { node, path, pos, .. } = lose_search.select(root2, &start, &[]) {
+            let mut after_e4 = start;
+            after_e4.make_move(e4);
+            let mlh = if pos.hash == after_e4.hash { 5.0 } else { 45.0 };
+            let mut replies = MoveList::new();
+            pos.generate_legal_moves(&mut replies);
+            let p = vec![1.0 / replies.len() as f32; replies.len()];
+            lose_search.apply_eval(node, [0.9, 0.05, 0.05], 0.0, 0.2, mlh, replies.as_slice(), &p);
+            lose_search.backup_path(&path, [0.9, 0.05, 0.05], None);
+        }
+    }
+    match lose_search.select(root2, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => {
+            let chosen = lose_search.arena().edges(lose_search.arena().node(root2))[path[0].edge_idx as usize].mv;
+            assert_eq!(chosen, d4, "losing position should prefer longer-MLH defense");
+        }
+        other => panic!("expected Leaf, got {other:?}"),
+    }
+}
+

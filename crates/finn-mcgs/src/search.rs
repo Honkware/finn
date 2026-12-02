@@ -18,6 +18,7 @@ pub struct McgsConfig {
     pub fpu_reduction: f32,
     pub virtual_loss: f32,
     pub minimax_blend_visits: u32,
+    pub mlh_weight: f32,
 }
 
 impl Default for McgsConfig {
@@ -29,6 +30,7 @@ impl Default for McgsConfig {
             fpu_reduction: 0.33,
             virtual_loss: 1.0,
             minimax_blend_visits: 32,
+            mlh_weight: 0.035,
         }
     }
 }
@@ -397,6 +399,7 @@ impl McgsSearch {
         let sqrt_parent = (n_total as f32).sqrt();
 
         let parent_q = parent.effective_q(self.config.minimax_blend_visits);
+        let parent_mlh = parent.mlh();
         let fpu = (parent_q - self.config.fpu_reduction * visited_policy_sum.min(1.0).sqrt())
             .clamp(-1.0, 1.0);
 
@@ -447,6 +450,20 @@ impl McgsSearch {
                 self.edge_effective_q(edge, child_opt)
             };
 
+            // Moves-Left-Head tie-breaker: prefer shorter paths when winning, longer defense when losing.
+            if self.config.mlh_weight > 0.0
+                && parent_mlh > 0.5
+                && q.abs() > 0.05
+                && let Some(child) = child_opt
+            {
+                let child_mlh = child.mlh();
+                if child_mlh > 0.5 {
+                    let m_delta = ((child_mlh + 1.0 - parent_mlh) / 20.0).clamp(-1.0, 1.0);
+                    let m_bonus = (-self.config.mlh_weight * q * m_delta).clamp(-0.04, 0.04);
+                    q = (q + m_bonus).clamp(-1.0, 1.0);
+                }
+            }
+
             if eif > 0 {
                 let denom = (ev + eif) as f32;
                 q = (q * ev as f32 - self.config.virtual_loss * eif as f32) / denom;
@@ -463,7 +480,8 @@ impl McgsSearch {
         best_idx.unwrap_or(best_loss_idx)
     }
 
-    /// Computes edge value from parent's perspective, enforcing child hard-clamps and proved bounds.
+    /// Computes edge value from parent's perspective, blending deeper transposed child Q
+    /// values (without polluting path-local repetition draws) and enforcing hard clamps.
     fn edge_effective_q(&self, edge: &GraphEdge, child_opt: Option<&GraphNode>) -> f32 {
         let mut q = edge.avg_q();
         let Some(child) = child_opt else {
@@ -474,6 +492,17 @@ impl McgsSearch {
             BoundKind::ProvedWin => return -1.0,
             BoundKind::ProvedDraw => return 0.0,
             BoundKind::HardClamp | BoundKind::None => {}
+        }
+        let ev = edge.visits.load(Ordering::Relaxed);
+        let child_visits = child.visits.load(Ordering::Relaxed);
+        if child_visits > ev {
+            let child_q_parent = -child.effective_q(self.config.minimax_blend_visits);
+            // Preserve exact 0.0 path-local repetition draws on cyclic edges even when the
+            // transposed ancestor node has a non-draw evaluation via non-cyclic paths.
+            if !(q.abs() < 1e-4 && child_q_parent.abs() > 0.05) {
+                let trans_w = ((child_visits - ev) as f32 / child_visits as f32).min(0.75);
+                q = q * (1.0 - trans_w) + child_q_parent * trans_w;
+            }
         }
         let child_lo = child.clamp_lo_bp.load(Ordering::Acquire) as f32 / BP_SCALE;
         let child_hi = child.clamp_hi_bp.load(Ordering::Acquire) as f32 / BP_SCALE;
