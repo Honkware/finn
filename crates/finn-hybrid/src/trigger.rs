@@ -13,6 +13,7 @@ pub struct HybridConfig {
     pub hash_mb: usize,
     pub cache_mb: usize,
     pub max_batch_size: usize,
+    pub policy_temp: f32,
     pub tier2_uncertainty_tau: f32,
     pub tier2_entropy_tau: f32,
     pub ab_probe_depth: u8,
@@ -33,7 +34,8 @@ impl Default for HybridConfig {
             hash_mb: 32,
             cache_mb: 32,
             max_batch_size: 64,
-            tier2_uncertainty_tau: 0.22,
+            policy_temp: 1.0,
+            tier2_uncertainty_tau: 0.42,
             tier2_entropy_tau: 2.8,
             ab_probe_depth: 6,
             ab_probe_max_nodes: 25_000,
@@ -75,7 +77,7 @@ pub fn evaluate_triggers(
         .is_some_and(|cp| (gpu_q - TacticalSearcher::cp_to_wdl_q(cp)).abs() >= config.disagree_tau);
 
     let already_probed = (node_flags & FLAG_CPU_PROBED) != 0;
-    let trigger_ab = !already_probed && (qs_spike || uncertain || disagreement);
+    let trigger_ab = !already_probed && (qs_spike || disagreement);
     let ab_depth = if disagreement {
         config.ab_probe_depth.saturating_add(2)
     } else {
@@ -132,10 +134,10 @@ pub fn clamp_bounds_from_probe(probe: &TacticalProbe) -> (i16, i16) {
     let q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
     let center_bp = (q * BP_SCALE).round().clamp(-10_000.0, 10_000.0) as i32;
     // Keep decisive tactical swings and deep AB probes tightly clamped while giving shallow
-    // verification probes enough room for the GPU transformer's positional judgment.
+    // quiet probes enough room for the GPU transformer's positional judgment.
     let margin_bp = if probe.score_cp.abs() >= 400 {
         500
-    } else if probe.depth >= 10 {
+    } else if probe.score_cp.abs() >= 250 || probe.depth >= 10 {
         650
     } else if probe.depth >= 7 {
         950
@@ -167,8 +169,8 @@ mod tests {
         let cfg = HybridConfig::default();
         let calm = EvalOut {
             wdl: [0.25, 0.50, 0.25],
-            uncertainty: 0.10,
-            policy_entropy: 1.0,
+            uncertainty: 0.35,
+            policy_entropy: 2.3,
             mlh: 25.0,
             tier: 1,
             hidden_slot: 0,
@@ -178,15 +180,19 @@ mod tests {
         assert!(!d0.trigger_ab);
         assert!(!d0.disagreement);
 
-        // High uncertainty promotes Tier-2 and requests AB.
+        // High uncertainty promotes Tier-2 without flooding the tactical AB queue.
         let uncertain = EvalOut {
-            uncertainty: 0.25,
+            uncertainty: 0.45,
             ..calm
         };
         let d1 = evaluate_triggers(&cfg, &uncertain, 0, false, None);
         assert!(d1.promote_tier2);
-        assert!(d1.trigger_ab);
-        assert_eq!(d1.ab_depth, cfg.ab_probe_depth);
+        assert!(!d1.trigger_ab);
+
+        // Quiescence spike triggers standard-depth AB probe.
+        let d_qs = evaluate_triggers(&cfg, &calm, 0, true, None);
+        assert!(d_qs.trigger_ab);
+        assert_eq!(d_qs.ab_depth, cfg.ab_probe_depth);
 
         // Large GPU vs CPU disagreement boosts AB depth by +2.
         let d2 = evaluate_triggers(&cfg, &calm, 0, false, Some(450));

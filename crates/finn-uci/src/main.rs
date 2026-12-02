@@ -19,6 +19,11 @@ struct UciOptions {
     gpu_ids: Vec<usize>,
     hash_mb: usize,
     arena_mb: usize,
+    max_batch_size: usize,
+    policy_temp_pct: usize,
+    c_puct_pct: usize,
+    tier2_unc_pct: usize,
+    tier2_ent_pct: usize,
     syzygy_path: String,
     weights_file: String,
     nnue_file: String,
@@ -34,6 +39,11 @@ impl Default for UciOptions {
             gpu_ids: vec![0],
             hash_mb: 32,
             arena_mb: 64,
+            max_batch_size: 64,
+            policy_temp_pct: 100,
+            c_puct_pct: 175,
+            tier2_unc_pct: 42,
+            tier2_ent_pct: 280,
             syzygy_path: String::new(),
             weights_file: String::new(),
             nnue_file: String::new(),
@@ -108,15 +118,21 @@ fn build_default_engine(opts: &UciOptions) -> HybridEngine {
 
 fn config_from_options(opts: &UciOptions) -> HybridConfig {
     let num_gpus = opts.gpu_ids.len().clamp(1, 8);
-    HybridConfig {
+    let mut cfg = HybridConfig {
         cpu_threads: opts.cpu_threads.max(1),
         gpu_threads: opts.gpu_threads.max(1),
         num_gpus,
         arena_mb: opts.arena_mb.max(8),
         hash_mb: opts.hash_mb.max(1),
         cache_mb: (opts.hash_mb / 2).clamp(4, 1024),
+        max_batch_size: opts.max_batch_size.clamp(16, 512),
+        policy_temp: (opts.policy_temp_pct as f32 / 100.0).clamp(0.5, 2.0),
+        tier2_uncertainty_tau: (opts.tier2_unc_pct as f32 / 100.0).clamp(0.05, 2.0),
+        tier2_entropy_tau: (opts.tier2_ent_pct as f32 / 100.0).clamp(0.5, 6.0),
         ..HybridConfig::default()
-    }
+    };
+    cfg.mcgs.c_puct_init = (opts.c_puct_pct as f32 / 100.0).clamp(0.5, 4.0);
+    cfg
 }
 
 fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
@@ -198,6 +214,11 @@ fn handle_uci() {
     emit_line("option name GPUs type string default 0");
     emit_line("option name Hash type spin default 32 min 1 max 262144");
     emit_line("option name ArenaMB type spin default 64 min 8 max 262144");
+    emit_line("option name MaxBatchSize type spin default 64 min 16 max 512");
+    emit_line("option name PolicyTemp type spin default 100 min 50 max 200");
+    emit_line("option name CPuct type spin default 175 min 50 max 400");
+    emit_line("option name Tier2UncTau type spin default 42 min 5 max 200");
+    emit_line("option name Tier2EntTau type spin default 280 min 50 max 600");
     emit_line("option name SyzygyPath type string default <empty>");
     emit_line("option name WeightsFile type string default <empty>");
     emit_line("option name NnueFile type string default <empty>");
@@ -256,6 +277,36 @@ fn handle_setoption(state: &mut UciState, line: &str) {
         "arenamb" => {
             if let Ok(v) = value.parse::<usize>() {
                 state.opts.arena_mb = v.clamp(8, 262_144);
+                state.dirty_engine = true;
+            }
+        }
+        "maxbatchsize" => {
+            if let Ok(v) = value.parse::<usize>() {
+                state.opts.max_batch_size = v.clamp(16, 512);
+                state.dirty_engine = true;
+            }
+        }
+        "policytemp" => {
+            if let Ok(v) = value.parse::<usize>() {
+                state.opts.policy_temp_pct = v.clamp(50, 200);
+                state.dirty_engine = true;
+            }
+        }
+        "cpuct" => {
+            if let Ok(v) = value.parse::<usize>() {
+                state.opts.c_puct_pct = v.clamp(50, 400);
+                state.dirty_engine = true;
+            }
+        }
+        "tier2unctau" => {
+            if let Ok(v) = value.parse::<usize>() {
+                state.opts.tier2_unc_pct = v.clamp(5, 200);
+                state.dirty_engine = true;
+            }
+        }
+        "tier2enttau" => {
+            if let Ok(v) = value.parse::<usize>() {
+                state.opts.tier2_ent_pct = v.clamp(50, 600);
                 state.dirty_engine = true;
             }
         }

@@ -231,12 +231,15 @@ impl Tier2Queue {
         q.push_back(job);
     }
 
-    fn drain_up_to(&self, max_items: usize, out: &mut Vec<Tier2Job>) {
+    fn drain_ready(&self, min_items: usize, max_items: usize, out: &mut Vec<Tier2Job>) {
         out.clear();
         let mut q = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.len() < min_items.max(1) {
+            return;
+        }
         while out.len() < max_items {
             match q.pop_front() {
                 Some(job) => out.push(job),
@@ -976,8 +979,13 @@ impl HybridEngine {
             }
         };
 
-        let top_priors =
-            softmax_legal_policy(root_pos, legal_moves, &policy, &mut priors);
+        let top_priors = softmax_legal_policy(
+            root_pos,
+            legal_moves,
+            &policy,
+            self.config.policy_temp,
+            &mut priors,
+        );
         self.mcgs.apply_eval(
             root_id,
             eval.wdl,
@@ -1409,6 +1417,9 @@ fn gpu_feeder_worker(
     let mut pending: Vec<PendingLeaf> = Vec::with_capacity(max_batch);
     let mut collisions: Vec<Vec<PathStep>> = Vec::with_capacity(max_batch);
     let collision_flush_limit = (max_batch / 2).clamp(4, 16);
+    let min_collision_flush = (max_batch / 4).clamp(1, 16);
+    let min_t2_batch = (max_batch / 2).clamp(1, 32);
+    let max_gather_attempts = max_batch.saturating_mul(2).max(16);
     let mut move_list = MoveList::new();
     let mut priors_scratch = Vec::with_capacity(256);
     let mut qs_searcher = TacticalSearcher::new(nnue, tt);
@@ -1420,8 +1431,9 @@ fn gpu_feeder_worker(
             break;
         }
 
-        // Phase A: Drain per-GPU Tier-2 refinement queue so recurrent loops run on matching hidden slots.
-        tier2_queue.drain_up_to(max_batch, &mut t2_jobs);
+        // Phase A: Drain per-GPU Tier-2 queue only when enough jobs accumulate to fill a
+        // CUDA graph bucket, avoiding full B=32 launches on 1-4 promoted leaves.
+        tier2_queue.drain_ready(min_t2_batch, max_batch, &mut t2_jobs);
         if !t2_jobs.is_empty() {
             let n = t2_jobs.len();
             for (i, job) in t2_jobs.iter().enumerate() {
@@ -1449,6 +1461,7 @@ fn gpu_feeder_worker(
                         &job.pos,
                         move_list.as_slice(),
                         logits,
+                        config.policy_temp,
                         &mut priors_scratch,
                     );
                     apply_tier2_refinement(
@@ -1486,8 +1499,8 @@ fn gpu_feeder_worker(
         // Phase B: Gather up to max_batch unique leaves with microsecond CPU pre-filtering.
         pending.clear();
         collisions.clear();
-        for _ in 0..max_batch {
-            if is_stopped(local_stop, external_stop) {
+        for _ in 0..max_gather_attempts {
+            if pending.len() >= max_batch || is_stopped(local_stop, external_stop) {
                 break;
             }
             if let Some(max_n) = limits.max_nodes
@@ -1573,11 +1586,14 @@ fn gpu_feeder_worker(
                         continue;
                     }
 
-                    // Deduplicate repeated hits on the same unexpanded leaf within this batch so
-                    // GPU slots evaluate unique positions and forced lines expand faster.
+                    // Deduplicate repeated hits on the same unexpanded leaf within this batch
+                    // while keeping CUDA graph buckets reasonably populated before flushing.
                     if pending.iter().any(|p| p.node_id == node) {
                         collisions.push(path);
-                        if collisions.len() >= collision_flush_limit {
+                        if (pending.len() >= min_collision_flush
+                            && collisions.len() >= collision_flush_limit)
+                            || collisions.len() >= max_batch
+                        {
                             break;
                         }
                         continue;
@@ -1656,6 +1672,7 @@ fn gpu_feeder_worker(
                 &item.pos,
                 move_list.as_slice(),
                 logits,
+                config.policy_temp,
                 &mut priors_scratch,
             );
 
@@ -2190,12 +2207,13 @@ fn apply_tier2_refinement(
     mcgs.propagate_path_bounds(path);
 }
 
-/// Masks raw 1858 policy logits to legal moves, applies numerically stable softmax,
+/// Masks raw 1858 policy logits to legal moves, applies temperature-scaled softmax,
 /// and extracts top-16 `(policy_idx, prior_q15)` entries without heap allocation.
 fn softmax_legal_policy(
     pos: &Position,
     moves: &[Move],
     raw_logits: &[f32],
+    policy_temp: f32,
     out_priors: &mut Vec<f32>,
 ) -> [(u16, u16); CACHE_TOP_K] {
     out_priors.clear();
@@ -2204,6 +2222,7 @@ fn softmax_legal_policy(
         return top;
     }
 
+    let inv_temp = 1.0 / policy_temp.clamp(0.1, 4.0);
     let mut indices = [0u16; 256];
     let mut logits = [0.0f32; 256];
     let n = moves.len().min(256);
@@ -2225,7 +2244,7 @@ fn softmax_legal_policy(
 
     let mut sum_exp = 0.0f32;
     for l in &mut logits[..n] {
-        let e = (*l - max_logit).exp();
+        let e = ((*l - max_logit) * inv_temp).exp();
         *l = e;
         sum_exp += e;
     }

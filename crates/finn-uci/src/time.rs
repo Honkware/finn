@@ -58,7 +58,7 @@ pub fn allocate_time(
     let horizon = if let Some(mtg) = clock.movestogo {
         f64::from(mtg.max(1))
     } else if let Some(mlh) = mlh_estimate {
-        f64::from(mlh.clamp(10.0, 60.0))
+        f64::from((mlh * 0.5).clamp(12.0, 42.0))
     } else {
         let phase_moves = 40_u16.saturating_sub(fullmove.min(24));
         f64::from(phase_moves.max(18))
