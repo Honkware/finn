@@ -10,6 +10,7 @@ import struct
 import tarfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -376,6 +377,111 @@ def cp_to_wdl_triplet(cp: float) -> tuple[float, float, float]:
     return (rem * win_prob, draw_prob, rem * (1.0 - win_prob))
 
 
+def _is_quiet_position(fen: str, best_move_uci: str) -> bool:
+    """Return True if side-to-move is not in check and best_move_uci is neither a capture nor promotion."""
+    parts = fen.strip().split()
+    if len(parts) < 2:
+        return False
+    if best_move_uci:
+        if len(best_move_uci) == 5:
+            return False
+        if len(best_move_uci) < 4:
+            return False
+        src_f = ord(best_move_uci[0]) - ord("a")
+        src_r = ord(best_move_uci[1]) - ord("1")
+        dst_f = ord(best_move_uci[2]) - ord("a")
+        dst_r = ord(best_move_uci[3]) - ord("1")
+        if not (0 <= src_f < 8 and 0 <= src_r < 8 and 0 <= dst_f < 8 and 0 <= dst_r < 8):
+            return False
+    else:
+        src_f = src_r = dst_f = dst_r = -1
+
+    ranks = parts[0].split("/")
+    if len(ranks) != 8:
+        return False
+    board: dict[int, tuple[int, int]] = {}
+    color_bb = [0, 0]
+    piece_bb = [0, 0, 0, 0, 0, 0]
+    piece_map = {
+        "P": (0, 0), "N": (0, 1), "B": (0, 2), "R": (0, 3), "Q": (0, 4), "K": (0, 5),
+        "p": (1, 0), "n": (1, 1), "b": (1, 2), "r": (1, 3), "q": (1, 4), "k": (1, 5),
+    }
+    for fen_r, rstr in enumerate(ranks):
+        r = 7 - fen_r
+        f = 0
+        for ch in rstr:
+            if "1" <= ch <= "8":
+                f += ord(ch) - ord("0")
+            elif ch in piece_map:
+                c, p = piece_map[ch]
+                sq = (r << 3) | f
+                board[sq] = (c, p)
+                bit = 1 << sq
+                color_bb[c] |= bit
+                piece_bb[p] |= bit
+                f += 1
+            else:
+                return False
+
+    stm = 1 if parts[1] == "b" else 0
+    if src_f >= 0:
+        src_sq = (src_r << 3) | src_f
+        dst_sq = (dst_r << 3) | dst_f
+        if dst_sq in board:
+            return False
+        src_piece = board.get(src_sq)
+        if src_piece is not None and src_piece[1] == 0 and src_f != dst_f:
+            # Diagonal pawn move onto empty square is en passant capture.
+            return False
+
+    # Reject in-check positions for static NNUE training.
+    king_bb = color_bb[stm] & piece_bb[5]
+    if king_bb == 0:
+        return False
+    ksq = (king_bb & -king_bb).bit_length() - 1
+    kr, kf = ksq >> 3, ksq & 7
+    opp = 1 - stm
+    occ = color_bb[0] | color_bb[1]
+
+    # Opponent pawn check.
+    pawn_r = kr + (1 if stm == 0 else -1)
+    if 0 <= pawn_r < 8:
+        for df in (-1, 1):
+            pf_i = kf + df
+            if 0 <= pf_i < 8 and board.get((pawn_r << 3) | pf_i) == (opp, 0):
+                return False
+    # Opponent knight check.
+    for dr, df in ((-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1)):
+        nr, nf = kr + dr, kf + df
+        if 0 <= nr < 8 and 0 <= nf < 8 and board.get((nr << 3) | nf) == (opp, 1):
+            return False
+    # Opponent king adjacency.
+    for dr in (-1, 0, 1):
+        for df in (-1, 0, 1):
+            if dr == 0 and df == 0:
+                continue
+            nr, nf = kr + dr, kf + df
+            if 0 <= nr < 8 and 0 <= nf < 8 and board.get((nr << 3) | nf) == (opp, 5):
+                return False
+    # Opponent slider checks.
+    for dirs, slider_pieces in (
+        (((-1, -1), (-1, 1), (1, -1), (1, 1)), (2, 4)),
+        (((-1, 0), (1, 0), (0, -1), (0, 1)), (3, 4)),
+    ):
+        for dr, df in dirs:
+            nr, nf = kr + dr, kf + df
+            while 0 <= nr < 8 and 0 <= nf < 8:
+                sq = (nr << 3) | nf
+                if occ & (1 << sq):
+                    occ_p = board.get(sq)
+                    if occ_p is not None and occ_p[0] == opp and occ_p[1] in slider_pieces:
+                        return False
+                    break
+                nr += dr
+                nf += df
+    return True
+
+
 def convert_lichess_parquet_to_shards(
     parquet_paths: Sequence[Path],
     *,
@@ -384,6 +490,7 @@ def convert_lichess_parquet_to_shards(
     max_positions: int = 500_000,
     min_depth: int = 16,
     shard_size: int = 50_000,
+    quiet_nnue_only: bool = True,
 ) -> dict[str, int]:
     """Convert HuggingFace Lichess/chess-position-evaluations Parquet files to NNUE and/or Transformer shards."""
     import pyarrow.parquet as pq
@@ -424,24 +531,31 @@ def convert_lichess_parquet_to_shards(
         tf_mlh.clear()
 
     kept = 0
+    nnue_kept = 0
     cur_fen: str | None = None
     cur_best_stm_cp = -1e9
     cur_best_mlh = 30.0
     cur_best_move = ""
     cur_is_black = False
 
-    def emit_unique_position() -> None:
-        nonlocal kept
-        if cur_fen is None or kept >= max_positions:
+    def emit_unique_position(limit: int) -> None:
+        nonlocal kept, nnue_kept
+        if cur_fen is None or kept >= limit:
             return
         if nnue_out_npz is not None:
-            wf, bf, stm = extract_fen_features(cur_fen)
-            w_indices.extend(wf)
-            w_offsets.append(len(w_indices))
-            b_indices.extend(bf)
-            b_offsets.append(len(b_indices))
-            stms.append(stm)
-            cps.append(cur_best_stm_cp)
+            is_quiet = (
+                (not quiet_nnue_only)
+                or (abs(cur_best_stm_cp) < 2500.0 and _is_quiet_position(cur_fen, cur_best_move))
+            )
+            if is_quiet:
+                wf, bf, stm = extract_fen_features(cur_fen)
+                w_indices.extend(wf)
+                w_offsets.append(len(w_indices))
+                b_indices.extend(bf)
+                b_offsets.append(len(b_indices))
+                stms.append(stm)
+                cps.append(cur_best_stm_cp)
+                nnue_kept += 1
 
         if transformer_out_dir is not None and cur_best_move:
             pol_idx = uci_to_policy_index(cur_best_move, black_to_move=cur_is_black)
@@ -456,13 +570,33 @@ def convert_lichess_parquet_to_shards(
 
         kept += 1
 
+    # Distribute target budget across all Parquet row groups so openings, middlegames, and
+    # endgames are sampled uniformly rather than concentrating in row group 0.
+    rg_plan: list[tuple[Path, int]] = []
     for ppath in parquet_paths:
+        pf = pq.ParquetFile(ppath)
+        for rg_idx in range(pf.num_row_groups):
+            rg_plan.append((ppath, rg_idx))
+
+    total_rgs = max(1, len(rg_plan))
+    per_rg_quota = max(1, (max_positions + total_rgs - 1) // total_rgs)
+    pf_cache: dict[Path, Any] = {}
+
+    for rg_num, (ppath, rg_idx) in enumerate(rg_plan):
         if kept >= max_positions:
             break
-        pf = pq.ParquetFile(ppath)
+        rg_target = min(max_positions, kept + per_rg_quota) if total_rgs > 1 else max_positions
+        if rg_num == total_rgs - 1:
+            rg_target = max_positions
+
+        pf = pf_cache.get(ppath)
+        if pf is None:
+            pf = pq.ParquetFile(ppath)
+            pf_cache[ppath] = pf
         cols = [c for c in ("fen", "cp", "mate", "depth", "line") if c in pf.schema.names]
-        for batch in pf.iter_batches(batch_size=8192, columns=cols):
-            if kept >= max_positions:
+        cur_fen = None
+        for batch in pf.iter_batches(batch_size=8192, row_groups=[rg_idx], columns=cols):
+            if kept >= rg_target:
                 break
             rows = batch.to_pydict()
             fens = rows["fen"]
@@ -474,7 +608,7 @@ def convert_lichess_parquet_to_shards(
             for fen, cp_val, mate_val, depth_val, line_val in zip(
                 fens, cp_col, mate_col, depth_col, line_col
             ):
-                if kept >= max_positions:
+                if kept >= rg_target:
                     break
                 if depth_val is not None and int(depth_val) < min_depth:
                     continue
@@ -499,8 +633,8 @@ def convert_lichess_parquet_to_shards(
                         first_mv = tok
 
                 if fen != cur_fen:
-                    emit_unique_position()
-                    if kept >= max_positions:
+                    emit_unique_position(rg_target)
+                    if kept >= rg_target:
                         cur_fen = None
                         break
                     cur_fen = fen
@@ -514,7 +648,9 @@ def convert_lichess_parquet_to_shards(
                     if first_mv:
                         cur_best_move = first_mv
 
-    emit_unique_position()
+        emit_unique_position(rg_target)
+        cur_fen = None
+
     flush_tf()
     if nnue_out_npz is not None:
         nnue_out_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -528,7 +664,7 @@ def convert_lichess_parquet_to_shards(
             cp=np.asarray(cps, dtype=np.float32),
         )
 
-    return {"positions": kept, "transformer_shards": tf_shards}
+    return {"positions": kept, "nnue_positions": nnue_kept, "transformer_shards": tf_shards}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

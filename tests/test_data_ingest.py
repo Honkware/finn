@@ -182,3 +182,25 @@ def test_packed_npz_nnue_training_reduces_loss(tmp_path: Path) -> None:
     cfg = NnueTrainConfig(batch_size=4, lr=1e-2, seed=7, device="cpu")
     _, losses = train_nnue_packed_npz([npz_path], cfg, epochs=12)
     assert losses[-1] < losses[0], f"expected loss drop, got {losses[0]} -> {losses[-1]}"
+
+
+def test_quiet_position_filter_rejects_captures_checks_and_promotions() -> None:
+    from train.data_ingest import _is_quiet_position
+
+    # Startpos quiet opening move e2e4 -> quiet.
+    assert _is_quiet_position(
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "e2e4"
+    )
+    # Direct capture Qxe5 -> non-quiet.
+    assert not _is_quiet_position(
+        "rnb1kbnr/pp2pppp/8/2p1q3/8/2N5/PPPPQPPP/R1B1KBNR w KQkq - 0 5", "e2e5"
+    )
+    # Side to move in check (Black rook checks White king on e1) -> non-quiet.
+    assert not _is_quiet_position("4k3/8/8/8/8/8/8/4K2r w - - 0 1", "e1d2")
+    # En passant capture (diagonal pawn move onto empty square) -> non-quiet.
+    assert not _is_quiet_position(
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3", "e5f6"
+    )
+    # Promotion move -> non-quiet.
+    assert not _is_quiet_position("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q")
+

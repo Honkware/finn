@@ -161,6 +161,12 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
                 mlh_list.append(mlh_arr)
                 weight_list.append(w_arr)
 
+        if any(p.ndim == 1 for p in policy_list) and any(p.ndim == 2 for p in policy_list):
+            policy_list = [
+                np.argmax(p, axis=-1).astype(np.int64) if p.ndim == 2 else p
+                for p in policy_list
+            ]
+
         self.planes = torch.from_numpy(np.concatenate(planes_list, axis=0))
         self.wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
         self.policy = torch.from_numpy(np.concatenate(policy_list, axis=0))

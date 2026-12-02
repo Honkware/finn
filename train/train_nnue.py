@@ -305,6 +305,34 @@ class ThreatNnue(nn.Module):
         self.ft_bias.clamp_(-ft_lim, ft_lim)
         self.out_weight.clamp_(-out_lim, out_lim)
 
+    def forward_padded(self, stm_pad: Tensor, ntm_pad: Tensor) -> Tensor:
+        pad_weight = torch.cat(
+            (self.ft.weight, self.ft.weight.new_zeros((1, self.l1_size))),
+            dim=0,
+        )
+        acc_stm = torch.nn.functional.embedding_bag(
+            stm_pad, pad_weight, mode="sum"
+        ) + self.ft_bias
+        acc_ntm = torch.nn.functional.embedding_bag(
+            ntm_pad, pad_weight, mode="sum"
+        ) + self.ft_bias
+        act_stm = torch.clamp(acc_stm, 0.0, 1.0).square()
+        act_ntm = torch.clamp(acc_ntm, 0.0, 1.0).square()
+        raw = (
+            torch.matmul(act_stm, self.out_weight[0])
+            + torch.matmul(act_ntm, self.out_weight[1])
+            + self.out_bias
+        )
+        return raw * float(EVAL_SCALE)
+
+    @torch.no_grad()
+    def evaluate_fen_cp(self, fen: str, device: torch.device) -> float:
+        wf, bf, stm = extract_fen_features(fen)
+        sf, nf = (wf, bf) if stm == WHITE else (bf, wf)
+        s_t = torch.tensor([sf], dtype=torch.long, device=device)
+        n_t = torch.tensor([nf], dtype=torch.long, device=device)
+        return float(self.forward_padded(s_t, n_t).item())
+
 
 def wdl_sigmoid_mse(
     eval_cp: Tensor,
@@ -474,13 +502,41 @@ def export_fnnue(model: ThreatNnue, path: Path | str) -> Path:
     return out_path
 
 
+def _build_padded_feature_matrix(
+    w_indices: np.ndarray,
+    w_offsets: np.ndarray,
+    b_indices: np.ndarray,
+    b_offsets: np.ndarray,
+    stms: np.ndarray,
+    pad_idx: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    n = int(stms.shape[0])
+    w_lens = np.diff(w_offsets)
+    b_lens = np.diff(b_offsets)
+    max_len = int(max(int(w_lens.max()), int(b_lens.max()), 1))
+
+    stm_pad = np.full((n, max_len), pad_idx, dtype=np.int16)
+    ntm_pad = np.full((n, max_len), pad_idx, dtype=np.int16)
+    for i in range(n):
+        ws, we = int(w_offsets[i]), int(w_offsets[i + 1])
+        bs, be = int(b_offsets[i]), int(b_offsets[i + 1])
+        if stms[i] == WHITE:
+            stm_pad[i, : we - ws] = w_indices[ws:we]
+            ntm_pad[i, : be - bs] = b_indices[bs:be]
+        else:
+            stm_pad[i, : be - bs] = b_indices[bs:be]
+            ntm_pad[i, : we - ws] = w_indices[ws:we]
+    return stm_pad, ntm_pad
+
+
 def train_nnue_packed_npz(
     npz_paths: Sequence[Path],
     config: NnueTrainConfig,
     epochs: int = 8,
     model: ThreatNnue | None = None,
+    val_frac: float = 0.05,
 ) -> tuple[ThreatNnue, list[float]]:
-    """Train ThreatNnue directly from packed CSR .npz feature shards on GPU/CPU."""
+    """Train ThreatNnue from packed CSR .npz shards with per-epoch shuffling and validation checkpointing."""
     w_idx_parts: list[np.ndarray] = []
     b_idx_parts: list[np.ndarray] = []
     w_len_parts: list[np.ndarray] = []
@@ -492,8 +548,8 @@ def train_nnue_packed_npz(
         with np.load(path) as data:
             w_off = np.asarray(data["w_offsets"], dtype=np.int64)
             b_off = np.asarray(data["b_offsets"], dtype=np.int64)
-            w_idx_parts.append(np.asarray(data["w_indices"], dtype=np.int64))
-            b_idx_parts.append(np.asarray(data["b_indices"], dtype=np.int64))
+            w_idx_parts.append(np.asarray(data["w_indices"], dtype=np.int16))
+            b_idx_parts.append(np.asarray(data["b_indices"], dtype=np.int16))
             w_len_parts.append(np.diff(w_off))
             b_len_parts.append(np.diff(b_off))
             stm_parts.append(np.asarray(data["stm"], dtype=np.uint8))
@@ -517,76 +573,97 @@ def train_nnue_packed_npz(
     b_offsets[0] = 0
     np.cumsum(b_lens, out=b_offsets[1:])
 
-    # Pre-orient stm/ntm CSR arrays once so inner training batches slice contiguously.
-    stm_indices = np.empty_like(w_indices)
-    ntm_indices = np.empty_like(b_indices)
-    stm_offsets = np.empty(n + 1, dtype=np.int64)
-    ntm_offsets = np.empty(n + 1, dtype=np.int64)
-    stm_offsets[0] = 0
-    ntm_offsets[0] = 0
-    s_cur = 0
-    n_cur = 0
-    for i in range(n):
-        ws, we = int(w_offsets[i]), int(w_offsets[i + 1])
-        bs, be = int(b_offsets[i]), int(b_offsets[i + 1])
-        wl, bl = we - ws, be - bs
-        if stms[i] == WHITE:
-            stm_indices[s_cur : s_cur + wl] = w_indices[ws:we]
-            ntm_indices[n_cur : n_cur + bl] = b_indices[bs:be]
-            s_cur += wl
-            n_cur += bl
-        else:
-            stm_indices[s_cur : s_cur + bl] = b_indices[bs:be]
-            ntm_indices[n_cur : n_cur + wl] = w_indices[ws:we]
-            s_cur += bl
-            n_cur += wl
-        stm_offsets[i + 1] = s_cur
-        ntm_offsets[i + 1] = n_cur
+    stm_pad_np, ntm_pad_np = _build_padded_feature_matrix(
+        w_indices, w_offsets, b_indices, b_offsets, stms, pad_idx=NUM_FEATURES
+    )
+    targets_np = (1.0 / (1.0 + np.exp(-np.clip(cps, -4000.0, 4000.0) / config.wdl_scale))).astype(
+        np.float32
+    )
 
-    targets_all = 1.0 / (1.0 + np.exp(-np.clip(cps, -4000.0, 4000.0) / config.wdl_scale))
+    rng = np.random.default_rng(config.seed)
+    perm_all = rng.permutation(n)
+    n_val = int(n * val_frac) if n >= 200 and val_frac > 0.0 else 0
+    val_idx = perm_all[:n_val]
+    train_idx = perm_all[n_val:]
+    n_train = int(train_idx.shape[0])
 
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
     net = model.to(device) if model is not None else ThreatNnue().to(device)
-    optimizer = torch.optim.AdamW(net.parameters(), lr=config.lr, weight_decay=config.weight_decay)
-
-    batch_sz = min(config.batch_size, n)
-    steps_per_epoch = max(1, (n + batch_sz - 1) // batch_sz)
-    total_steps = max(1, epochs * steps_per_epoch)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_steps, eta_min=config.lr * 0.05
+    optimizer = torch.optim.AdamW(
+        net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
 
-    stm_idx_t = torch.from_numpy(stm_indices).to(device)
-    ntm_idx_t = torch.from_numpy(ntm_indices).to(device)
-    stm_off_t = torch.from_numpy(stm_offsets).to(device)
-    ntm_off_t = torch.from_numpy(ntm_offsets).to(device)
-    targets_t = torch.from_numpy(targets_all.astype(np.float32)).to(device)
+    batch_sz = min(config.batch_size, n_train)
+    steps_per_epoch = max(1, (n_train + batch_sz - 1) // batch_sz)
+    total_steps = max(1, epochs * steps_per_epoch)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps, eta_min=config.lr * 0.02
+    )
 
+    stm_train = torch.from_numpy(stm_pad_np[train_idx]).to(device)
+    ntm_train = torch.from_numpy(ntm_pad_np[train_idx]).to(device)
+    targ_train = torch.from_numpy(targets_np[train_idx]).to(device)
+
+    if n_val > 0:
+        stm_val = torch.from_numpy(stm_pad_np[val_idx]).to(device)
+        ntm_val = torch.from_numpy(ntm_pad_np[val_idx]).to(device)
+        targ_val = torch.from_numpy(targets_np[val_idx]).to(device)
+
+    best_val_loss = float("inf")
+    best_state: dict[str, Tensor] | None = None
     losses: list[float] = []
-    net.train()
-    for _ in range(epochs):
-        # Contiguous chunked batches avoid expensive scatter gathers on EmbeddingBag.
-        for start in range(0, n, batch_sz):
-            end = min(n, start + batch_sz)
-            s0 = int(stm_offsets[start])
-            s1 = int(stm_offsets[end])
-            n0 = int(ntm_offsets[start])
-            n1 = int(ntm_offsets[end])
+    gen = torch.Generator(device=device).manual_seed(config.seed)
 
+    for epoch in range(1, epochs + 1):
+        net.train()
+        order = torch.randperm(n_train, generator=gen, device=device)
+        ep_loss_sum = 0.0
+        ep_batches = 0
+        for start in range(0, n_train, batch_sz):
+            idx = order[start : min(n_train, start + batch_sz)]
             optimizer.zero_grad(set_to_none=True)
-            eval_cp = net(
-                stm_idx_t[s0:s1],
-                stm_off_t[start : end + 1] - s0,
-                ntm_idx_t[n0:n1],
-                ntm_off_t[start : end + 1] - n0,
-            )
-            loss = wdl_sigmoid_mse(eval_cp, targets_t[start:end], scale=config.wdl_scale)
+            eval_cp = net.forward_padded(stm_train[idx].long(), ntm_train[idx].long())
+            loss = wdl_sigmoid_mse(eval_cp, targ_train[idx], scale=config.wdl_scale)
             loss.backward()
             optimizer.step()
             scheduler.step()
             net.clamp_quant_ranges()
-            losses.append(float(loss.detach().cpu().item()))
+            val = float(loss.detach().cpu().item())
+            losses.append(val)
+            ep_loss_sum += val
+            ep_batches += 1
+
+        if n_val > 0:
+            net.eval()
+            val_sq = 0.0
+            with torch.no_grad():
+                for v0 in range(0, n_val, batch_sz):
+                    v1 = min(n_val, v0 + batch_sz)
+                    v_cp = net.forward_padded(stm_val[v0:v1].long(), ntm_val[v0:v1].long())
+                    v_pred = torch.sigmoid(v_cp / config.wdl_scale)
+                    val_sq += float((v_pred - targ_val[v0:v1]).square().sum().cpu().item())
+            val_mse = val_sq / float(n_val)
+            if val_mse < best_val_loss:
+                best_val_loss = val_mse
+                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+            if epoch == 1 or epoch == epochs or epoch % 5 == 0:
+                q_cp = net.evaluate_fen_cp(
+                    "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
+                )
+                r_cp = net.evaluate_fen_cp(
+                    "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
+                )
+                print(
+                    f"[nnue ep {epoch:02d}/{epochs}] train_mse={ep_loss_sum / max(1, ep_batches):.6f} "
+                    f"val_mse={val_mse:.6f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
+                    flush=True,
+                )
+
+    if best_state is not None:
+        net.load_state_dict(best_state)
+        net.to(device)
+        net.clamp_quant_ranges()
 
     return net, losses
 
