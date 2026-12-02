@@ -109,11 +109,12 @@ pub fn test_smolgen_mha(
 pub struct CudaBackend {
     handle: *mut FinnCudaHandle,
     num_gpus: usize,
+    gpu_locks: Vec<std::sync::Mutex<()>>,
 }
 
-// SAFETY: Each GPU worker inside FinnCudaHandle owns an isolated CUDA stream,
-// pinned host staging buffers, and captured graph set; concurrent calls targeting
-// distinct gpu_id values do not share mutable state.
+// SAFETY: Each GPU slot inside FinnCudaHandle owns an isolated CUDA stream,
+// pinned host staging buffers, and captured graph set; `gpu_locks[gpu_id]`
+// serializes host threads sharing the same GPU while distinct GPUs run in parallel.
 unsafe impl Send for CudaBackend {}
 unsafe impl Sync for CudaBackend {}
 
@@ -173,7 +174,12 @@ impl CudaBackend {
         if rc != 0 || handle.is_null() {
             return Err(format!("finn_cuda_init failed with code {rc}"));
         }
-        Ok(Self { handle, num_gpus })
+        let gpu_locks = (0..num_gpus).map(|_| std::sync::Mutex::new(())).collect();
+        Ok(Self {
+            handle,
+            num_gpus,
+            gpu_locks,
+        })
     }
 
     pub fn num_gpus(&self) -> usize {
@@ -188,7 +194,10 @@ impl CudaBackend {
         out_evals: &mut [EvalOut],
         out_policy: &mut [f32],
     ) -> Result<(), String> {
-        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len.
+        let _guard = self.gpu_locks[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} lock poisoned"))?;
+        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len; per-GPU lock held.
         let rc = unsafe {
             finn_cuda_eval_tier1(
                 self.handle,
@@ -214,7 +223,10 @@ impl CudaBackend {
         out_evals: &mut [EvalOut],
         out_policy: &mut [f32],
     ) -> Result<(), String> {
-        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len.
+        let _guard = self.gpu_locks[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} lock poisoned"))?;
+        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len; per-GPU lock held.
         let rc = unsafe {
             finn_cuda_eval_tier2(
                 self.handle,
