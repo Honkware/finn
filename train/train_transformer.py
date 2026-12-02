@@ -141,7 +141,7 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
 
         for shard in shard_paths:
             with np.load(shard) as data:
-                planes_arr = np.asarray(data["planes"], dtype=np.float32)
+                planes_arr = np.asarray(data["planes"], dtype=np.uint8)
                 wdl_arr = np.asarray(data["wdl"], dtype=np.float32)
                 pol_raw = data["policy"]
                 policy_arr = (
@@ -233,6 +233,9 @@ def train_stage1(
     loss_cfg: LossConfig = LossConfig(),
     output_finn: Path | None = None,
     quant_mode: str = "int8",
+    resume_ckpt: Path | None = None,
+    save_ckpt: Path | None = None,
+    log_every: int = 0,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
@@ -244,6 +247,11 @@ def train_stage1(
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
+    if resume_ckpt is not None and resume_ckpt.is_file():
+        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
+        state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        model.load_state_dict(state)
+
     optimizer = MuonAdamW.from_model(
         model,
         lr=lr,
@@ -256,11 +264,18 @@ def train_stage1(
     loader = None
     if not smoke and data_path is not None:
         dataset = NpzShardDataset(data_path)
-        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, drop_last=False)
+        loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=False,
+            pin_memory=(device.type == "cuda"),
+        )
         loader_iter = iter(loader)
 
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
+    last_top1 = 0.0
     model.train()
 
     for step in range(steps):
@@ -281,12 +296,12 @@ def train_stage1(
                 loader_iter = iter(loader)
                 raw_planes, raw_wdl, raw_pol, raw_mlh, raw_w = next(loader_iter)
             batch = TrainingBatch(
-                planes=raw_planes,
-                wdl=raw_wdl,
-                policy=raw_pol,
-                mlh=raw_mlh,
-                weight=raw_w,
-            ).to(device)
+                planes=raw_planes.to(device, non_blocking=True).float(),
+                wdl=raw_wdl.to(device, non_blocking=True),
+                policy=raw_pol.to(device, non_blocking=True),
+                mlh=raw_mlh.to(device, non_blocking=True),
+                weight=raw_w.to(device, non_blocking=True),
+            )
 
         optimizer.zero_grad(set_to_none=True)
         autocast_ctx = (
@@ -304,9 +319,20 @@ def train_stage1(
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
 
+        with torch.no_grad():
+            pred_top1 = out_t2.policy_logits.argmax(dim=-1)
+            tgt_top1 = batch.policy if batch.policy.ndim == 1 else batch.policy.argmax(dim=-1)
+            last_top1 = float((pred_top1 == tgt_top1).float().mean().item())
+
         if step == 0:
             first_loss = metrics["total"]
         last_metrics = metrics
+        if log_every > 0 and ((step + 1) % log_every == 0 or step == 0 or step + 1 == steps):
+            print(
+                f"step {step + 1}/{steps} total={metrics['total']:.4f} wdl={metrics['wdl']:.4f} "
+                f"pol={metrics['policy']:.4f} top1={last_top1 * 100.0:.1f}% mlh={metrics['mlh']:.3f}",
+                flush=True,
+            )
 
     summary = {
         "steps": float(steps),
@@ -315,9 +341,14 @@ def train_stage1(
         "wdl": last_metrics.get("wdl", 0.0),
         "uncertainty_nll": last_metrics.get("uncertainty_nll", 0.0),
         "policy": last_metrics.get("policy", 0.0),
+        "policy_top1": last_top1,
         "mlh": last_metrics.get("mlh", 0.0),
         "consistency": last_metrics.get("consistency", 0.0),
     }
+
+    if save_ckpt is not None:
+        save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"model": model.state_dict(), "step": steps}, save_ckpt)
 
     if output_finn is not None:
         model.eval()
@@ -330,20 +361,30 @@ def train_stage1(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
-    parser.add_argument("--config", choices=("micro", "frontier"), default="micro")
+    parser.add_argument("--config", choices=("micro", "medium", "frontier"), default="micro")
     parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
     parser.add_argument("--smoke", action="store_true", help="Run synthetic smoke training")
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-3, help="Muon LR for 2D hidden weights")
     parser.add_argument("--adamw-lr", type=float, default=3e-4, help="AdamW LR for heads/norms/embeds")
+    parser.add_argument("--warmup-steps", type=int, default=50)
     parser.add_argument("--qat-start-step", type=int, default=None)
+    parser.add_argument("--resume-ckpt", type=Path, default=None)
+    parser.add_argument("--save-ckpt", type=Path, default=None)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    cfg = LoopedSmolgenConfig.frontier() if args.config == "frontier" else LoopedSmolgenConfig.micro()
+    if args.config == "frontier":
+        cfg = LoopedSmolgenConfig.frontier()
+    elif args.config == "medium":
+        cfg = LoopedSmolgenConfig.medium()
+    else:
+        cfg = LoopedSmolgenConfig.micro()
+
     stats = train_stage1(
         cfg,
         data_path=args.data_dir,
@@ -352,14 +393,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         lr=args.lr,
         adamw_lr=args.adamw_lr,
+        warmup_steps=args.warmup_steps,
         qat_start_step=args.qat_start_step,
+        resume_ckpt=args.resume_ckpt,
+        save_ckpt=args.save_ckpt,
+        log_every=args.log_every,
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
         seed=args.seed,
     )
     print(
         f"stage1 done steps={int(stats['steps'])} "
-        f"initial_loss={stats['initial_loss']:.4f} final_loss={stats['final_loss']:.4f}"
+        f"initial_loss={stats['initial_loss']:.4f} final_loss={stats['final_loss']:.4f} "
+        f"top1={stats['policy_top1'] * 100.0:.1f}%"
     )
     return 0
 
