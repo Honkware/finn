@@ -340,6 +340,18 @@ impl Position {
         false
     }
 
+    /// Polyglot en passant key: hashed only when a side-to-move pawn can capture onto `ep_sq`.
+    #[inline]
+    fn ep_hash_key(&self, z: &ZobristKeys) -> u64 {
+        if self.ep_sq < 64 {
+            let our_pawns = self.color_bb[self.side.index()] & self.piece_bb[Piece::Pawn.index()];
+            if (pawn_attacks(self.side.flip(), Square(self.ep_sq)) & our_pawns) != 0 {
+                return z.ep_file[(self.ep_sq & 7) as usize];
+            }
+        }
+        0
+    }
+
     pub fn compute_zobrist_from_scratch(&self) -> u64 {
         let z = zobrist();
         let mut h = 0u64;
@@ -354,9 +366,7 @@ impl Position {
             }
         }
         h ^= z.castling[self.castling as usize];
-        if self.ep_sq < 64 {
-            h ^= z.ep_file[(self.ep_sq & 7) as usize];
-        }
+        h ^= self.ep_hash_key(z);
         if self.side == Color::Black {
             h ^= z.side;
         }
@@ -488,7 +498,7 @@ impl Position {
         };
 
         if self.ep_sq < 64 {
-            self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
+            self.hash ^= self.ep_hash_key(z);
             self.ep_sq = NO_EP;
         }
 
@@ -532,9 +542,7 @@ impl Position {
         // Special move side effects: double pawn EP square or castling rook shift.
         match kind {
             MoveKind::DoublePawn => {
-                let ep = (from.0 + to.0) >> 1;
-                self.ep_sq = ep;
-                self.hash ^= z.ep_file[(ep & 7) as usize];
+                self.ep_sq = (from.0 + to.0) >> 1;
             }
             MoveKind::CastleKing | MoveKind::CastleQueen => {
                 let (r_from, r_to) = match (us, kind) {
@@ -569,6 +577,9 @@ impl Position {
 
         self.side = them;
         self.hash ^= z.side;
+        if self.ep_sq < 64 {
+            self.hash ^= self.ep_hash_key(z);
+        }
 
         self.threats = self.compute_threats_from_scratch();
         self.refresh_checkers_and_pins();
@@ -651,7 +662,7 @@ impl Position {
             threats: self.threats,
         };
         if self.ep_sq < 64 {
-            self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
+            self.hash ^= self.ep_hash_key(z);
             self.ep_sq = NO_EP;
         }
         self.halfmove = self.halfmove.saturating_add(1);

@@ -64,11 +64,8 @@ fn transposition_dag_shares_node_and_visits() {
     let nc6_a = Move::from_uci(&p_a3, "b8c6").unwrap();
     let mut p_a4 = p_a3;
     p_a4.make_move(nc6_a);
-    let bc4_a = Move::from_uci(&p_a4, "f1c4").unwrap();
-    let mut p_trans_a = p_a4;
-    p_trans_a.make_move(bc4_a);
 
-    // Path B: 1. Nf3 Nc6 2. e4 e5 3. Bc4 (3. Bc4 clears the e6 ep_sq set by 2...e5)
+    // Path B: 1. Nf3 Nc6 2. e4 e5 (transposes to Path A on ply 4 via Polyglot EP hashing)
     let mut p_b1 = start;
     p_b1.make_move(nf3);
     let nc6_b = Move::from_uci(&p_b1, "b8c6").unwrap();
@@ -80,11 +77,9 @@ fn transposition_dag_shares_node_and_visits() {
     let e5_b = Move::from_uci(&p_b3, "e7e5").unwrap();
     let mut p_b4 = p_b3;
     p_b4.make_move(e5_b);
-    let bc4_b = Move::from_uci(&p_b4, "f1c4").unwrap();
-    let mut p_trans_b = p_b4;
-    p_trans_b.make_move(bc4_b);
 
-    assert_eq!(p_trans_a.hash, p_trans_b.hash);
+    assert_eq!(p_a4.hash, p_b4.hash);
+    assert_ne!(p_a3.hash, p_b3.hash);
 
     let mut seen_a = NodeId::NONE;
     for _ in 0..60 {
@@ -97,18 +92,14 @@ fn transposition_dag_shares_node_and_visits() {
                         search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nf3_a], &[1.0]);
                     } else if pos.hash == p_a3.hash {
                         search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nc6_a], &[1.0]);
-                    } else if pos.hash == p_a4.hash {
-                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[bc4_a], &[1.0]);
                     } else if pos.hash == p_b1.hash {
                         search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[nc6_b], &[1.0]);
                     } else if pos.hash == p_b2.hash {
                         search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e4_b], &[1.0]);
                     } else if pos.hash == p_b3.hash {
                         search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[e5_b], &[1.0]);
-                    } else if pos.hash == p_b4.hash {
-                        search.apply_eval(node, [0.4, 0.4, 0.2], 0.1, 0.5, 30.0, &[bc4_b], &[1.0]);
                     } else {
-                        if pos.hash == p_trans_a.hash && seen_a.is_none() {
+                        if pos.hash == p_a4.hash && seen_a.is_none() {
                             seen_a = node;
                         }
                         expand_with_biased_move(&search, node, &pos, None, [0.45, 0.35, 0.20]);
@@ -123,21 +114,22 @@ fn transposition_dag_shares_node_and_visits() {
         }
     }
 
-    let id_a4 = search.arena().lookup_node(p_a4.hash).expect("a4 exists");
-    let id_b4 = search.arena().lookup_node(p_b4.hash).expect("b4 exists");
-    let edge_a4 = &search.arena().edges(search.arena().node(id_a4))[0];
-    let edge_b4 = &search.arena().edges(search.arena().node(id_b4))[0];
+    let id_a3 = search.arena().lookup_node(p_a3.hash).expect("a3 exists");
+    let id_b3 = search.arena().lookup_node(p_b3.hash).expect("b3 exists");
+    assert_ne!(id_a3, id_b3);
+    let edge_a3 = &search.arena().edges(search.arena().node(id_a3))[0];
+    let edge_b3 = &search.arena().edges(search.arena().node(id_b3))[0];
 
-    let child_a = edge_a4.child_id();
-    let child_b = edge_b4.child_id();
+    let child_a = edge_a3.child_id();
+    let child_b = edge_b3.child_id();
     assert!(!child_a.is_none());
     assert_eq!(child_a, child_b, "transposed paths must point to identical NodeId");
     if !seen_a.is_none() {
         assert_eq!(seen_a, child_a);
     }
 
-    let edge_visits_a = edge_a4.visits.load(Ordering::Relaxed);
-    let edge_visits_b = edge_b4.visits.load(Ordering::Relaxed);
+    let edge_visits_a = edge_a3.visits.load(Ordering::Relaxed);
+    let edge_visits_b = edge_b3.visits.load(Ordering::Relaxed);
     let shared_visits = search.arena().node(child_a).visits.load(Ordering::Relaxed);
     assert!(edge_visits_a > 0 && edge_visits_b > 0);
     assert_eq!(

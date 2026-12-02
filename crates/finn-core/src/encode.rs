@@ -199,6 +199,56 @@ pub fn policy_idx_to_move_coords(idx: u16, side: Color) -> Option<(Square, Squar
     }
 }
 
+#[cfg(feature = "syzygy")]
+mod fathom {
+    use std::ffi::{c_char, c_uint};
+    use std::sync::Mutex;
+
+    pub const TB_LOSS: c_uint = 0;
+    pub const TB_BLESSED_LOSS: c_uint = 1;
+    pub const TB_DRAW: c_uint = 2;
+    pub const TB_CURSED_WIN: c_uint = 3;
+    pub const TB_WIN: c_uint = 4;
+    pub const TB_RESULT_FAILED: c_uint = 0xFFFF_FFFF;
+
+    pub static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    // SAFETY: Signatures match Fathom tbprobe.h C11 ABI linked statically via build.rs.
+    unsafe extern "C" {
+        pub static TB_LARGEST: c_uint;
+        pub fn tb_init(path: *const c_char) -> bool;
+        pub fn tb_probe_wdl(
+            white: u64,
+            black: u64,
+            kings: u64,
+            queens: u64,
+            rooks: u64,
+            bishops: u64,
+            knights: u64,
+            pawns: u64,
+            rule50: c_uint,
+            castling: c_uint,
+            ep: c_uint,
+            turn: bool,
+        ) -> c_uint;
+        pub fn tb_probe_root(
+            white: u64,
+            black: u64,
+            kings: u64,
+            queens: u64,
+            rooks: u64,
+            bishops: u64,
+            knights: u64,
+            pawns: u64,
+            rule50: c_uint,
+            castling: c_uint,
+            ep: c_uint,
+            turn: bool,
+            results: *mut c_uint,
+        ) -> c_uint;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TbOutcome {
     Win,
@@ -226,26 +276,32 @@ impl SyzygyTablebase {
         }
     }
 
-    /// Configures a Syzygy tablebase directory; probes 2-piece KvK built-in and exposes
-    /// Fathom FFI hook once external `.rtbw`/`.rtbz` probing is linked.
+    /// Configures a Syzygy tablebase directory; initializes Fathom when the `syzygy` feature is enabled.
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path_buf = path.as_ref().to_path_buf();
-        let has_tb_files = std::fs::read_dir(&path_buf)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| {
-                matches!(
-                    e.path().extension().and_then(|ext| ext.to_str()),
-                    Some("rtbw" | "rtbz")
-                )
-            });
-        // Built-in KvK is always valid; external .rtbw/.rtbz probing waits on Fathom FFI binding.
-        let _has_tb_files = has_tb_files;
+        #[cfg(feature = "syzygy")]
+        let max_pieces = {
+            let mut max_p = 2u8;
+            if let Some(c_path) = path_buf
+                .to_str()
+                .and_then(|s| std::ffi::CString::new(s).ok())
+            {
+                let _guard = fathom::INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: `c_path` is NUL-terminated and INIT_LOCK serializes Fathom initialization.
+                if unsafe { fathom::tb_init(c_path.as_ptr()) } {
+                    // SAFETY: `TB_LARGEST` is read while holding INIT_LOCK after `tb_init` succeeded.
+                    let largest = unsafe { fathom::TB_LARGEST };
+                    max_p = (largest.min(u8::MAX as u32) as u8).max(2);
+                }
+            }
+            max_p
+        };
+        #[cfg(not(feature = "syzygy"))]
+        let max_pieces = 2u8;
+
         Self {
             path: Some(path_buf),
-            max_pieces: 2,
+            max_pieces,
         }
     }
 
@@ -258,7 +314,54 @@ impl SyzygyTablebase {
     }
 
     pub fn probe_wdl(&self, pos: &Position) -> Option<TbOutcome> {
-        self.probe_dtz(pos).map(|r| r.outcome)
+        if pos.castling != 0 {
+            return None;
+        }
+        let pieces = pos.occupancy().count_ones();
+        if Self::is_trivial_draw(pos, pieces) {
+            return Some(TbOutcome::Draw);
+        }
+        if pieces > self.max_pieces as u32 {
+            return None;
+        }
+        #[cfg(feature = "syzygy")]
+        {
+            let ep = if pos.ep_sq < 64 {
+                pos.ep_sq as std::ffi::c_uint
+            } else {
+                0
+            };
+            // SAFETY: `tb_probe_wdl` is thread-safe once `tb_init` set TB_LARGEST >= pieces,
+            // and all arguments are plain bitboards/integers with rule50=0 and castling=0.
+            let wdl = unsafe {
+                fathom::tb_probe_wdl(
+                    pos.color_bb[Color::White.index()],
+                    pos.color_bb[Color::Black.index()],
+                    pos.piece_bb[Piece::King.index()],
+                    pos.piece_bb[Piece::Queen.index()],
+                    pos.piece_bb[Piece::Rook.index()],
+                    pos.piece_bb[Piece::Bishop.index()],
+                    pos.piece_bb[Piece::Knight.index()],
+                    pos.piece_bb[Piece::Pawn.index()],
+                    0,
+                    0,
+                    ep,
+                    pos.side == Color::White,
+                )
+            };
+            match wdl {
+                fathom::TB_WIN => Some(TbOutcome::Win),
+                fathom::TB_LOSS => Some(TbOutcome::Loss),
+                fathom::TB_DRAW | fathom::TB_CURSED_WIN | fathom::TB_BLESSED_LOSS => {
+                    Some(TbOutcome::Draw)
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(feature = "syzygy"))]
+        {
+            None
+        }
     }
 
     pub fn probe_dtz(&self, pos: &Position) -> Option<TbResult> {
@@ -266,7 +369,7 @@ impl SyzygyTablebase {
             return None;
         }
         let pieces = pos.occupancy().count_ones();
-        if pieces == 2 {
+        if Self::is_trivial_draw(pos, pieces) {
             return Some(TbResult {
                 outcome: TbOutcome::Draw,
                 dtz: 0,
@@ -275,6 +378,72 @@ impl SyzygyTablebase {
         if pieces > self.max_pieces as u32 {
             return None;
         }
-        None
+        #[cfg(feature = "syzygy")]
+        {
+            let ep = if pos.ep_sq < 64 {
+                pos.ep_sq as std::ffi::c_uint
+            } else {
+                0
+            };
+            // SAFETY: `tb_probe_root` accepts a NULL `results` pointer and valid bitboards
+            // once `tb_init` set TB_LARGEST >= pieces.
+            let res = unsafe {
+                fathom::tb_probe_root(
+                    pos.color_bb[Color::White.index()],
+                    pos.color_bb[Color::Black.index()],
+                    pos.piece_bb[Piece::King.index()],
+                    pos.piece_bb[Piece::Queen.index()],
+                    pos.piece_bb[Piece::Rook.index()],
+                    pos.piece_bb[Piece::Bishop.index()],
+                    pos.piece_bb[Piece::Knight.index()],
+                    pos.piece_bb[Piece::Pawn.index()],
+                    pos.halfmove as std::ffi::c_uint,
+                    0,
+                    ep,
+                    pos.side == Color::White,
+                    std::ptr::null_mut(),
+                )
+            };
+            if res == fathom::TB_RESULT_FAILED {
+                return None;
+            }
+            let wdl = res & 0xF;
+            let dtz = ((res >> 20) & 0xFFF) as i16;
+            match wdl {
+                fathom::TB_WIN => Some(TbResult {
+                    outcome: TbOutcome::Win,
+                    dtz,
+                }),
+                fathom::TB_LOSS => Some(TbResult {
+                    outcome: TbOutcome::Loss,
+                    dtz: -dtz,
+                }),
+                fathom::TB_DRAW | fathom::TB_CURSED_WIN | fathom::TB_BLESSED_LOSS => {
+                    Some(TbResult {
+                        outcome: TbOutcome::Draw,
+                        dtz: 0,
+                    })
+                }
+                _ => None,
+            }
+        }
+        #[cfg(not(feature = "syzygy"))]
+        {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_trivial_draw(pos: &Position, pieces: u32) -> bool {
+        if pieces == 2 {
+            return true;
+        }
+        if pieces == 3 {
+            let non_minor = pos.piece_bb[Piece::Pawn.index()]
+                | pos.piece_bb[Piece::Rook.index()]
+                | pos.piece_bb[Piece::Queen.index()];
+            return non_minor == 0;
+        }
+        false
     }
 }

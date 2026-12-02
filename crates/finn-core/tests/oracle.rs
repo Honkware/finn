@@ -339,3 +339,68 @@ fn neural_planes_and_syzygy_hook() {
     assert!(!kbkb_opp.is_insufficient_material());
     assert!(!kbkb_opp.is_fifty_move_draw());
 }
+
+#[test]
+fn polyglot_ep_zobrist_matches_across_move_orders() {
+    let play = |moves: &[&str]| {
+        let mut pos = Position::startpos();
+        for uci in moves {
+            let mv = Move::from_uci(&pos, uci).expect("legal move");
+            pos.make_move(mv);
+            assert_eq!(pos.hash, pos.compute_zobrist_from_scratch());
+        }
+        pos
+    };
+
+    // 1. e4 e5 2. Nf3 Nc6 vs 1. Nf3 Nc6 2. e4 e5 must transpose with identical hash on ply 4.
+    let line_a = play(&["e2e4", "e7e5", "g1f3", "b8c6"]);
+    let line_b = play(&["g1f3", "b8c6", "e2e4", "e7e5"]);
+    assert_eq!(line_a.ep_sq, finn_core::NO_EP);
+    assert_eq!(line_b.ep_sq, Square::from_algebraic("e6").unwrap().0);
+    assert_eq!(line_a.hash, line_b.hash);
+    assert_eq!(line_b.hash, line_b.compute_zobrist_from_scratch());
+
+    // When an adjacent enemy pawn can capture en passant, EP vs non-EP hashes must differ.
+    let mut with_ep = play(&["e2e4", "c7c5", "e4e5", "d7d5"]);
+    assert_eq!(with_ep.ep_sq, Square::from_algebraic("d6").unwrap().0);
+    let without_ep =
+        Position::from_fen("rnbqkbnr/pp2pppp/8/2ppP3/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3").unwrap();
+    assert_ne!(with_ep.hash, without_ep.hash);
+
+    // Null move clears the active EP hash cleanly and unmake restores it bit-for-bit.
+    let before = with_ep;
+    let null_undo = with_ep.make_null_move();
+    assert_eq!(with_ep.hash, with_ep.compute_zobrist_from_scratch());
+    with_ep.unmake_null_move(null_undo);
+    assert_eq!(with_ep, before);
+}
+
+#[test]
+fn syzygy_three_piece_minor_draws() {
+    let tb = SyzygyTablebase::empty();
+    let draw_fens = [
+        "8/8/8/4k3/8/8/4N3/4K3 w - - 0 1", // KNvK
+        "8/8/8/4k3/8/8/4B3/4K3 b - - 0 1", // KBvK
+        "8/8/8/4k3/3n4/8/8/4K3 w - - 0 1", // KvKN
+        "8/8/8/4k3/3b4/8/8/4K3 b - - 0 1", // KvKB
+    ];
+    for fen in draw_fens {
+        let pos = Position::from_fen(fen).unwrap();
+        assert_eq!(tb.probe_wdl(&pos), Some(TbOutcome::Draw), "FEN {fen}");
+        let res = tb.probe_dtz(&pos).expect("3-piece minor draw dtz");
+        assert_eq!(res.outcome, TbOutcome::Draw);
+        assert_eq!(res.dtz, 0);
+    }
+
+    // Non-draw 3-piece endgames (KPvK, KRvK, KQvK) must not be adjudicated as trivial draws.
+    let non_trivial_fens = [
+        "8/8/8/4k3/8/8/4P3/4K3 w - - 0 1",
+        "8/8/8/4k3/8/8/4R3/4K3 w - - 0 1",
+        "8/8/8/4k3/8/8/4Q3/4K3 w - - 0 1",
+    ];
+    for fen in non_trivial_fens {
+        let pos = Position::from_fen(fen).unwrap();
+        assert_eq!(tb.probe_wdl(&pos), None, "FEN {fen}");
+        assert_eq!(tb.probe_dtz(&pos), None, "FEN {fen}");
+    }
+}
