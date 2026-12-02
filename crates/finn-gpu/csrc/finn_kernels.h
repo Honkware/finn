@@ -95,6 +95,7 @@ static_assert(sizeof(FinnEvalOut) == 32, "FinnEvalOut ABI must match Rust EvalOu
 #endif
 
 #if defined(__cplusplus) && defined(__CUDACC__)
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -131,10 +132,12 @@ struct FinnGpuArena {
     __half* d_qkv;
     __half* d_attn_out;
     __half* d_ffn_buf;
+    __half* d_ffn_up;
     float* d_smolgen_bias;
     __half* d_ring_cache;
     FinnEvalOut* d_evals;
     float* d_policy;
+    cublasHandle_t cublas;
     uint32_t ring_slots;
 };
 

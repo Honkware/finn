@@ -21,6 +21,7 @@ struct GpuContext {
     std::atomic<uint32_t> slot_cursor{0};
 
     __half* d_weight_slab = nullptr;
+    void* d_cublas_ws = nullptr;
     FinnDeviceWeights weights{};
     FinnGpuArena arena{};
 
@@ -118,11 +119,17 @@ void destroy_gpu_context(GpuContext& ctx) {
     cudaFree(ctx.arena.d_qkv);
     cudaFree(ctx.arena.d_attn_out);
     cudaFree(ctx.arena.d_ffn_buf);
+    cudaFree(ctx.arena.d_ffn_up);
     cudaFree(ctx.arena.d_smolgen_bias);
     cudaFree(ctx.arena.d_ring_cache);
     cudaFree(ctx.arena.d_evals);
     cudaFree(ctx.arena.d_policy);
     cudaFree(ctx.d_weight_slab);
+    cudaFree(ctx.d_cublas_ws);
+    if (ctx.arena.cublas) {
+        cublasDestroy(ctx.arena.cublas);
+        ctx.arena.cublas = nullptr;
+    }
     if (ctx.stream) {
         cudaStreamDestroy(ctx.stream);
         ctx.stream = nullptr;
@@ -243,6 +250,9 @@ int finn_cuda_init(
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_qkv, max_tokens * 3 * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_attn_out, max_tokens * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_buf, max_tokens * cfg->d_ff * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_up, max_tokens * cfg->d_ff * sizeof(__half));
+        constexpr size_t kCublasWsBytes = 32 * 1024 * 1024;
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.d_cublas_ws, kCublasWsBytes);
         if (err == cudaSuccess) {
             err = cudaMalloc(
                 &ctx.arena.d_smolgen_bias,
@@ -263,10 +273,29 @@ int finn_cuda_init(
                 static_cast<size_t>(kMaxBatch) * FINN_POLICY_SIZE * sizeof(float)
             );
         }
+        if (err == cudaSuccess) {
+            if (cublasCreate(&ctx.arena.cublas) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetStream(ctx.arena.cublas, ctx.stream) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetMathMode(ctx.arena.cublas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetWorkspace(ctx.arena.cublas, ctx.d_cublas_ws, kCublasWsBytes) != CUBLAS_STATUS_SUCCESS) {
+                err = cudaErrorUnknown;
+            }
+        }
 
         if (err == cudaSuccess) {
             bind_weight_views(*cfg, ctx.d_weight_slab, &ctx.weights);
-            err = capture_bucket_graphs(*cfg, ctx);
+            // Warm up cuBLAS once before stream capture so internal handle state is initialized.
+            err = cudaMemsetAsync(ctx.arena.d_planes, 0, kBuckets[0] * kPlaneStride, ctx.stream);
+            if (err == cudaSuccess) {
+                err = cudaMemsetAsync(ctx.arena.d_slots, 0, kBuckets[0] * sizeof(uint32_t), ctx.stream);
+            }
+            if (err == cudaSuccess) {
+                finn_run_tier1_pipeline(*cfg, ctx.weights, ctx.arena, kBuckets[0], ctx.stream);
+                err = cudaStreamSynchronize(ctx.stream);
+            }
+            if (err == cudaSuccess) {
+                err = capture_bucket_graphs(*cfg, ctx);
+            }
         }
         if (err != cudaSuccess) {
             finn_cuda_destroy(handle);

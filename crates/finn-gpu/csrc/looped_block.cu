@@ -89,51 +89,52 @@ __global__ void finn_rmsnorm_kernel(
     }
 }
 
-__global__ void finn_linear_proj_kernel(
-    const __half* __restrict__ x,
-    const __half* __restrict__ w,
-    __half* __restrict__ out,
+// Row-major Y[tokens, out_dim] = X[tokens, in_dim] @ W[out_dim, in_dim]^T (+ Y).
+inline void finn_gemm_f16_tc(
+    cublasHandle_t cublas,
+    const __half* x,
+    const __half* w,
+    __half* out,
+    int tokens,
     int in_dim,
     int out_dim,
     bool residual_add
 ) {
-    const int token = blockIdx.x;
-    const __half* row = x + static_cast<size_t>(token) * in_dim;
-    __half* dst = out + static_cast<size_t>(token) * out_dim;
-
-    for (int o = threadIdx.x; o < out_dim; o += blockDim.x) {
-        const __half* w_row = w + static_cast<size_t>(o) * in_dim;
-        float acc = residual_add ? __half2float(dst[o]) : 0.0f;
-        for (int i = 0; i < in_dim; ++i) {
-            acc += __half2float(row[i]) * __half2float(w_row[i]);
-        }
-        dst[o] = __float2half(acc);
-    }
+    const float alpha = 1.0f;
+    const float beta = residual_add ? 1.0f : 0.0f;
+    cublasGemmEx(
+        cublas,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        out_dim,
+        tokens,
+        in_dim,
+        &alpha,
+        w,
+        CUDA_R_16F,
+        in_dim,
+        x,
+        CUDA_R_16F,
+        in_dim,
+        &beta,
+        out,
+        CUDA_R_16F,
+        out_dim,
+        CUBLAS_COMPUTE_32F_FAST_16F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
 }
 
-__global__ void finn_swiglu_up_kernel(
-    const __half* __restrict__ x,
-    const __half* __restrict__ w_gate,
-    const __half* __restrict__ w_up,
-    __half* __restrict__ out_ff,
-    int d_model,
-    int d_ff
+__global__ void finn_swiglu_mul_kernel(
+    __half* __restrict__ gate,
+    const __half* __restrict__ up,
+    size_t n_elems
 ) {
-    const int token = blockIdx.x;
-    const __half* row = x + static_cast<size_t>(token) * d_model;
-    __half* dst = out_ff + static_cast<size_t>(token) * d_ff;
-
-    for (int f = threadIdx.x; f < d_ff; f += blockDim.x) {
-        const __half* wg = w_gate + static_cast<size_t>(f) * d_model;
-        const __half* wu = w_up + static_cast<size_t>(f) * d_model;
-        float g = 0.0f;
-        float u = 0.0f;
-        for (int d = 0; d < d_model; ++d) {
-            const float xv = __half2float(row[d]);
-            g += xv * __half2float(wg[d]);
-            u += xv * __half2float(wu[d]);
-        }
-        dst[f] = __float2half(silu_f(g) * u);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n_elems) {
+        const float g = __half2float(gate[idx]);
+        const float u = __half2float(up[idx]);
+        gate[idx] = __float2half(silu_f(g) * u);
     }
 }
 
@@ -347,23 +348,31 @@ void run_transformer_block(
         static_cast<int>(cfg.smolgen_gen_sz),
         stream
     );
-    finn_linear_proj_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_norm, layer.qkv_w, arena.d_qkv, d_model, 3 * d_model, false
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_norm, layer.qkv_w, arena.d_qkv, tokens, d_model, 3 * d_model, false
     );
     finn_launch_mha_64x64(
         arena.d_qkv, arena.d_smolgen_bias, arena.d_attn_out, batch, n_heads, d_head, stream
     );
-    finn_linear_proj_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_attn_out, layer.out_w, arena.d_hidden, d_model, d_model, true
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_attn_out, layer.out_w, arena.d_hidden, tokens, d_model, d_model, true
     );
     finn_rmsnorm_kernel<<<tokens, 256, 0, stream>>>(
         arena.d_hidden, layer.ln2_gamma, arena.d_norm, d_model
     );
-    finn_swiglu_up_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_norm, layer.ffn_gate, layer.ffn_up, arena.d_ffn_buf, d_model, d_ff
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_norm, layer.ffn_gate, arena.d_ffn_buf, tokens, d_model, d_ff, false
     );
-    finn_linear_proj_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_ffn_buf, layer.ffn_down, arena.d_hidden, d_ff, d_model, true
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_norm, layer.ffn_up, arena.d_ffn_up, tokens, d_model, d_ff, false
+    );
+    const size_t ffn_elems = static_cast<size_t>(tokens) * d_ff;
+    const int swiglu_blocks = static_cast<int>((ffn_elems + 255) / 256);
+    finn_swiglu_mul_kernel<<<swiglu_blocks, 256, 0, stream>>>(
+        arena.d_ffn_buf, arena.d_ffn_up, ffn_elems
+    );
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_ffn_buf, layer.ffn_down, arena.d_hidden, tokens, d_ff, d_model, true
     );
 }
 
