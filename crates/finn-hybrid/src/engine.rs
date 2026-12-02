@@ -1,0 +1,1364 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use finn_ab::{MATE_THRESHOLD, NnueWeights, TacticalProbe, TacticalSearcher, TranspositionTable};
+use finn_core::{
+    Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
+    move_to_policy_idx,
+};
+use finn_gpu::{EvalBackend, EvalOut, PLANE_STRIDE};
+use finn_mcgs::{
+    BP_SCALE, BoundKind, FLAG_TIER2_DONE, McgsSearch, NodeId, PRIOR_Q15_SCALE, PathStep,
+    SelectOutcome, UNPROBED_CP,
+};
+
+use crate::cache::{CACHE_TOP_K, NeuralCache};
+use crate::trigger::{
+    HybridConfig, clamp_bounds_from_probe, clamp_cp_i16, evaluate_triggers, mate_plies_to_moves,
+    q_to_cp, wdl_to_permille,
+};
+
+const AB_QUEUE_CAPACITY: usize = 256;
+const QS_PREFILTER_MAX_NODES: u64 = 256;
+const COORDINATOR_POLL_MS: u64 = 2;
+const INFO_INTERVAL_MS: u64 = 50;
+const EMPTY_POLICY_IDX: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchLimits {
+    pub max_nodes: Option<u64>,
+    pub max_time_ms: Option<u64>,
+    pub max_depth: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchStats {
+    pub nodes: u64,
+    pub tier1_evals: u64,
+    pub tier2_evals: u64,
+    pub ab_probes: u64,
+    pub ab_clamps: u64,
+    pub disagree_triggers: u64,
+    pub qs_spikes: u64,
+    pub cache_hits: u64,
+    pub tb_hits: u64,
+    pub seldepth: u32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchInfo {
+    pub depth: u32,
+    pub seldepth: u32,
+    pub score_cp: i32,
+    pub mate_moves: Option<i32>,
+    pub wdl_permille: [u32; 3],
+    pub nodes: u64,
+    pub nps: u64,
+    pub pv: Vec<Move>,
+    pub stats: SearchStats,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub best_move: Move,
+    pub ponder_move: Option<Move>,
+    pub info: SearchInfo,
+}
+
+#[derive(Default)]
+struct AtomicStats {
+    nodes: AtomicU64,
+    tier1_evals: AtomicU64,
+    tier2_evals: AtomicU64,
+    ab_probes: AtomicU64,
+    ab_clamps: AtomicU64,
+    disagree_triggers: AtomicU64,
+    qs_spikes: AtomicU64,
+    cache_hits: AtomicU64,
+    tb_hits: AtomicU64,
+    seldepth: AtomicU32,
+}
+
+impl AtomicStats {
+    fn snapshot(&self, elapsed_ms: u64) -> SearchStats {
+        SearchStats {
+            nodes: self.nodes.load(Ordering::Relaxed),
+            tier1_evals: self.tier1_evals.load(Ordering::Relaxed),
+            tier2_evals: self.tier2_evals.load(Ordering::Relaxed),
+            ab_probes: self.ab_probes.load(Ordering::Relaxed),
+            ab_clamps: self.ab_clamps.load(Ordering::Relaxed),
+            disagree_triggers: self.disagree_triggers.load(Ordering::Relaxed),
+            qs_spikes: self.qs_spikes.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            tb_hits: self.tb_hits.load(Ordering::Relaxed),
+            seldepth: self.seldepth.load(Ordering::Relaxed),
+            elapsed_ms,
+        }
+    }
+}
+
+struct ProbeJob {
+    node_id: NodeId,
+    pos: Position,
+    path: Vec<PathStep>,
+    depth: u8,
+    gpu_q: f32,
+}
+
+struct Tier2Job {
+    node_id: NodeId,
+    pos: Position,
+    path: Vec<PathStep>,
+    hidden_slot: u32,
+    planes: Vec<u8>,
+}
+
+struct PendingLeaf {
+    node_id: NodeId,
+    path: Vec<PathStep>,
+    pos: Position,
+    qs_spike: bool,
+    qs_cp: i32,
+}
+
+struct BoundedAbQueue {
+    inner: Mutex<VecDeque<ProbeJob>>,
+    cv: Condvar,
+    cap: usize,
+}
+
+impl BoundedAbQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            cv: Condvar::new(),
+            cap,
+        }
+    }
+
+    fn try_push(&self, job: ProbeJob) {
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.len() >= self.cap {
+            return;
+        }
+        q.push_back(job);
+        self.cv.notify_one();
+    }
+
+    fn pop_wait(&self, local_stop: &AtomicBool, external_stop: &AtomicBool) -> Option<ProbeJob> {
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(job) = q.pop_front() {
+                return Some(job);
+            }
+            if local_stop.load(Ordering::Relaxed) || external_stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(q, Duration::from_millis(4))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q = guard;
+        }
+    }
+
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+}
+
+struct Tier2Queue {
+    inner: Mutex<VecDeque<Tier2Job>>,
+    cap: usize,
+}
+
+impl Tier2Queue {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            cap,
+        }
+    }
+
+    fn try_push(&self, job: Tier2Job) {
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.len() >= self.cap {
+            return;
+        }
+        q.push_back(job);
+    }
+
+    fn drain_up_to(&self, max_items: usize, out: &mut Vec<Tier2Job>) {
+        out.clear();
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while out.len() < max_items {
+            match q.pop_front() {
+                Some(job) => out.push(job),
+                None => break,
+            }
+        }
+    }
+}
+
+/// Heterogeneous GPU-MCGS + CPU Threat-NNUE Alpha-Beta search coordinator.
+pub struct HybridEngine {
+    config: HybridConfig,
+    backend: Arc<EvalBackend>,
+    nnue: Arc<NnueWeights>,
+    tt: Arc<TranspositionTable>,
+    cache: Arc<NeuralCache>,
+    tb: Arc<SyzygyTablebase>,
+    mcgs: McgsSearch,
+}
+
+impl HybridEngine {
+    pub fn new(
+        config: HybridConfig,
+        backend: EvalBackend,
+        nnue: NnueWeights,
+        tb: SyzygyTablebase,
+    ) -> Self {
+        let tt = Arc::new(TranspositionTable::new(config.hash_mb));
+        let cache = Arc::new(NeuralCache::new(config.cache_mb));
+        let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
+        Self {
+            config,
+            backend: Arc::new(backend),
+            nnue: Arc::new(nnue),
+            tt,
+            cache,
+            tb: Arc::new(tb),
+            mcgs,
+        }
+    }
+
+    pub fn config(&self) -> &HybridConfig {
+        &self.config
+    }
+
+    pub fn mcgs(&self) -> &McgsSearch {
+        &self.mcgs
+    }
+
+    pub fn cache(&self) -> &NeuralCache {
+        &self.cache
+    }
+
+    pub fn clear(&mut self) {
+        self.mcgs.reset();
+        self.tt.clear();
+        self.cache.clear();
+    }
+
+    pub fn search<F>(
+        &mut self,
+        root_pos: &Position,
+        history: &[Position],
+        limits: SearchLimits,
+        stop: Arc<AtomicBool>,
+        mut on_info: F,
+    ) -> SearchResult
+    where
+        F: FnMut(&SearchInfo),
+    {
+        let start = Instant::now();
+        let stats = AtomicStats::default();
+
+        let mut root_moves = MoveList::new();
+        root_pos.generate_legal_moves(&mut root_moves);
+        if root_moves.is_empty() {
+            let (score_cp, mate_moves, wdl) = if root_pos.in_check() {
+                (-30_000, Some(0), [0, 0, 1000])
+            } else {
+                (0, None, [0, 1000, 0])
+            };
+            let info = SearchInfo {
+                depth: 0,
+                seldepth: 0,
+                score_cp,
+                mate_moves,
+                wdl_permille: wdl,
+                nodes: 0,
+                nps: 0,
+                pv: Vec::new(),
+                stats: stats.snapshot(start.elapsed().as_millis() as u64),
+            };
+            on_info(&info);
+            return SearchResult {
+                best_move: Move::NONE,
+                ponder_move: None,
+                info,
+            };
+        }
+
+        let root_id = match self.mcgs.get_or_create_root(root_pos) {
+            Some(id) => id,
+            None => {
+                self.mcgs.reset();
+                self.mcgs
+                    .get_or_create_root(root_pos)
+                    .expect("fresh MCGS arena must allocate root node")
+            }
+        };
+
+        // Fast return on forced single legal move after static eval.
+        if root_moves.len() == 1 {
+            let only_mv = root_moves.as_slice()[0];
+            let cp = self.nnue.evaluate_position(root_pos);
+            let q = TacticalSearcher::cp_to_wdl_q(cp);
+            let wdl = wdl_to_permille([
+                ((1.0 + q) * 0.5).clamp(0.0, 1.0),
+                0.0,
+                ((1.0 - q) * 0.5).clamp(0.0, 1.0),
+            ]);
+            stats.nodes.fetch_add(1, Ordering::Relaxed);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let info = SearchInfo {
+                depth: 1,
+                seldepth: 1,
+                score_cp: cp,
+                mate_moves: None,
+                wdl_permille: wdl,
+                nodes: 1,
+                nps: 1_000 / elapsed_ms.max(1),
+                pv: vec![only_mv],
+                stats: stats.snapshot(elapsed_ms),
+            };
+            on_info(&info);
+            return SearchResult {
+                best_move: only_mv,
+                ponder_move: None,
+                info,
+            };
+        }
+
+        let root_history = normalize_history(root_pos, history);
+        let num_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
+        let max_batch = self.config.max_batch_size.clamp(1, 512);
+        let tier2_queues: Vec<Tier2Queue> = (0..num_gpus)
+            .map(|_| Tier2Queue::new(max_batch.saturating_mul(4).max(32)))
+            .collect();
+        let ab_queue = BoundedAbQueue::new(AB_QUEUE_CAPACITY);
+        let local_stop = AtomicBool::new(false);
+
+        // Expand root via cache or Tier-1 so edges exist before workers and root AB probe run.
+        let root_gpu_q = self.init_root_eval(
+            root_id,
+            root_pos,
+            &root_history,
+            root_moves.as_slice(),
+            &tier2_queues[0],
+            &stats,
+        );
+
+        // Immediate root CPU AB tactical probe clamps mate-in-1/2 and root traps right away.
+        let root_proved = self.run_initial_root_probe(
+            root_id,
+            root_pos,
+            root_gpu_q,
+            &stop,
+            &stats,
+        );
+
+        if !root_proved && !stop.load(Ordering::Relaxed) {
+            let gpu_threads = self.config.gpu_threads.max(1);
+            let cpu_threads = self.config.cpu_threads;
+
+            thread::scope(|scope| {
+                for tid in 0..gpu_threads {
+                    let gpu_id = tid % num_gpus;
+                    let mcgs = &self.mcgs;
+                    let config = &self.config;
+                    let backend = Arc::clone(&self.backend);
+                    let nnue = Arc::clone(&self.nnue);
+                    let tt = Arc::clone(&self.tt);
+                    let cache = Arc::clone(&self.cache);
+                    let tb = Arc::clone(&self.tb);
+                    let ab_q = &ab_queue;
+                    let t2_q = &tier2_queues[gpu_id];
+                    let stats_ref = &stats;
+                    let local_stop_ref = &local_stop;
+                    let ext_stop = Arc::clone(&stop);
+                    let root_hist_ref = &root_history;
+
+                    scope.spawn(move || {
+                        gpu_feeder_worker(
+                            gpu_id,
+                            root_id,
+                            root_pos,
+                            root_hist_ref,
+                            limits,
+                            config,
+                            mcgs,
+                            &backend,
+                            nnue,
+                            tt,
+                            &cache,
+                            &tb,
+                            t2_q,
+                            ab_q,
+                            stats_ref,
+                            local_stop_ref,
+                            &ext_stop,
+                        );
+                    });
+                }
+
+                for _ in 0..cpu_threads {
+                    let mcgs = &self.mcgs;
+                    let config = &self.config;
+                    let nnue = Arc::clone(&self.nnue);
+                    let tt = Arc::clone(&self.tt);
+                    let ab_q = &ab_queue;
+                    let stats_ref = &stats;
+                    let local_stop_ref = &local_stop;
+                    let ext_stop = Arc::clone(&stop);
+
+                    scope.spawn(move || {
+                        cpu_ab_worker(
+                            config,
+                            mcgs,
+                            nnue,
+                            tt,
+                            ab_q,
+                            stats_ref,
+                            local_stop_ref,
+                            &ext_stop,
+                        );
+                    });
+                }
+
+                // Coordinator monitor loop checks limits, emits periodic SearchInfo, and signals shutdown.
+                let mut last_info_at = Instant::now();
+                let mut last_reported_depth = 0u32;
+                loop {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let cur_nodes = stats.nodes.load(Ordering::Relaxed);
+                    let root_done = self.mcgs.arena().node(root_id).bound_kind().is_proved();
+                    let time_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
+                    let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
+                    let ext_hit = stop.load(Ordering::Relaxed);
+
+                    let depth_hit = limits.max_depth.is_some_and(|max_d| {
+                        let sel = stats.seldepth.load(Ordering::Relaxed);
+                        compute_nominal_depth(cur_nodes, 0, sel) >= max_d
+                    });
+
+                    if ext_hit || time_hit || nodes_hit || depth_hit || root_done {
+                        local_stop.store(true, Ordering::Release);
+                        ab_queue.notify_all();
+                        break;
+                    }
+
+                    let sel = stats.seldepth.load(Ordering::Relaxed);
+                    let approx_d = compute_nominal_depth(cur_nodes, 0, sel);
+                    if last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
+                        || approx_d > last_reported_depth
+                    {
+                        let info = self.build_search_info(root_id, &stats, start);
+                        last_reported_depth = info.depth;
+                        on_info(&info);
+                        last_info_at = Instant::now();
+                    }
+
+                    let sleep_ms = match limits.max_time_ms {
+                        Some(max_ms) => max_ms.saturating_sub(elapsed_ms).clamp(1, COORDINATOR_POLL_MS),
+                        None => COORDINATOR_POLL_MS,
+                    };
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            });
+        }
+
+        let final_info = self.build_search_info(root_id, &stats, start);
+        on_info(&final_info);
+
+        let best_move = self
+            .mcgs
+            .select_best_move(root_id)
+            .map(|c| c.mv)
+            .or_else(|| final_info.pv.first().copied())
+            .unwrap_or(root_moves.as_slice()[0]);
+        let ponder_move = final_info.pv.get(1).copied();
+
+        SearchResult {
+            best_move,
+            ponder_move,
+            info: final_info,
+        }
+    }
+
+    fn init_root_eval(
+        &self,
+        root_id: NodeId,
+        root_pos: &Position,
+        root_history: &[Position],
+        legal_moves: &[Move],
+        tier2_queue: &Tier2Queue,
+        stats: &AtomicStats,
+    ) -> f32 {
+        let root_node = self.mcgs.arena().node(root_id);
+        if root_node.is_expanded() {
+            return root_node.avg_q();
+        }
+
+        let mut priors = Vec::with_capacity(legal_moves.len());
+        if let Some(cached) = self.cache.probe(root_pos.hash) {
+            cached.expand_priors(legal_moves, root_pos.side, &mut priors);
+            self.mcgs.apply_eval(
+                root_id,
+                cached.eval.wdl,
+                cached.eval.uncertainty,
+                cached.eval.policy_entropy,
+                cached.eval.mlh,
+                legal_moves,
+                &priors,
+            );
+            if cached.eval.tier >= 2 {
+                root_node.flags.fetch_or(FLAG_TIER2_DONE, Ordering::Release);
+            }
+            stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+            stats.nodes.fetch_add(1, Ordering::Relaxed);
+            return (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
+        }
+
+        let mut planes = [0u8; PLANE_STRIDE];
+        encode_position_planes(root_history, &mut planes);
+        let mut evals = [EvalOut::default(); 1];
+        let mut policy = vec![0.0f32; POLICY_SIZE];
+
+        let eval = match self
+            .backend
+            .eval_tier1_batch(0, &planes, 1, &mut evals, &mut policy)
+        {
+            Ok(()) => {
+                stats.tier1_evals.fetch_add(1, Ordering::Relaxed);
+                evals[0]
+            }
+            Err(_) => {
+                let uniform = 1.0 / legal_moves.len().max(1) as f32;
+                priors.resize(legal_moves.len(), uniform);
+                let fallback = EvalOut {
+                    wdl: [0.33, 0.34, 0.33],
+                    uncertainty: 0.25,
+                    policy_entropy: 2.0,
+                    mlh: 30.0,
+                    tier: 1,
+                    hidden_slot: 0,
+                };
+                self.mcgs.apply_eval(
+                    root_id,
+                    fallback.wdl,
+                    fallback.uncertainty,
+                    fallback.policy_entropy,
+                    fallback.mlh,
+                    legal_moves,
+                    &priors,
+                );
+                stats.nodes.fetch_add(1, Ordering::Relaxed);
+                return 0.0;
+            }
+        };
+
+        let top_priors =
+            softmax_legal_policy(root_pos, legal_moves, &policy, &mut priors);
+        self.mcgs.apply_eval(
+            root_id,
+            eval.wdl,
+            eval.uncertainty,
+            eval.policy_entropy,
+            eval.mlh,
+            legal_moves,
+            &priors,
+        );
+        self.cache.store(root_pos.hash, eval, top_priors);
+        stats.nodes.fetch_add(1, Ordering::Relaxed);
+
+        let flags = root_node.flags.load(Ordering::Acquire);
+        let decision = evaluate_triggers(&self.config, &eval, flags, false, None);
+        if decision.promote_tier2 {
+            tier2_queue.try_push(Tier2Job {
+                node_id: root_id,
+                pos: *root_pos,
+                path: Vec::new(),
+                hidden_slot: eval.hidden_slot,
+                planes: planes.to_vec(),
+            });
+        }
+
+        (eval.wdl[0] - eval.wdl[2]).clamp(-1.0, 1.0)
+    }
+
+    fn run_initial_root_probe(
+        &self,
+        root_id: NodeId,
+        root_pos: &Position,
+        root_gpu_q: f32,
+        stop: &AtomicBool,
+        stats: &AtomicStats,
+    ) -> bool {
+        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let probe = searcher.probe_tactical(
+            root_pos,
+            self.config.ab_probe_depth,
+            self.config.ab_probe_max_nodes,
+            stop,
+        );
+        stats.ab_probes.fetch_add(1, Ordering::Relaxed);
+
+        if probe.depth == 0 && !probe.is_mate {
+            return false;
+        }
+
+        let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
+        let disagree = (root_gpu_q - ab_q).abs() >= self.config.disagree_tau;
+        if disagree {
+            stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if probe.is_mate {
+            apply_mate_clamp(&self.mcgs, root_id, root_pos, &[], &probe);
+            stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+
+        if probe.score_cp.abs() >= 250 || disagree {
+            let (lo_bp, hi_bp) = clamp_bounds_from_probe(&probe);
+            let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
+            self.mcgs.apply_hard_clamp(
+                root_id,
+                BoundKind::HardClamp,
+                0,
+                lo_bp,
+                hi_bp,
+                clamp_cp_i16(probe.score_cp),
+                refutation,
+                0.35,
+            );
+            stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.mcgs.apply_hard_clamp(
+                root_id,
+                BoundKind::None,
+                0,
+                -10_000,
+                10_000,
+                clamp_cp_i16(probe.score_cp),
+                None,
+                0.0,
+            );
+        }
+
+        false
+    }
+
+    fn build_search_info(
+        &self,
+        root_id: NodeId,
+        stats: &AtomicStats,
+        start: Instant,
+    ) -> SearchInfo {
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let snapshot = stats.snapshot(elapsed_ms);
+        let pv = self.mcgs.extract_pv(root_id, 32);
+        let choice = self.mcgs.select_best_move(root_id);
+        let root_node = self.mcgs.arena().node(root_id);
+
+        let (bound_kind, bound_ply) = match choice {
+            Some(c) if c.bound_kind.is_proved() => (c.bound_kind, c.bound_ply),
+            _ => (
+                root_node.bound_kind(),
+                root_node.bound_ply.load(Ordering::Acquire),
+            ),
+        };
+
+        let (score_cp, mate_moves, wdl_permille) = match bound_kind {
+            BoundKind::ProvedWin => {
+                let m = mate_plies_to_moves(bound_ply, true);
+                let cp = 30_000 - bound_ply.unsigned_abs() as i32;
+                (cp, Some(m), [1000, 0, 0])
+            }
+            BoundKind::ProvedLoss => {
+                let m = mate_plies_to_moves(bound_ply, false);
+                let cp = -30_000 + bound_ply.unsigned_abs() as i32;
+                (cp, Some(m), [0, 0, 1000])
+            }
+            BoundKind::ProvedDraw => (0, None, [0, 1000, 0]),
+            BoundKind::HardClamp | BoundKind::None => {
+                let q = choice
+                    .map(|c| c.q)
+                    .unwrap_or_else(|| root_node.effective_q(self.config.mcgs.minimax_blend_visits));
+                let wdl = if root_node.visits.load(Ordering::Relaxed) > 0 {
+                    root_node.avg_wdl()
+                } else {
+                    [((1.0 + q) * 0.5).clamp(0.0, 1.0), 0.0, ((1.0 - q) * 0.5).clamp(0.0, 1.0)]
+                };
+                (q_to_cp(q), None, wdl_to_permille(wdl))
+            }
+        };
+
+        let seldepth = snapshot
+            .seldepth
+            .max(pv.len() as u32)
+            .max(bound_ply.unsigned_abs() as u32);
+        let depth = if bound_kind.is_proved() {
+            (bound_ply.unsigned_abs() as u32).max(1)
+        } else {
+            compute_nominal_depth(snapshot.nodes, pv.len(), seldepth)
+        };
+        let nps = snapshot.nodes.saturating_mul(1000) / elapsed_ms.max(1);
+
+        SearchInfo {
+            depth,
+            seldepth: seldepth.max(depth),
+            score_cp,
+            mate_moves,
+            wdl_permille,
+            nodes: snapshot.nodes,
+            nps,
+            pv,
+            stats: snapshot,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_feeder_worker(
+    gpu_id: usize,
+    root_id: NodeId,
+    root_pos: &Position,
+    root_history: &[Position],
+    limits: SearchLimits,
+    config: &HybridConfig,
+    mcgs: &McgsSearch,
+    backend: &EvalBackend,
+    nnue: Arc<NnueWeights>,
+    tt: Arc<TranspositionTable>,
+    cache: &NeuralCache,
+    tb: &SyzygyTablebase,
+    tier2_queue: &Tier2Queue,
+    ab_queue: &BoundedAbQueue,
+    stats: &AtomicStats,
+    local_stop: &AtomicBool,
+    external_stop: &AtomicBool,
+) {
+    let max_batch = config.max_batch_size.clamp(1, 512);
+    let mut planes_buf = vec![0u8; max_batch * PLANE_STRIDE];
+    let mut evals_buf = vec![EvalOut::default(); max_batch];
+    let mut policy_buf = vec![0.0f32; max_batch * POLICY_SIZE];
+    let mut t2_slots_buf = vec![0u32; max_batch];
+    let mut t2_jobs = Vec::with_capacity(max_batch);
+    let mut pending = Vec::with_capacity(max_batch);
+    let mut move_list = MoveList::new();
+    let mut priors_scratch = Vec::with_capacity(256);
+    let mut qs_searcher = TacticalSearcher::new(nnue, tt);
+
+    while !is_stopped(local_stop, external_stop) {
+        if let Some(max_n) = limits.max_nodes
+            && stats.nodes.load(Ordering::Relaxed) >= max_n
+        {
+            break;
+        }
+
+        // Phase A: Drain per-GPU Tier-2 refinement queue so recurrent loops run on matching hidden slots.
+        tier2_queue.drain_up_to(max_batch, &mut t2_jobs);
+        if !t2_jobs.is_empty() {
+            let n = t2_jobs.len();
+            for (i, job) in t2_jobs.iter().enumerate() {
+                t2_slots_buf[i] = job.hidden_slot;
+                planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE]
+                    .copy_from_slice(&job.planes);
+            }
+            if backend
+                .eval_tier2_refine(
+                    gpu_id,
+                    &t2_slots_buf[..n],
+                    &planes_buf[..n * PLANE_STRIDE],
+                    n,
+                    &mut evals_buf[..n],
+                    &mut policy_buf[..n * POLICY_SIZE],
+                )
+                .is_ok()
+            {
+                for (i, job) in t2_jobs.drain(..).enumerate() {
+                    let eval = evals_buf[i];
+                    let logits = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                    move_list.clear();
+                    job.pos.generate_legal_moves(&mut move_list);
+                    let top_priors = softmax_legal_policy(
+                        &job.pos,
+                        move_list.as_slice(),
+                        logits,
+                        &mut priors_scratch,
+                    );
+                    apply_tier2_refinement(
+                        mcgs,
+                        job.node_id,
+                        &job.path,
+                        eval,
+                        move_list.as_slice(),
+                        &priors_scratch,
+                    );
+                    cache.store(job.pos.hash, eval, top_priors);
+                    stats.tier2_evals.fetch_add(1, Ordering::Relaxed);
+
+                    let node = mcgs.arena().node(job.node_id);
+                    let ab_cp = node.ab_eval_cp.load(Ordering::Relaxed);
+                    if ab_cp != UNPROBED_CP {
+                        let gpu_q = (eval.wdl[0] - eval.wdl[2]).clamp(-1.0, 1.0);
+                        let ab_q = TacticalSearcher::cp_to_wdl_q(ab_cp as i32);
+                        if (gpu_q - ab_q).abs() >= config.disagree_tau {
+                            ab_queue.try_push(ProbeJob {
+                                node_id: job.node_id,
+                                pos: job.pos,
+                                path: job.path,
+                                depth: config.ab_probe_depth.saturating_add(2),
+                                gpu_q,
+                            });
+                        }
+                    }
+                }
+            } else {
+                t2_jobs.clear();
+            }
+        }
+
+        // Phase B: Gather up to max_batch leaves with microsecond CPU pre-filtering.
+        pending.clear();
+        for _ in 0..max_batch {
+            if is_stopped(local_stop, external_stop) {
+                break;
+            }
+            if let Some(max_n) = limits.max_nodes
+                && stats.nodes.load(Ordering::Relaxed) >= max_n
+            {
+                break;
+            }
+
+            match mcgs.select(root_id, root_pos, root_history) {
+                SelectOutcome::Terminal {
+                    node: _,
+                    path,
+                    outcome_q: _,
+                    bound_kind,
+                    bound_ply,
+                } => {
+                    stats
+                        .seldepth
+                        .fetch_max(path.len() as u32, Ordering::Relaxed);
+                    if path.is_empty() {
+                        local_stop.store(true, Ordering::Release);
+                        ab_queue.notify_all();
+                        break;
+                    }
+                    let wdl = match bound_kind {
+                        BoundKind::ProvedWin => [1.0, 0.0, 0.0],
+                        BoundKind::ProvedLoss => [0.0, 0.0, 1.0],
+                        _ => [0.0, 1.0, 0.0],
+                    };
+                    mcgs.backup_path(&path, wdl, Some((bound_kind, bound_ply)));
+                    stats.nodes.fetch_add(1, Ordering::Relaxed);
+                }
+                SelectOutcome::Leaf {
+                    node,
+                    path,
+                    pos,
+                    history,
+                    needs_expand,
+                } => {
+                    stats
+                        .seldepth
+                        .fetch_max(path.len() as u32, Ordering::Relaxed);
+
+                    // 1. Tablebase pre-filter bypasses GPU completely.
+                    if let Some(outcome) = tb.probe_wdl(&pos) {
+                        let (kind, wdl, bp) = match outcome {
+                            TbOutcome::Win => (BoundKind::ProvedWin, [1.0, 0.0, 0.0], 10_000i16),
+                            TbOutcome::Draw => (BoundKind::ProvedDraw, [0.0, 1.0, 0.0], 0i16),
+                            TbOutcome::Loss => (BoundKind::ProvedLoss, [0.0, 0.0, 1.0], -10_000i16),
+                        };
+                        mcgs.apply_hard_clamp(node, kind, 0, bp, bp, UNPROBED_CP, None, 0.0);
+                        mcgs.backup_path(&path, wdl, Some((kind, 0)));
+                        stats.tb_hits.fetch_add(1, Ordering::Relaxed);
+                        stats.nodes.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    // 2. Lock-free NeuralCache hit bypasses GPU completely.
+                    if let Some(cached) = cache.probe(pos.hash) {
+                        if needs_expand {
+                            move_list.clear();
+                            pos.generate_legal_moves(&mut move_list);
+                            cached.expand_priors(move_list.as_slice(), pos.side, &mut priors_scratch);
+                            mcgs.apply_eval(
+                                node,
+                                cached.eval.wdl,
+                                cached.eval.uncertainty,
+                                cached.eval.policy_entropy,
+                                cached.eval.mlh,
+                                move_list.as_slice(),
+                                &priors_scratch,
+                            );
+                        }
+                        if cached.eval.tier >= 2 {
+                            mcgs.arena()
+                                .node(node)
+                                .flags
+                                .fetch_or(FLAG_TIER2_DONE, Ordering::Release);
+                        }
+                        mcgs.backup_path(&path, cached.eval.wdl, None);
+                        stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        stats.nodes.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    // 3. Fast quiescence tactical pre-filter.
+                    let qs = qs_searcher.quiescence_filter(&pos, QS_PREFILTER_MAX_NODES);
+                    let qs_spike =
+                        qs.delta_cp.abs() >= config.qs_spike_cp || qs.qs_cp.abs() >= MATE_THRESHOLD;
+                    if qs_spike {
+                        stats.qs_spikes.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let slot_idx = pending.len();
+                    let dst_slice =
+                        &mut planes_buf[slot_idx * PLANE_STRIDE..(slot_idx + 1) * PLANE_STRIDE];
+                    let dst_arr: &mut [u8; PLANE_STRIDE] = dst_slice
+                        .try_into()
+                        .expect("planes slice matches PLANE_STRIDE");
+                    encode_position_planes(&history, dst_arr);
+
+                    pending.push(PendingLeaf {
+                        node_id: node,
+                        path,
+                        pos,
+                        qs_spike,
+                        qs_cp: qs.qs_cp,
+                    });
+                }
+            }
+        }
+
+        // Phase C: Single batched Tier-1 GPU evaluation and 3-signal routing.
+        if pending.is_empty() {
+            continue;
+        }
+        let batch_len = pending.len();
+        if backend
+            .eval_tier1_batch(
+                gpu_id,
+                &planes_buf[..batch_len * PLANE_STRIDE],
+                batch_len,
+                &mut evals_buf[..batch_len],
+                &mut policy_buf[..batch_len * POLICY_SIZE],
+            )
+            .is_err()
+        {
+            for item in pending.drain(..) {
+                unwind_in_flight(mcgs, &item.path);
+            }
+            continue;
+        }
+
+        for (i, item) in pending.drain(..).enumerate() {
+            let eval = evals_buf[i];
+            let logits = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+            move_list.clear();
+            item.pos.generate_legal_moves(&mut move_list);
+            let top_priors = softmax_legal_policy(
+                &item.pos,
+                move_list.as_slice(),
+                logits,
+                &mut priors_scratch,
+            );
+
+            mcgs.apply_eval(
+                item.node_id,
+                eval.wdl,
+                eval.uncertainty,
+                eval.policy_entropy,
+                eval.mlh,
+                move_list.as_slice(),
+                &priors_scratch,
+            );
+            cache.store(item.pos.hash, eval, top_priors);
+            mcgs.backup_path(&item.path, eval.wdl, None);
+
+            stats.tier1_evals.fetch_add(1, Ordering::Relaxed);
+            stats.nodes.fetch_add(1, Ordering::Relaxed);
+
+            let node = mcgs.arena().node(item.node_id);
+            let flags = node.flags.load(Ordering::Acquire);
+            let ab_cp = node.ab_eval_cp.load(Ordering::Relaxed);
+            let ref_cp = if ab_cp != UNPROBED_CP {
+                Some(ab_cp as i32)
+            } else {
+                Some(item.qs_cp)
+            };
+
+            let decision = evaluate_triggers(config, &eval, flags, item.qs_spike, ref_cp);
+            if decision.promote_tier2 {
+                tier2_queue.try_push(Tier2Job {
+                    node_id: item.node_id,
+                    pos: item.pos,
+                    path: item.path.clone(),
+                    hidden_slot: eval.hidden_slot,
+                    planes: planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE].to_vec(),
+                });
+            }
+            if decision.trigger_ab {
+                let gpu_q = (eval.wdl[0] - eval.wdl[2]).clamp(-1.0, 1.0);
+                ab_queue.try_push(ProbeJob {
+                    node_id: item.node_id,
+                    pos: item.pos,
+                    path: item.path,
+                    depth: decision.ab_depth,
+                    gpu_q,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_ab_worker(
+    config: &HybridConfig,
+    mcgs: &McgsSearch,
+    nnue: Arc<NnueWeights>,
+    tt: Arc<TranspositionTable>,
+    ab_queue: &BoundedAbQueue,
+    stats: &AtomicStats,
+    local_stop: &AtomicBool,
+    external_stop: &AtomicBool,
+) {
+    let mut searcher = TacticalSearcher::new(nnue, tt);
+
+    while let Some(job) = ab_queue.pop_wait(local_stop, external_stop) {
+        if is_stopped(local_stop, external_stop) {
+            break;
+        }
+        if mcgs.arena().node(job.node_id).bound_kind().is_proved() {
+            continue;
+        }
+
+        let mut probe = searcher.probe_tactical(
+            &job.pos,
+            job.depth,
+            config.ab_probe_max_nodes,
+            local_stop,
+        );
+        stats.ab_probes.fetch_add(1, Ordering::Relaxed);
+
+        if is_stopped(local_stop, external_stop) && probe.depth == 0 && !probe.is_mate {
+            break;
+        }
+
+        let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
+        let disagree = (job.gpu_q - ab_q).abs() >= config.disagree_tau;
+        if disagree {
+            stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
+            if !probe.is_mate && !is_stopped(local_stop, external_stop) {
+                let deeper = searcher.probe_tactical(
+                    &job.pos,
+                    job.depth.saturating_add(2),
+                    config.ab_probe_max_nodes.saturating_mul(2),
+                    local_stop,
+                );
+                if deeper.depth > probe.depth || deeper.is_mate {
+                    probe = deeper;
+                }
+            }
+        }
+
+        if probe.is_mate {
+            apply_mate_clamp(mcgs, job.node_id, &job.pos, &job.path, &probe);
+            stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+        } else if probe.score_cp.abs() >= 250 || disagree {
+            let (lo_bp, hi_bp) = clamp_bounds_from_probe(&probe);
+            let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
+            mcgs.apply_hard_clamp(
+                job.node_id,
+                BoundKind::HardClamp,
+                0,
+                lo_bp,
+                hi_bp,
+                clamp_cp_i16(probe.score_cp),
+                refutation,
+                0.35,
+            );
+            mcgs.propagate_path_bounds(&job.path);
+            stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+        } else {
+            mcgs.apply_hard_clamp(
+                job.node_id,
+                BoundKind::None,
+                0,
+                -10_000,
+                10_000,
+                clamp_cp_i16(probe.score_cp),
+                None,
+                0.0,
+            );
+        }
+    }
+}
+
+/// Applies a proved mate from AB to the DAG, linking the winning child on winning mates so
+/// `select_best_move` and `extract_pv` immediately pick the exact mating move and ply distance.
+fn apply_mate_clamp(
+    mcgs: &McgsSearch,
+    node_id: NodeId,
+    pos: &Position,
+    path: &[PathStep],
+    probe: &TacticalProbe,
+) {
+    let mate_plies = probe.mate_plies.abs().max(1);
+    let score_i16 = clamp_cp_i16(probe.score_cp);
+    let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
+
+    if probe.score_cp > 0 {
+        if let Some(mv) = refutation {
+            let node = mcgs.arena().node(node_id);
+            if node.is_expanded() {
+                for edge in mcgs.arena().edges(node) {
+                    if edge.mv == mv {
+                        let mut child_pos = *pos;
+                        child_pos.make_move(mv);
+                        let child_id = {
+                            let existing = edge.child_id();
+                            if !existing.is_none() {
+                                Some(existing)
+                            } else if let Some((created, _)) =
+                                mcgs.arena().get_or_create_node(child_pos.hash)
+                            {
+                                match edge.child.compare_exchange(
+                                    NodeId::NONE.0,
+                                    created.0,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(_) => Some(created),
+                                    Err(actual) => Some(NodeId(actual)),
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(cid) = child_id {
+                            let child_ply = mate_plies.saturating_sub(1);
+                            mcgs.apply_hard_clamp(
+                                cid,
+                                BoundKind::ProvedLoss,
+                                child_ply,
+                                -10_000,
+                                -10_000,
+                                clamp_cp_i16(-probe.score_cp),
+                                None,
+                                0.0,
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        mcgs.apply_hard_clamp(
+            node_id,
+            BoundKind::ProvedWin,
+            mate_plies,
+            10_000,
+            10_000,
+            score_i16,
+            refutation,
+            0.95,
+        );
+    } else {
+        mcgs.apply_hard_clamp(
+            node_id,
+            BoundKind::ProvedLoss,
+            mate_plies,
+            -10_000,
+            -10_000,
+            score_i16,
+            refutation,
+            0.35,
+        );
+    }
+
+    mcgs.propagate_path_bounds(path);
+}
+
+fn apply_tier2_refinement(
+    mcgs: &McgsSearch,
+    node_id: NodeId,
+    path: &[PathStep],
+    eval: EvalOut,
+    moves: &[Move],
+    priors: &[f32],
+) {
+    let node = mcgs.arena().node(node_id);
+    node.uncertainty_bits
+        .store(eval.uncertainty.max(0.0).to_bits(), Ordering::Relaxed);
+    node.policy_entropy_bits
+        .store(eval.policy_entropy.max(0.0).to_bits(), Ordering::Relaxed);
+    node.mlh_bits
+        .store(eval.mlh.max(0.0).to_bits(), Ordering::Relaxed);
+    node.flags.fetch_or(FLAG_TIER2_DONE, Ordering::Release);
+
+    if !node.bound_kind().is_proved() {
+        let lo = node.clamp_lo_bp.load(Ordering::Acquire) as i32;
+        let hi = node.clamp_hi_bp.load(Ordering::Acquire) as i32;
+        let q_bp = ((eval.wdl[0] - eval.wdl[2]).clamp(-1.0, 1.0) * BP_SCALE).round() as i32;
+        let clamped = if lo <= hi { q_bp.clamp(lo, hi) } else { q_bp };
+        node.q_minimax_bp.store(clamped, Ordering::Release);
+    }
+
+    if node.is_expanded() {
+        let edges = mcgs.arena().edges(node);
+        for (&mv, &prior) in moves.iter().zip(priors.iter()) {
+            let p_q15 = (prior.clamp(0.0, 1.0) * PRIOR_Q15_SCALE)
+                .round()
+                .clamp(1.0, PRIOR_Q15_SCALE) as u16;
+            for edge in edges {
+                if edge.mv == mv {
+                    edge.prior_q15.store(p_q15, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
+
+    mcgs.propagate_path_bounds(path);
+}
+
+/// Masks raw 1858 policy logits to legal moves, applies numerically stable softmax,
+/// and extracts top-16 `(policy_idx, prior_q15)` entries without heap allocation.
+fn softmax_legal_policy(
+    pos: &Position,
+    moves: &[Move],
+    raw_logits: &[f32],
+    out_priors: &mut Vec<f32>,
+) -> [(u16, u16); CACHE_TOP_K] {
+    out_priors.clear();
+    let mut top = [(EMPTY_POLICY_IDX, 0u16); CACHE_TOP_K];
+    if moves.is_empty() {
+        return top;
+    }
+
+    let mut indices = [0u16; 256];
+    let mut logits = [0.0f32; 256];
+    let n = moves.len().min(256);
+    let mut max_logit = f32::NEG_INFINITY;
+
+    for i in 0..n {
+        let pidx = move_to_policy_idx(moves[i], pos.side);
+        indices[i] = pidx;
+        let l = raw_logits
+            .get(pidx as usize)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(-10.0);
+        logits[i] = l;
+        if l > max_logit {
+            max_logit = l;
+        }
+    }
+
+    let mut sum_exp = 0.0f32;
+    for l in &mut logits[..n] {
+        let e = (*l - max_logit).exp();
+        *l = e;
+        sum_exp += e;
+    }
+
+    out_priors.reserve(moves.len());
+    if sum_exp > 0.0 && sum_exp.is_finite() {
+        let inv = 1.0 / sum_exp;
+        for i in 0..n {
+            let p = logits[i] * inv;
+            out_priors.push(p);
+            let q15 = (p * PRIOR_Q15_SCALE)
+                .round()
+                .clamp(1.0, PRIOR_Q15_SCALE) as u16;
+            insert_top_prior(&mut top, indices[i], q15);
+        }
+    } else {
+        let uniform = 1.0 / moves.len() as f32;
+        let q15 = (uniform * PRIOR_Q15_SCALE)
+            .round()
+            .clamp(1.0, PRIOR_Q15_SCALE) as u16;
+        for &pidx in &indices[..n] {
+            out_priors.push(uniform);
+            insert_top_prior(&mut top, pidx, q15);
+        }
+    }
+
+    while out_priors.len() < moves.len() {
+        out_priors.push(1.0 / moves.len() as f32);
+    }
+
+    top
+}
+
+fn insert_top_prior(top: &mut [(u16, u16); CACHE_TOP_K], pidx: u16, q15: u16) {
+    if top[CACHE_TOP_K - 1].0 != EMPTY_POLICY_IDX && q15 <= top[CACHE_TOP_K - 1].1 {
+        return;
+    }
+    let mut pos = CACHE_TOP_K - 1;
+    while pos > 0 && (top[pos - 1].0 == EMPTY_POLICY_IDX || q15 > top[pos - 1].1) {
+        top[pos] = top[pos - 1];
+        pos -= 1;
+    }
+    top[pos] = (pidx, q15);
+}
+
+fn unwind_in_flight(mcgs: &McgsSearch, path: &[PathStep]) {
+    for step in path.iter().rev() {
+        let child = mcgs.arena().node(step.child);
+        let parent = mcgs.arena().node(step.parent);
+        let edge = &mcgs.arena().edges(parent)[step.edge_idx as usize];
+        child.in_flight.fetch_sub(1, Ordering::Relaxed);
+        edge.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn normalize_history(root_pos: &Position, history: &[Position]) -> Vec<Position> {
+    if history.last().is_some_and(|p| p.hash == root_pos.hash) {
+        history.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(history.len() + 1);
+        out.extend_from_slice(history);
+        out.push(*root_pos);
+        out
+    }
+}
+
+#[inline]
+fn is_stopped(local_stop: &AtomicBool, external_stop: &AtomicBool) -> bool {
+    local_stop.load(Ordering::Relaxed) || external_stop.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn compute_nominal_depth(nodes: u64, pv_len: usize, seldepth: u32) -> u32 {
+    if nodes == 0 {
+        return 0;
+    }
+    let log_d = 64 - nodes.leading_zeros();
+    log_d.min(seldepth.max(1)).max(pv_len as u32)
+}

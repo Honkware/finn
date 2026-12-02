@@ -1,0 +1,17 @@
+[package]
+name = "finn-hybrid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+cuda = ["finn-gpu/cuda"]
+
+[dependencies]
+finn-core = { path = "../finn-core" }
+finn-ab = { path = "../finn-ab" }
+finn-gpu = { path = "../finn-gpu" }
+finn-mcgs = { path = "../finn-mcgs" }
+
+[lints]
+workspace = true
