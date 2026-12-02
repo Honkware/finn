@@ -141,7 +141,7 @@ fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
         let weights = load_finn_weights(Path::new(&opts.weights_file))?;
         #[cfg(feature = "cuda")]
         {
-            EvalBackend::cuda(cfg.num_gpus, &weights)?
+            EvalBackend::cuda_with_devices(&opts.gpu_ids[..cfg.num_gpus], &weights)?
         }
         #[cfg(not(feature = "cuda"))]
         {

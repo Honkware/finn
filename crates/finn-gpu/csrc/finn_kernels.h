@@ -41,6 +41,7 @@ typedef struct FinnCudaConfig {
     uint32_t quant_mode;
     uint32_t ring_slots;
     uint32_t num_gpus;
+    int32_t gpu_ids[FINN_MAX_GPUS];
 } FinnCudaConfig;
 
 typedef struct FinnCudaHandle FinnCudaHandle;

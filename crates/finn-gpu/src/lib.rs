@@ -331,6 +331,11 @@ impl EvalBackend {
         Ok(Self::Cuda(CudaBackend::new(num_gpus, weights)?))
     }
 
+    #[cfg(feature = "cuda")]
+    pub fn cuda_with_devices(gpu_ids: &[usize], weights: &FinnWeights) -> Result<Self, String> {
+        Ok(Self::Cuda(CudaBackend::with_devices(gpu_ids, weights)?))
+    }
+
     pub fn num_gpus(&self) -> usize {
         match self {
             Self::Mock(m) => m.num_gpus(),

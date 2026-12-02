@@ -252,11 +252,16 @@ int finn_cuda_init(
     const uint32_t ring_slots = cfg->ring_slots > 0 ? cfg->ring_slots : 4096;
 
     for (int g = 0; g < handle->num_gpus; ++g) {
+        const int dev_id = cfg->gpu_ids[g];
+        if (dev_id < 0 || dev_id >= avail_gpus) {
+            finn_cuda_destroy(handle);
+            return -3;
+        }
         GpuContext& ctx = handle->gpus[g];
-        ctx.device_id = g;
+        ctx.device_id = dev_id;
         ctx.arena.ring_slots = ring_slots;
 
-        cudaError_t err = cudaSetDevice(g);
+        cudaError_t err = cudaSetDevice(dev_id);
         if (err == cudaSuccess) err = finn_init_policy_table();
         if (err == cudaSuccess) err = cudaStreamCreateWithFlags(&ctx.stream, cudaStreamNonBlocking);
 

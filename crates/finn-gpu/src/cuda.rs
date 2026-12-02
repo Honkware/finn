@@ -20,6 +20,7 @@ struct FinnCudaConfig {
     quant_mode: u32,
     ring_slots: u32,
     num_gpus: u32,
+    gpu_ids: [i32; 8],
 }
 
 #[repr(C)]
@@ -130,9 +131,18 @@ impl CudaBackend {
     }
 
     pub fn new(num_gpus: usize, weights: &FinnWeights) -> Result<Self, String> {
-        if num_gpus == 0 {
-            return Err("cuda backend requires at least 1 GPU".to_string());
+        let ids: Vec<usize> = (0..num_gpus).collect();
+        Self::with_devices(&ids, weights)
+    }
+
+    pub fn with_devices(gpu_ids: &[usize], weights: &FinnWeights) -> Result<Self, String> {
+        if gpu_ids.is_empty() || gpu_ids.len() > 8 {
+            return Err(format!(
+                "cuda backend requires 1..=8 GPUs, got {}",
+                gpu_ids.len()
+            ));
         }
+        let num_gpus = gpu_ids.len();
         let spec = weights.spec;
         if spec.n_prelude as usize > crate::weights::FINN_MAX_PRELUDE
             || spec.n_loop_layers as usize > crate::weights::FINN_MAX_LOOP
@@ -148,6 +158,10 @@ impl CudaBackend {
                 crate::weights::FINN_MAX_CODA,
             ));
         }
+        let mut dev_ids = [0i32; 8];
+        for (i, &id) in gpu_ids.iter().enumerate() {
+            dev_ids[i] = id as i32;
+        }
         let cfg = FinnCudaConfig {
             d_model: spec.d_model,
             n_heads: spec.n_heads,
@@ -162,6 +176,7 @@ impl CudaBackend {
             quant_mode: spec.quant_mode as u32,
             ring_slots: 4096,
             num_gpus: num_gpus as u32,
+            gpu_ids: dev_ids,
         };
         let slab = crate::weights::pack_weights_f16_slab(weights);
         let slab_bytes = slab.len() * std::mem::size_of::<u16>();
