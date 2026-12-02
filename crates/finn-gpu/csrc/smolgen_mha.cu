@@ -1,0 +1,265 @@
+#include "finn_kernels.h"
+
+#include <math.h>
+
+namespace {
+
+constexpr int kBoardSquares = FINN_BOARD_SQUARES;
+constexpr int kSmolCompressDim = 32;
+constexpr int kMaxSmolHidden = 512;
+constexpr int kMaxSmolGen = 256;
+
+__device__ __forceinline__ float silu_f(float x) {
+    return x / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float warp_reduce_max(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+// One block computes the [n_heads, 64, 64] dynamic attention bias for one board.
+__global__ void finn_smolgen_bias_kernel(
+    const __half* __restrict__ hidden,
+    const __half* __restrict__ w_compress,
+    const __half* __restrict__ w_fc1,
+    const __half* __restrict__ w_fc2,
+    const __half* __restrict__ w_gen,
+    float* __restrict__ out_bias,
+    int d_model,
+    int n_heads,
+    int smol_hidden,
+    int smol_gen
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    const int hidden_dim = smol_hidden < kMaxSmolHidden ? smol_hidden : kMaxSmolHidden;
+    const int gen_dim = smol_gen < kMaxSmolGen ? smol_gen : kMaxSmolGen;
+    const int comp_len = kBoardSquares * kSmolCompressDim;
+
+    __shared__ float s_comp[kBoardSquares * kSmolCompressDim];
+    __shared__ float s_mid[kMaxSmolHidden];
+    __shared__ float s_gen[kMaxSmolGen];
+    __shared__ float s_mean_var[2];
+
+    const __half* x_b = hidden + static_cast<size_t>(b) * kBoardSquares * d_model;
+
+    // 1. Compress per-square token features [64, d_model] -> [64, 32].
+    for (int idx = tid; idx < comp_len; idx += nthreads) {
+        const int sq = idx / kSmolCompressDim;
+        const int c = idx % kSmolCompressDim;
+        const __half* x_sq = x_b + sq * d_model;
+        float acc = 0.0f;
+        for (int d = 0; d < d_model; ++d) {
+            acc += __half2float(x_sq[d]) * __half2float(w_compress[d * kSmolCompressDim + c]);
+        }
+        s_comp[idx] = acc;
+    }
+    __syncthreads();
+
+    // 2. Board-level MLP: fc1 + layer normalization + SiLU.
+    float local_sum = 0.0f;
+    float local_sq = 0.0f;
+    for (int h = tid; h < hidden_dim; h += nthreads) {
+        float acc = 0.0f;
+        const __half* row = w_fc1 + static_cast<size_t>(h) * comp_len;
+        for (int i = 0; i < comp_len; ++i) {
+            acc += s_comp[i] * __half2float(row[i]);
+        }
+        s_mid[h] = acc;
+        local_sum += acc;
+        local_sq += acc * acc;
+    }
+
+    local_sum = warp_reduce_sum(local_sum);
+    local_sq = warp_reduce_sum(local_sq);
+    if (tid == 0) {
+        s_mean_var[0] = 0.0f;
+        s_mean_var[1] = 0.0f;
+    }
+    __syncthreads();
+    if ((tid & 31) == 0) {
+        atomicAdd(&s_mean_var[0], local_sum);
+        atomicAdd(&s_mean_var[1], local_sq);
+    }
+    __syncthreads();
+
+    const float mean = s_mean_var[0] / static_cast<float>(hidden_dim);
+    const float var = fmaxf(s_mean_var[1] / static_cast<float>(hidden_dim) - mean * mean, 0.0f);
+    const float inv_std = rsqrtf(var + 1e-5f);
+    for (int h = tid; h < hidden_dim; h += nthreads) {
+        s_mid[h] = silu_f((s_mid[h] - mean) * inv_std);
+    }
+    __syncthreads();
+
+    // 3. Per-head generation projected through shared weight_gen -> [64, 64] bias.
+    for (int head = 0; head < n_heads; ++head) {
+        for (int g = tid; g < gen_dim; g += nthreads) {
+            float acc = 0.0f;
+            const __half* row =
+                w_fc2 + (static_cast<size_t>(head) * gen_dim + g) * hidden_dim;
+            for (int h = 0; h < hidden_dim; ++h) {
+                acc += s_mid[h] * __half2float(row[h]);
+            }
+            s_gen[g] = silu_f(acc);
+        }
+        __syncthreads();
+
+        float* bias_bh =
+            out_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
+        for (int pair = tid; pair < kBoardSquares * kBoardSquares; pair += nthreads) {
+            float acc = 0.0f;
+            for (int g = 0; g < gen_dim; ++g) {
+                acc += s_gen[g] * __half2float(w_gen[static_cast<size_t>(g) * (kBoardSquares * kBoardSquares) + pair]);
+            }
+            bias_bh[pair] = acc;
+        }
+        __syncthreads();
+    }
+}
+
+// Fused warp-tiled online-softmax 64x64 multi-head attention.
+// Grid: (n_heads, batch), Block: (32, 4). Each warp computes 16 query rows
+// keeping all 64 key scores in registers across the 32 warp lanes (2 keys/lane).
+__global__ void finn_mha_64x64_kernel(
+    const __half* __restrict__ qkv,
+    const float* __restrict__ smolgen_bias,
+    __half* __restrict__ out,
+    int n_heads,
+    int d_head
+) {
+    extern __shared__ __half smem[];
+    __half* s_k = smem;
+    __half* s_v = smem + kBoardSquares * d_head;
+
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int nthreads = blockDim.x * blockDim.y;
+
+    const int d_model = n_heads * d_head;
+    const int qkv_stride = 3 * d_model;
+    const size_t batch_qkv_base = static_cast<size_t>(b) * kBoardSquares * qkv_stride;
+
+    // Stage K and V for this (batch, head) into shared memory once.
+    const int kv_elems = kBoardSquares * d_head;
+    for (int idx = tid; idx < kv_elems; idx += nthreads) {
+        const int sq = idx / d_head;
+        const int d = idx % d_head;
+        const size_t row_base = batch_qkv_base + static_cast<size_t>(sq) * qkv_stride;
+        s_k[idx] = qkv[row_base + d_model + head * d_head + d];
+        s_v[idx] = qkv[row_base + 2 * d_model + head * d_head + d];
+    }
+    __syncthreads();
+
+    const float scale = rsqrtf(static_cast<float>(d_head));
+    const float* bias_bh =
+        smolgen_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
+    const int k0 = lane;
+    const int k1 = lane + 32;
+
+    const int q_start = warp * 16;
+    const int q_end = q_start + 16;
+
+    for (int q = q_start; q < q_end; ++q) {
+        const __half* q_ptr =
+            qkv + batch_qkv_base + static_cast<size_t>(q) * qkv_stride + head * d_head;
+
+        float dot0 = 0.0f;
+        float dot1 = 0.0f;
+        for (int d = 0; d < d_head; ++d) {
+            const float qv = __half2float(q_ptr[d]);
+            dot0 += qv * __half2float(s_k[k0 * d_head + d]);
+            dot1 += qv * __half2float(s_k[k1 * d_head + d]);
+        }
+
+        const float s0 = dot0 * scale + bias_bh[q * kBoardSquares + k0];
+        const float s1 = dot1 * scale + bias_bh[q * kBoardSquares + k1];
+
+        const float row_max = warp_reduce_max(fmaxf(s0, s1));
+        const float p0 = __expf(s0 - row_max);
+        const float p1 = __expf(s1 - row_max);
+        const float inv_sum = 1.0f / warp_reduce_sum(p0 + p1);
+        const float w0 = p0 * inv_sum;
+        const float w1 = p1 * inv_sum;
+
+        __half* out_row =
+            out + (static_cast<size_t>(b) * kBoardSquares + q) * d_model + head * d_head;
+        for (int d = 0; d < d_head; ++d) {
+            const float v_part =
+                w0 * __half2float(s_v[k0 * d_head + d]) + w1 * __half2float(s_v[k1 * d_head + d]);
+            const float v_sum = warp_reduce_sum(v_part);
+            if (lane == 0) {
+                out_row[d] = __float2half(v_sum);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void finn_launch_smolgen_bias(
+    const __half* hidden,
+    const __half* w_compress,
+    const __half* w_fc1,
+    const __half* w_fc2,
+    const __half* w_gen,
+    float* out_bias,
+    int batch,
+    int d_model,
+    int n_heads,
+    int smolgen_hidden,
+    int smolgen_gen_sz,
+    cudaStream_t stream
+) {
+    dim3 grid(batch);
+    dim3 block(256);
+    finn_smolgen_bias_kernel<<<grid, block, 0, stream>>>(
+        hidden,
+        w_compress,
+        w_fc1,
+        w_fc2,
+        w_gen,
+        out_bias,
+        d_model,
+        n_heads,
+        smolgen_hidden,
+        smolgen_gen_sz
+    );
+}
+
+void finn_launch_mha_64x64(
+    const __half* qkv,
+    const float* smolgen_bias,
+    __half* out,
+    int batch,
+    int n_heads,
+    int d_head,
+    cudaStream_t stream
+) {
+    dim3 grid(n_heads, batch);
+    dim3 block(32, 4);
+    const size_t smem_bytes = static_cast<size_t>(2 * kBoardSquares * d_head) * sizeof(__half);
+    finn_mha_64x64_kernel<<<grid, block, smem_bytes, stream>>>(
+        qkv,
+        smolgen_bias,
+        out,
+        n_heads,
+        d_head
+    );
+}

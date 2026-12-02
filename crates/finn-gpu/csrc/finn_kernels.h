@@ -1,0 +1,163 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define FINN_INPUT_PLANES 112
+#define FINN_BOARD_SQUARES 64
+#define FINN_POLICY_SIZE 1858
+#define FINN_NUM_BUCKETS 5
+#define FINN_MAX_GPUS 8
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct FinnEvalOut {
+    float wdl[3];
+    float uncertainty;
+    float policy_entropy;
+    float mlh;
+    uint8_t tier;
+    uint32_t hidden_slot;
+} FinnEvalOut;
+
+typedef struct FinnCudaConfig {
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t d_ff;
+    uint32_t n_prelude;
+    uint32_t n_loop_layers;
+    uint32_t k_tier1;
+    uint32_t k_tier2;
+    uint32_t n_coda;
+    uint32_t smolgen_hidden;
+    uint32_t smolgen_gen_sz;
+    uint32_t quant_mode;
+    uint32_t ring_slots;
+    uint32_t num_gpus;
+} FinnCudaConfig;
+
+typedef struct FinnCudaHandle FinnCudaHandle;
+
+int finn_cuda_device_count(int* out_count);
+
+int finn_cuda_init(
+    const FinnCudaConfig* cfg,
+    const uint8_t* weight_blob,
+    size_t weight_bytes,
+    FinnCudaHandle** out_handle
+);
+
+void finn_cuda_destroy(FinnCudaHandle* handle);
+
+int finn_cuda_eval_tier1(
+    FinnCudaHandle* handle,
+    int gpu_id,
+    const uint8_t* planes,
+    int batch_len,
+    FinnEvalOut* out_evals,
+    float* out_policy
+);
+
+int finn_cuda_eval_tier2(
+    FinnCudaHandle* handle,
+    int gpu_id,
+    const uint32_t* hidden_slots,
+    const uint8_t* planes,
+    int batch_len,
+    FinnEvalOut* out_evals,
+    float* out_policy
+);
+
+#ifdef __cplusplus
+}
+
+static_assert(sizeof(FinnEvalOut) == 32, "FinnEvalOut ABI must match Rust EvalOut");
+#endif
+
+#if defined(__cplusplus) && defined(__CUDACC__)
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+struct FinnLayerWeights {
+    const __half* ln1_gamma;
+    const __half* qkv_w;
+    const __half* out_w;
+    const __half* smol_compress;
+    const __half* smol_fc1;
+    const __half* smol_fc2;
+    const __half* ln2_gamma;
+    const __half* ffn_gate;
+    const __half* ffn_up;
+    const __half* ffn_down;
+};
+
+struct FinnDeviceWeights {
+    const __half* input_embed;
+    const __half* pos_embed;
+    const __half* smol_weight_gen;
+    const __half* value_head_w;
+    const __half* policy_from_w;
+    const __half* policy_to_w;
+    FinnLayerWeights prelude;
+    FinnLayerWeights loop_core;
+    FinnLayerWeights coda;
+};
+
+struct FinnGpuArena {
+    uint8_t* d_planes;
+    uint32_t* d_slots;
+    __half* d_hidden;
+    __half* d_norm;
+    __half* d_qkv;
+    __half* d_attn_out;
+    __half* d_ffn_buf;
+    float* d_smolgen_bias;
+    __half* d_ring_cache;
+    FinnEvalOut* d_evals;
+    float* d_policy;
+    uint32_t ring_slots;
+};
+
+void finn_launch_smolgen_bias(
+    const __half* hidden,
+    const __half* w_compress,
+    const __half* w_fc1,
+    const __half* w_fc2,
+    const __half* w_gen,
+    float* out_bias,
+    int batch,
+    int d_model,
+    int n_heads,
+    int smolgen_hidden,
+    int smolgen_gen_sz,
+    cudaStream_t stream
+);
+
+void finn_launch_mha_64x64(
+    const __half* qkv,
+    const float* smolgen_bias,
+    __half* out,
+    int batch,
+    int n_heads,
+    int d_head,
+    cudaStream_t stream
+);
+
+void finn_run_tier1_pipeline(
+    const FinnCudaConfig& cfg,
+    const FinnDeviceWeights& w,
+    const FinnGpuArena& arena,
+    int batch,
+    cudaStream_t stream
+);
+
+void finn_run_tier2_pipeline(
+    const FinnCudaConfig& cfg,
+    const FinnDeviceWeights& w,
+    const FinnGpuArena& arena,
+    int batch,
+    cudaStream_t stream
+);
+#endif

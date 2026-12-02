@@ -1,0 +1,12 @@
+[package]
+name = "finn-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = []
+
+[lints]
+workspace = true

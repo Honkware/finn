@@ -1,0 +1,681 @@
+pub mod weights;
+
+#[cfg(feature = "cuda")]
+pub mod cuda;
+
+use std::mem::size_of;
+use std::sync::Mutex;
+
+#[cfg(feature = "cuda")]
+pub use cuda::CudaBackend;
+pub use weights::{
+    FINN_FORMAT_VERSION, FINN_MAGIC, FINN_TENSOR_ALIGN, FinnModelSpec, FinnWeights, QuantMode,
+    TensorDesc, TensorDtype, TensorInput, crc32_ieee, encode_finn_weights, fnv1a_64,
+    load_finn_weights, parse_finn_weights, write_finn_weights,
+};
+
+pub const INPUT_PLANES: usize = 112;
+pub const BOARD_SQUARES: usize = 64;
+pub const PLANE_STRIDE: usize = INPUT_PLANES * BOARD_SQUARES;
+pub const POLICY_SIZE: usize = 1858;
+pub const GRAPH_BUCKETS: [usize; 5] = [32, 64, 128, 256, 512];
+
+const RING_CAPACITY: usize = 4096;
+const PIECE_VALUES: [f32; 6] = [1.0, 3.1, 3.3, 5.0, 9.2, 0.0];
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EvalOut {
+    pub wdl: [f32; 3],
+    pub uncertainty: f32,
+    pub policy_entropy: f32,
+    pub mlh: f32,
+    pub tier: u8,
+    pub hidden_slot: u32,
+}
+
+// Keep Rust EvalOut byte-identical to FinnEvalOut in csrc/finn_kernels.h.
+const _: () = assert!(size_of::<EvalOut>() == 32);
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchResult {
+    pub evals: Vec<EvalOut>,
+    pub policy_logits: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CachedHidden {
+    occupied: bool,
+    score: f32,
+    phase: f32,
+    uncertainty: f32,
+    mlh: f32,
+    pos_hash: u64,
+    us_squares_mask: u64,
+}
+
+struct GpuSlotRing {
+    cursor: u32,
+    slots: Vec<CachedHidden>,
+}
+
+impl GpuSlotRing {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            slots: vec![CachedHidden::default(); RING_CAPACITY],
+        }
+    }
+
+    fn insert(&mut self, entry: CachedHidden) -> u32 {
+        let slot = self.cursor;
+        self.slots[(slot as usize) % RING_CAPACITY] = entry;
+        self.cursor = self.cursor.wrapping_add(1);
+        slot
+    }
+
+    fn get(&self, slot: u32) -> Option<CachedHidden> {
+        let entry = self.slots[(slot as usize) % RING_CAPACITY];
+        entry.occupied.then_some(entry)
+    }
+}
+
+pub struct MockBackend {
+    num_gpus: usize,
+    spec: FinnModelSpec,
+    rings: Vec<Mutex<GpuSlotRing>>,
+}
+
+impl MockBackend {
+    pub fn new(num_gpus: usize) -> Self {
+        Self::with_spec(num_gpus, FinnModelSpec::default())
+    }
+
+    pub fn with_spec(num_gpus: usize, spec: FinnModelSpec) -> Self {
+        let gpus = num_gpus.max(1);
+        let rings = (0..gpus).map(|_| Mutex::new(GpuSlotRing::new())).collect();
+        Self {
+            num_gpus: gpus,
+            spec,
+            rings,
+        }
+    }
+
+    pub fn spec(&self) -> FinnModelSpec {
+        self.spec
+    }
+
+    pub fn num_gpus(&self) -> usize {
+        self.num_gpus
+    }
+
+    fn decode_position(planes: &[u8]) -> CachedHidden {
+        let mut us_mat = 0.0f32;
+        let mut them_mat = 0.0f32;
+        let mut center_diff = 0.0f32;
+        let mut piece_count = 0u32;
+        let mut us_squares_mask = 0u64;
+        let mut pos_hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+        for p in 0..12usize {
+            let base = p * BOARD_SQUARES;
+            let is_us = p < 6;
+            let piece_val = PIECE_VALUES[p % 6];
+            for sq in 0..BOARD_SQUARES {
+                let v = planes[base + sq];
+                if v != 0 {
+                    piece_count += 1;
+                    pos_hash ^= ((p as u64) << 8) | (sq as u64);
+                    pos_hash = pos_hash.wrapping_mul(0x0000_0100_0000_01b3);
+
+                    let file = sq & 7;
+                    let rank = sq >> 3;
+                    let center_bonus = if (3..=4).contains(&file) && (3..=4).contains(&rank) {
+                        0.28
+                    } else if (2..=5).contains(&file) && (2..=5).contains(&rank) {
+                        0.09
+                    } else {
+                        0.0
+                    };
+
+                    if is_us {
+                        us_mat += piece_val;
+                        center_diff += center_bonus;
+                        us_squares_mask |= 1u64 << sq;
+                    } else {
+                        them_mat += piece_val;
+                        center_diff -= center_bonus;
+                    }
+                }
+            }
+        }
+
+        let total_mat = us_mat + them_mat;
+        let phase = (total_mat / 78.0).clamp(0.0, 1.0);
+        let score = (us_mat - them_mat) * 0.42 + center_diff * 0.22;
+        let imbalance = (us_mat - them_mat).abs();
+        let tension = 1.0 / (1.0 + 0.22 * imbalance * imbalance);
+        let uncertainty = (0.035 + 0.24 * phase * (0.45 + 0.55 * tension)).clamp(0.02, 0.35);
+        let mlh = (6.0 + 36.0 * phase + (piece_count as f32) * 0.45).clamp(4.0, 96.0);
+
+        CachedHidden {
+            occupied: true,
+            score,
+            phase,
+            uncertainty,
+            mlh,
+            pos_hash,
+            us_squares_mask,
+        }
+    }
+
+    fn score_to_wdl(score: f32, phase: f32, sharpen: f32) -> [f32; 3] {
+        let s = score * sharpen;
+        let draw_logit = 0.55 - 0.35 * phase - 0.28 * s.abs();
+        let win_logit = s;
+        let loss_logit = -s;
+        let m = win_logit.max(draw_logit).max(loss_logit);
+        let ew = (win_logit - m).exp();
+        let ed = (draw_logit - m).exp();
+        let el = (loss_logit - m).exp();
+        let inv = 1.0 / (ew + ed + el);
+        [ew * inv, ed * inv, el * inv]
+    }
+
+    fn fill_policy_and_entropy(
+        pos_hash: u64,
+        us_squares_mask: u64,
+        scale: f32,
+        out_policy: &mut [f32],
+    ) -> f32 {
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut state = pos_hash ^ 0x9e37_79b9_7f4a_7c15;
+
+        for (idx, dst) in out_policy.iter_mut().take(POLICY_SIZE).enumerate() {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let raw = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / 16_777_216.0;
+            let sq = idx & 63;
+            let occupied_boost = if (us_squares_mask & (1u64 << sq)) != 0 {
+                1.35
+            } else {
+                -0.65
+            };
+            // Concentrate mass on a small set of candidate moves per occupied square.
+            let candidate_peak = if ((idx as u64 ^ pos_hash) & 31) == 0 {
+                2.1
+            } else {
+                0.0
+            };
+            let logit = (occupied_boost + candidate_peak + (raw - 0.5) * 1.4) * scale;
+            *dst = logit;
+            if logit > max_logit {
+                max_logit = logit;
+            }
+        }
+
+        let mut sum_exp = 0.0f64;
+        let mut sum_x_exp = 0.0f64;
+        for &logit in out_policy.iter().take(POLICY_SIZE) {
+            let shifted = (logit - max_logit) as f64;
+            let e = shifted.exp();
+            sum_exp += e;
+            sum_x_exp += shifted * e;
+        }
+        let log_z = sum_exp.ln();
+        let entropy = (log_z - sum_x_exp / sum_exp).max(0.0);
+        entropy as f32
+    }
+
+    pub fn eval_tier1_batch(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_policy: &mut [f32],
+    ) -> Result<(), String> {
+        let mut ring = self.rings[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} ring lock poisoned"))?;
+
+        for i in 0..batch_len {
+            let item_planes = &planes[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE];
+            let hidden = Self::decode_position(item_planes);
+            let slot = ring.insert(hidden);
+            let wdl = Self::score_to_wdl(hidden.score, hidden.phase, 1.0);
+            let policy_slice = &mut out_policy[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+            let policy_entropy =
+                Self::fill_policy_and_entropy(hidden.pos_hash, hidden.us_squares_mask, 1.0, policy_slice);
+            out_evals[i] = EvalOut {
+                wdl,
+                uncertainty: hidden.uncertainty,
+                policy_entropy,
+                mlh: hidden.mlh,
+                tier: 1,
+                hidden_slot: slot,
+            };
+        }
+        Ok(())
+    }
+
+    pub fn eval_tier2_refine(
+        &self,
+        gpu_id: usize,
+        hidden_slots: &[u32],
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_policy: &mut [f32],
+    ) -> Result<(), String> {
+        let ring = self.rings[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} ring lock poisoned"))?;
+
+        let extra_loops = self.spec.k_tier2.saturating_sub(self.spec.k_tier1).max(1) as f32;
+        let uncertainty_decay = (0.58f32).powf(extra_loops * 0.5);
+        let sharpen = 1.0 + 0.08 * extra_loops;
+
+        for i in 0..batch_len {
+            let slot = hidden_slots[i];
+            let hidden = ring.get(slot).unwrap_or_else(|| {
+                let item_planes = &planes[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE];
+                Self::decode_position(item_planes)
+            });
+
+            // Small deterministic tactical residual representing deeper recurrent iterations.
+            let tactical_delta = (((hidden.pos_hash >> 16) & 0xff) as f32 / 255.0 - 0.5) * 0.14;
+            let refined_score = hidden.score + tactical_delta * hidden.phase;
+            let wdl = Self::score_to_wdl(refined_score, hidden.phase, sharpen);
+            let policy_slice = &mut out_policy[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+            let policy_entropy = Self::fill_policy_and_entropy(
+                hidden.pos_hash,
+                hidden.us_squares_mask,
+                1.0 + 0.14 * extra_loops,
+                policy_slice,
+            );
+            out_evals[i] = EvalOut {
+                wdl,
+                uncertainty: (hidden.uncertainty * uncertainty_decay).max(0.005),
+                policy_entropy,
+                mlh: (hidden.mlh * 0.96).max(2.0),
+                tier: 2,
+                hidden_slot: slot,
+            };
+        }
+        Ok(())
+    }
+}
+
+pub enum EvalBackend {
+    Mock(MockBackend),
+    #[cfg(feature = "cuda")]
+    Cuda(CudaBackend),
+}
+
+impl EvalBackend {
+    pub fn mock(num_gpus: usize) -> Self {
+        Self::Mock(MockBackend::new(num_gpus))
+    }
+
+    pub fn mock_with_weights(num_gpus: usize, weights: &FinnWeights) -> Self {
+        Self::Mock(MockBackend::with_spec(num_gpus, weights.spec))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn cuda(num_gpus: usize, weights: &FinnWeights) -> Result<Self, String> {
+        Ok(Self::Cuda(CudaBackend::new(num_gpus, weights)?))
+    }
+
+    pub fn num_gpus(&self) -> usize {
+        match self {
+            Self::Mock(m) => m.num_gpus(),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.num_gpus(),
+        }
+    }
+
+    /// Returns the CUDA graph bucket size for a launch of `batch_len` items.
+    /// Batches larger than 512 are dispatched as multiple 512-sized launches.
+    pub fn bucket_for(batch_len: usize) -> usize {
+        for &bucket in &GRAPH_BUCKETS {
+            if batch_len <= bucket {
+                return bucket;
+            }
+        }
+        GRAPH_BUCKETS[GRAPH_BUCKETS.len() - 1]
+    }
+
+    pub fn eval_tier1_batch(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_policy: &mut [f32],
+    ) -> Result<(), String> {
+        validate_batch_args(self.num_gpus(), gpu_id, planes, batch_len, out_evals, out_policy)?;
+        if batch_len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Mock(m) => m.eval_tier1_batch(gpu_id, planes, batch_len, out_evals, out_policy),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.eval_tier1_batch(gpu_id, planes, batch_len, out_evals, out_policy),
+        }
+    }
+
+    pub fn eval_tier2_refine(
+        &self,
+        gpu_id: usize,
+        hidden_slots: &[u32],
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_policy: &mut [f32],
+    ) -> Result<(), String> {
+        validate_batch_args(self.num_gpus(), gpu_id, planes, batch_len, out_evals, out_policy)?;
+        if hidden_slots.len() < batch_len {
+            return Err(format!(
+                "hidden_slots len {} < batch_len {batch_len}",
+                hidden_slots.len()
+            ));
+        }
+        if batch_len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Mock(m) => {
+                m.eval_tier2_refine(gpu_id, hidden_slots, planes, batch_len, out_evals, out_policy)
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => {
+                c.eval_tier2_refine(gpu_id, hidden_slots, planes, batch_len, out_evals, out_policy)
+            }
+        }
+    }
+
+    pub fn eval_tier1_owned(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+    ) -> Result<BatchResult, String> {
+        let mut evals = vec![EvalOut::default(); batch_len];
+        let mut policy_logits = vec![0.0f32; batch_len * POLICY_SIZE];
+        self.eval_tier1_batch(gpu_id, planes, batch_len, &mut evals, &mut policy_logits)?;
+        Ok(BatchResult {
+            evals,
+            policy_logits,
+        })
+    }
+}
+
+fn validate_batch_args(
+    num_gpus: usize,
+    gpu_id: usize,
+    planes: &[u8],
+    batch_len: usize,
+    out_evals: &[EvalOut],
+    out_policy: &[f32],
+) -> Result<(), String> {
+    if gpu_id >= num_gpus {
+        return Err(format!("gpu_id {gpu_id} out of range for {num_gpus} GPUs"));
+    }
+    let min_planes = batch_len
+        .checked_mul(PLANE_STRIDE)
+        .ok_or_else(|| "planes size overflow".to_string())?;
+    if planes.len() < min_planes {
+        return Err(format!(
+            "planes buffer {} bytes < required {min_planes} for batch_len {batch_len}",
+            planes.len()
+        ));
+    }
+    if out_evals.len() < batch_len {
+        return Err(format!(
+            "out_evals len {} < batch_len {batch_len}",
+            out_evals.len()
+        ));
+    }
+    let min_policy = batch_len
+        .checked_mul(POLICY_SIZE)
+        .ok_or_else(|| "policy buffer size overflow".to_string())?;
+    if out_policy.len() < min_policy {
+        return Err(format!(
+            "out_policy len {} < required {min_policy} for batch_len {batch_len}",
+            out_policy.len()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32_bitwise_oracle(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn make_planes(us_pieces: &[(usize, usize)], them_pieces: &[(usize, usize)]) -> Vec<u8> {
+        let mut planes = vec![0u8; PLANE_STRIDE];
+        for &(piece, sq) in us_pieces {
+            planes[piece * BOARD_SQUARES + sq] = 1;
+        }
+        for &(piece, sq) in them_pieces {
+            planes[(6 + piece) * BOARD_SQUARES + sq] = 1;
+        }
+        planes
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_oracle() {
+        let vectors: [&[u8]; 4] = [
+            b"",
+            b"123456789",
+            b"FINNWT01_smolgen_weights",
+            &[0u8, 1, 2, 127, 128, 254, 255],
+        ];
+        for v in vectors {
+            assert_eq!(crc32_ieee(v), crc32_bitwise_oracle(v));
+        }
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn weights_roundtrip_alignment_and_crc_corruption_rejected() {
+        let spec = FinnModelSpec {
+            d_model: 256,
+            n_heads: 8,
+            d_ff: 512,
+            n_prelude: 1,
+            n_loop_layers: 2,
+            k_tier1: 2,
+            k_tier2: 4,
+            n_coda: 1,
+            smolgen_hidden: 64,
+            smolgen_gen_sz: 64,
+            quant_mode: QuantMode::Int8,
+            flags: 0x3,
+        };
+        let w0: Vec<u8> = (0..128).map(|i| (i as u8).wrapping_mul(3)).collect();
+        let s0: Vec<u8> = [0.25f32, 0.5, 0.75, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let inputs = [
+            TensorInput {
+                name: "loop.0.mha.qkv",
+                dtype: TensorDtype::I8,
+                shape: &[4, 32],
+                data: &w0,
+            },
+            TensorInput {
+                name: "loop.0.mha.qkv.scale",
+                dtype: TensorDtype::F32,
+                shape: &[4],
+                data: &s0,
+            },
+        ];
+
+        let encoded = encode_finn_weights(&spec, &inputs).expect("encode weights");
+        let parsed = parse_finn_weights(encoded.clone()).expect("parse weights");
+        assert_eq!(parsed.spec, spec);
+        assert_eq!(parsed.tensors.len(), 2);
+        for desc in &parsed.tensors {
+            assert_eq!(desc.byte_offset % (FINN_TENSOR_ALIGN as u64), 0);
+        }
+        let (d0, data0) = parsed.tensor("loop.0.mha.qkv").expect("find qkv");
+        assert_eq!(d0.shape, vec![4, 32]);
+        assert_eq!(data0, w0.as_slice());
+
+        // Flip one payload byte and confirm CRC32 rejects it.
+        let mut corrupted = encoded;
+        let payload_off = d0.byte_offset as usize;
+        corrupted[payload_off] ^= 0x01;
+        let err = parse_finn_weights(corrupted).expect_err("corrupted payload must fail CRC32");
+        assert!(err.contains("CRC32 mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn graph_bucket_selection_covers_edges() {
+        assert_eq!(EvalBackend::bucket_for(0), 32);
+        assert_eq!(EvalBackend::bucket_for(1), 32);
+        assert_eq!(EvalBackend::bucket_for(32), 32);
+        assert_eq!(EvalBackend::bucket_for(33), 64);
+        assert_eq!(EvalBackend::bucket_for(128), 128);
+        assert_eq!(EvalBackend::bucket_for(255), 256);
+        assert_eq!(EvalBackend::bucket_for(512), 512);
+        assert_eq!(EvalBackend::bucket_for(768), 512);
+    }
+
+    #[test]
+    fn mock_backend_material_ordering_and_tier2_refinement() {
+        let backend = EvalBackend::mock(2);
+        assert_eq!(backend.num_gpus(), 2);
+
+        // Position 0: heavy middlegame with material advantage for side to move.
+        let winning_mid = make_planes(
+            &[
+                (4, 27),
+                (3, 0),
+                (3, 7),
+                (2, 28),
+                (1, 18),
+                (0, 12),
+                (0, 13),
+                (5, 4),
+            ],
+            &[(3, 56), (1, 57), (0, 52), (0, 53), (5, 60)],
+        );
+        // Position 1: balanced complex middlegame.
+        let tense_mid = make_planes(
+            &[
+                (4, 3),
+                (3, 0),
+                (3, 7),
+                (2, 2),
+                (2, 5),
+                (1, 18),
+                (0, 27),
+                (0, 28),
+                (5, 4),
+            ],
+            &[
+                (4, 59),
+                (3, 56),
+                (3, 63),
+                (2, 58),
+                (2, 61),
+                (1, 42),
+                (0, 35),
+                (0, 36),
+                (5, 60),
+            ],
+        );
+        // Position 2: quiet king + pawn endgame.
+        let quiet_end = make_planes(&[(0, 12), (5, 4)], &[(0, 52), (5, 60)]);
+
+        let mut planes = Vec::with_capacity(3 * PLANE_STRIDE);
+        planes.extend_from_slice(&winning_mid);
+        planes.extend_from_slice(&tense_mid);
+        planes.extend_from_slice(&quiet_end);
+
+        let mut t1_evals = vec![EvalOut::default(); 3];
+        let mut t1_policy = vec![0.0f32; 3 * POLICY_SIZE];
+        backend
+            .eval_tier1_batch(1, &planes, 3, &mut t1_evals, &mut t1_policy)
+            .expect("tier1 batch");
+
+        for ev in &t1_evals {
+            assert_eq!(ev.tier, 1);
+            let sum = ev.wdl[0] + ev.wdl[1] + ev.wdl[2];
+            assert!((sum - 1.0).abs() < 1e-5, "wdl sum {sum}");
+            assert!(ev.uncertainty > 0.0);
+            assert!(ev.policy_entropy > 0.0);
+            assert!(ev.mlh > 0.0);
+        }
+
+        // Winning side has higher win probability than balanced position.
+        assert!(t1_evals[0].wdl[0] > t1_evals[1].wdl[0]);
+        // Complex middlegame has higher uncertainty and MLH than quiet endgame.
+        assert!(t1_evals[1].uncertainty > t1_evals[2].uncertainty);
+        assert!(t1_evals[1].mlh > t1_evals[2].mlh);
+
+        // Policy logits must be non-uniform.
+        let p0 = &t1_policy[..POLICY_SIZE];
+        let min_l = p0.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_l = p0.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_l - min_l > 1.0);
+
+        // Tier-2 refinement reduces uncertainty and sharpens policy entropy.
+        let slots: Vec<u32> = t1_evals.iter().map(|e| e.hidden_slot).collect();
+        let mut t2_evals = vec![EvalOut::default(); 3];
+        let mut t2_policy = vec![0.0f32; 3 * POLICY_SIZE];
+        backend
+            .eval_tier2_refine(1, &slots, &planes, 3, &mut t2_evals, &mut t2_policy)
+            .expect("tier2 refine");
+
+        for i in 0..3 {
+            assert_eq!(t2_evals[i].tier, 2);
+            assert_eq!(t2_evals[i].hidden_slot, t1_evals[i].hidden_slot);
+            assert!(
+                t2_evals[i].uncertainty < t1_evals[i].uncertainty,
+                "tier2 must contract uncertainty on item {i}"
+            );
+            assert!(
+                t2_evals[i].policy_entropy < t1_evals[i].policy_entropy,
+                "tier2 must sharpen policy entropy on item {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_gpu_and_short_buffers_return_error() {
+        let backend = EvalBackend::mock(1);
+        let planes = vec![0u8; PLANE_STRIDE];
+        let mut evals = vec![EvalOut::default(); 1];
+        let mut policy = vec![0.0f32; POLICY_SIZE];
+        assert!(backend
+            .eval_tier1_batch(1, &planes, 1, &mut evals, &mut policy)
+            .is_err());
+        assert!(backend
+            .eval_tier1_batch(0, &planes[..16], 1, &mut evals, &mut policy)
+            .is_err());
+        assert!(backend
+            .eval_tier2_refine(0, &[], &planes, 1, &mut evals, &mut policy)
+            .is_err());
+    }
+}

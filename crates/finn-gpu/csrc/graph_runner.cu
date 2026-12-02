@@ -1,0 +1,452 @@
+#include "finn_kernels.h"
+
+#include <atomic>
+#include <cstring>
+#include <new>
+
+namespace {
+
+constexpr int kBuckets[FINN_NUM_BUCKETS] = {32, 64, 128, 256, 512};
+constexpr int kMaxBatch = 512;
+constexpr int kPlaneStride = FINN_INPUT_PLANES * FINN_BOARD_SQUARES;
+
+struct GpuContext {
+    int device_id = 0;
+    cudaStream_t stream = nullptr;
+    uint8_t* h_planes[2] = {nullptr, nullptr};
+    uint32_t* h_slots[2] = {nullptr, nullptr};
+    FinnEvalOut* h_evals[2] = {nullptr, nullptr};
+    float* h_policy[2] = {nullptr, nullptr};
+    int stage_idx = 0;
+    std::atomic<uint32_t> slot_cursor{0};
+
+    __half* d_weight_slab = nullptr;
+    FinnDeviceWeights weights{};
+    FinnGpuArena arena{};
+
+    cudaGraphExec_t tier1_graphs[FINN_NUM_BUCKETS] = {};
+    cudaGraphExec_t tier2_graphs[FINN_NUM_BUCKETS] = {};
+};
+
+int bucket_index_for(int batch_len) {
+    for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
+        if (batch_len <= kBuckets[i]) {
+            return i;
+        }
+    }
+    return FINN_NUM_BUCKETS - 1;
+}
+
+size_t compute_weight_slab_elems(const FinnCudaConfig& cfg) {
+    const size_t d = cfg.d_model;
+    const size_t h = cfg.n_heads;
+    const size_t ff = cfg.d_ff;
+    const size_t sh = cfg.smolgen_hidden;
+    const size_t sg = cfg.smolgen_gen_sz;
+    const size_t per_layer =
+        d + (3 * d * d) + (d * d) + (d * 32) + (sh * FINN_BOARD_SQUARES * 32) +
+        (h * sg * sh) + d + (ff * d) + (ff * d) + (d * ff);
+    const size_t shared =
+        (FINN_INPUT_PLANES * d) + (FINN_BOARD_SQUARES * d) +
+        (sg * FINN_BOARD_SQUARES * FINN_BOARD_SQUARES) +
+        (5 * d) + (32 * d) + (32 * d);
+    return shared + 3 * per_layer;
+}
+
+void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeights* out) {
+    const size_t d = cfg.d_model;
+    const size_t h = cfg.n_heads;
+    const size_t ff = cfg.d_ff;
+    const size_t sh = cfg.smolgen_hidden;
+    const size_t sg = cfg.smolgen_gen_sz;
+
+    __half* p = base;
+    auto take = [&](size_t n) -> const __half* {
+        const __half* ptr = p;
+        p += n;
+        return ptr;
+    };
+
+    out->input_embed = take(FINN_INPUT_PLANES * d);
+    out->pos_embed = take(FINN_BOARD_SQUARES * d);
+    out->smol_weight_gen = take(sg * FINN_BOARD_SQUARES * FINN_BOARD_SQUARES);
+    out->value_head_w = take(5 * d);
+    out->policy_from_w = take(32 * d);
+    out->policy_to_w = take(32 * d);
+
+    FinnLayerWeights* layers[3] = {&out->prelude, &out->loop_core, &out->coda};
+    for (int i = 0; i < 3; ++i) {
+        layers[i]->ln1_gamma = take(d);
+        layers[i]->qkv_w = take(3 * d * d);
+        layers[i]->out_w = take(d * d);
+        layers[i]->smol_compress = take(d * 32);
+        layers[i]->smol_fc1 = take(sh * FINN_BOARD_SQUARES * 32);
+        layers[i]->smol_fc2 = take(h * sg * sh);
+        layers[i]->ln2_gamma = take(d);
+        layers[i]->ffn_gate = take(ff * d);
+        layers[i]->ffn_up = take(ff * d);
+        layers[i]->ffn_down = take(d * ff);
+    }
+}
+
+void destroy_gpu_context(GpuContext& ctx) {
+    cudaSetDevice(ctx.device_id);
+    for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
+        if (ctx.tier1_graphs[i]) {
+            cudaGraphExecDestroy(ctx.tier1_graphs[i]);
+            ctx.tier1_graphs[i] = nullptr;
+        }
+        if (ctx.tier2_graphs[i]) {
+            cudaGraphExecDestroy(ctx.tier2_graphs[i]);
+            ctx.tier2_graphs[i] = nullptr;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (ctx.h_planes[i]) cudaFreeHost(ctx.h_planes[i]);
+        if (ctx.h_slots[i]) cudaFreeHost(ctx.h_slots[i]);
+        if (ctx.h_evals[i]) cudaFreeHost(ctx.h_evals[i]);
+        if (ctx.h_policy[i]) cudaFreeHost(ctx.h_policy[i]);
+        ctx.h_planes[i] = nullptr;
+        ctx.h_slots[i] = nullptr;
+        ctx.h_evals[i] = nullptr;
+        ctx.h_policy[i] = nullptr;
+    }
+    cudaFree(ctx.arena.d_planes);
+    cudaFree(ctx.arena.d_slots);
+    cudaFree(ctx.arena.d_hidden);
+    cudaFree(ctx.arena.d_norm);
+    cudaFree(ctx.arena.d_qkv);
+    cudaFree(ctx.arena.d_attn_out);
+    cudaFree(ctx.arena.d_ffn_buf);
+    cudaFree(ctx.arena.d_smolgen_bias);
+    cudaFree(ctx.arena.d_ring_cache);
+    cudaFree(ctx.arena.d_evals);
+    cudaFree(ctx.arena.d_policy);
+    cudaFree(ctx.d_weight_slab);
+    if (ctx.stream) {
+        cudaStreamDestroy(ctx.stream);
+        ctx.stream = nullptr;
+    }
+}
+
+cudaError_t capture_bucket_graphs(const FinnCudaConfig& cfg, GpuContext& ctx) {
+    for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
+        const int b = kBuckets[i];
+        cudaGraph_t graph = nullptr;
+
+        cudaError_t err = cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeThreadLocal);
+        if (err != cudaSuccess) return err;
+        finn_run_tier1_pipeline(cfg, ctx.weights, ctx.arena, b, ctx.stream);
+        err = cudaStreamEndCapture(ctx.stream, &graph);
+        if (err != cudaSuccess) return err;
+        err = cudaGraphInstantiate(&ctx.tier1_graphs[i], graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (err != cudaSuccess) return err;
+
+        graph = nullptr;
+        err = cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeThreadLocal);
+        if (err != cudaSuccess) return err;
+        finn_run_tier2_pipeline(cfg, ctx.weights, ctx.arena, b, ctx.stream);
+        err = cudaStreamEndCapture(ctx.stream, &graph);
+        if (err != cudaSuccess) return err;
+        err = cudaGraphInstantiate(&ctx.tier2_graphs[i], graph, nullptr, nullptr, 0);
+        cudaGraphDestroy(graph);
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+}
+
+}  // namespace
+
+struct FinnCudaHandle {
+    FinnCudaConfig cfg;
+    int num_gpus;
+    GpuContext gpus[FINN_MAX_GPUS];
+};
+
+extern "C" {
+
+int finn_cuda_device_count(int* out_count) {
+    if (!out_count) return -1;
+    int count = 0;
+    const cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        *out_count = 0;
+        return static_cast<int>(err);
+    }
+    *out_count = count;
+    return 0;
+}
+
+int finn_cuda_init(
+    const FinnCudaConfig* cfg,
+    const uint8_t* weight_blob,
+    size_t weight_bytes,
+    FinnCudaHandle** out_handle
+) {
+    if (!cfg || !out_handle || cfg->num_gpus == 0 || cfg->num_gpus > FINN_MAX_GPUS) {
+        return -1;
+    }
+    if (cfg->n_heads == 0 || cfg->d_model == 0 || (cfg->d_model % cfg->n_heads) != 0) {
+        return -2;
+    }
+
+    int avail_gpus = 0;
+    const cudaError_t count_err = cudaGetDeviceCount(&avail_gpus);
+    if (count_err != cudaSuccess || avail_gpus < static_cast<int>(cfg->num_gpus)) {
+        return -3;
+    }
+
+    auto* handle = new (std::nothrow) FinnCudaHandle();
+    if (!handle) return -4;
+    handle->cfg = *cfg;
+    handle->num_gpus = static_cast<int>(cfg->num_gpus);
+
+    const size_t slab_elems = compute_weight_slab_elems(*cfg);
+    const size_t slab_bytes = slab_elems * sizeof(__half);
+    const uint32_t ring_slots = cfg->ring_slots > 0 ? cfg->ring_slots : 4096;
+
+    for (int g = 0; g < handle->num_gpus; ++g) {
+        GpuContext& ctx = handle->gpus[g];
+        ctx.device_id = g;
+        ctx.arena.ring_slots = ring_slots;
+
+        cudaError_t err = cudaSetDevice(g);
+        if (err == cudaSuccess) err = cudaStreamCreateWithFlags(&ctx.stream, cudaStreamNonBlocking);
+
+        for (int s = 0; s < 2 && err == cudaSuccess; ++s) {
+            err = cudaHostAlloc(&ctx.h_planes[s], kMaxBatch * kPlaneStride, cudaHostAllocPortable);
+            if (err == cudaSuccess)
+                err = cudaHostAlloc(&ctx.h_slots[s], kMaxBatch * sizeof(uint32_t), cudaHostAllocPortable);
+            if (err == cudaSuccess)
+                err = cudaHostAlloc(&ctx.h_evals[s], kMaxBatch * sizeof(FinnEvalOut), cudaHostAllocPortable);
+            if (err == cudaSuccess)
+                err = cudaHostAlloc(
+                    &ctx.h_policy[s],
+                    static_cast<size_t>(kMaxBatch) * FINN_POLICY_SIZE * sizeof(float),
+                    cudaHostAllocPortable
+                );
+        }
+
+        const size_t max_tokens = static_cast<size_t>(kMaxBatch) * FINN_BOARD_SQUARES;
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.d_weight_slab, slab_bytes);
+        if (err == cudaSuccess) err = cudaMemset(ctx.d_weight_slab, 0, slab_bytes);
+        if (err == cudaSuccess && weight_blob && weight_bytes > 0) {
+            const size_t copy_bytes = weight_bytes < slab_bytes ? weight_bytes : slab_bytes;
+            err = cudaMemcpy(ctx.d_weight_slab, weight_blob, copy_bytes, cudaMemcpyHostToDevice);
+        }
+
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_planes, kMaxBatch * kPlaneStride);
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_slots, kMaxBatch * sizeof(uint32_t));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_hidden, max_tokens * cfg->d_model * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_norm, max_tokens * cfg->d_model * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_qkv, max_tokens * 3 * cfg->d_model * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_attn_out, max_tokens * cfg->d_model * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_buf, max_tokens * cfg->d_ff * sizeof(__half));
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_smolgen_bias,
+                static_cast<size_t>(kMaxBatch) * cfg->n_heads * FINN_BOARD_SQUARES *
+                    FINN_BOARD_SQUARES * sizeof(float)
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_ring_cache,
+                static_cast<size_t>(ring_slots) * FINN_BOARD_SQUARES * cfg->d_model * sizeof(__half)
+            );
+        }
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_evals, kMaxBatch * sizeof(FinnEvalOut));
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_policy,
+                static_cast<size_t>(kMaxBatch) * FINN_POLICY_SIZE * sizeof(float)
+            );
+        }
+
+        if (err == cudaSuccess) {
+            bind_weight_views(*cfg, ctx.d_weight_slab, &ctx.weights);
+            err = capture_bucket_graphs(*cfg, ctx);
+        }
+        if (err != cudaSuccess) {
+            finn_cuda_destroy(handle);
+            return static_cast<int>(err);
+        }
+    }
+
+    *out_handle = handle;
+    return 0;
+}
+
+void finn_cuda_destroy(FinnCudaHandle* handle) {
+    if (!handle) return;
+    for (int g = 0; g < handle->num_gpus; ++g) {
+        destroy_gpu_context(handle->gpus[g]);
+    }
+    delete handle;
+}
+
+int finn_cuda_eval_tier1(
+    FinnCudaHandle* handle,
+    int gpu_id,
+    const uint8_t* planes,
+    int batch_len,
+    FinnEvalOut* out_evals,
+    float* out_policy
+) {
+    if (!handle || gpu_id < 0 || gpu_id >= handle->num_gpus || batch_len < 0) return -1;
+    if (batch_len == 0) return 0;
+
+    GpuContext& ctx = handle->gpus[gpu_id];
+    cudaError_t err = cudaSetDevice(ctx.device_id);
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    int offset = 0;
+    while (offset < batch_len) {
+        const int chunk = (batch_len - offset) < kMaxBatch ? (batch_len - offset) : kMaxBatch;
+        const int b_idx = bucket_index_for(chunk);
+        const int bucket = kBuckets[b_idx];
+        const int buf = ctx.stage_idx;
+        ctx.stage_idx ^= 1;
+
+        std::memcpy(
+            ctx.h_planes[buf],
+            planes + static_cast<size_t>(offset) * kPlaneStride,
+            static_cast<size_t>(chunk) * kPlaneStride
+        );
+        if (chunk < bucket) {
+            std::memset(
+                ctx.h_planes[buf] + static_cast<size_t>(chunk) * kPlaneStride,
+                0,
+                static_cast<size_t>(bucket - chunk) * kPlaneStride
+            );
+        }
+        const uint32_t base_slot = ctx.slot_cursor.fetch_add(static_cast<uint32_t>(chunk));
+        for (int i = 0; i < bucket; ++i) {
+            ctx.h_slots[buf][i] = base_slot + static_cast<uint32_t>(i < chunk ? i : 0);
+        }
+
+        err = cudaMemcpyAsync(
+            ctx.arena.d_planes,
+            ctx.h_planes[buf],
+            static_cast<size_t>(bucket) * kPlaneStride,
+            cudaMemcpyHostToDevice,
+            ctx.stream
+        );
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                ctx.arena.d_slots,
+                ctx.h_slots[buf],
+                static_cast<size_t>(bucket) * sizeof(uint32_t),
+                cudaMemcpyHostToDevice,
+                ctx.stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaGraphLaunch(ctx.tier1_graphs[b_idx], ctx.stream);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                ctx.h_evals[buf],
+                ctx.arena.d_evals,
+                static_cast<size_t>(chunk) * sizeof(FinnEvalOut),
+                cudaMemcpyDeviceToHost,
+                ctx.stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                ctx.h_policy[buf],
+                ctx.arena.d_policy,
+                static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                ctx.stream
+            );
+        }
+        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx.stream);
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        std::memcpy(out_evals + offset, ctx.h_evals[buf], static_cast<size_t>(chunk) * sizeof(FinnEvalOut));
+        std::memcpy(
+            out_policy + static_cast<size_t>(offset) * FINN_POLICY_SIZE,
+            ctx.h_policy[buf],
+            static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float)
+        );
+        offset += chunk;
+    }
+    return 0;
+}
+
+int finn_cuda_eval_tier2(
+    FinnCudaHandle* handle,
+    int gpu_id,
+    const uint32_t* hidden_slots,
+    const uint8_t* planes,
+    int batch_len,
+    FinnEvalOut* out_evals,
+    float* out_policy
+) {
+    if (!handle || gpu_id < 0 || gpu_id >= handle->num_gpus || batch_len < 0) return -1;
+    if (batch_len == 0) return 0;
+    (void)planes;
+
+    GpuContext& ctx = handle->gpus[gpu_id];
+    cudaError_t err = cudaSetDevice(ctx.device_id);
+    if (err != cudaSuccess) return static_cast<int>(err);
+
+    int offset = 0;
+    while (offset < batch_len) {
+        const int chunk = (batch_len - offset) < kMaxBatch ? (batch_len - offset) : kMaxBatch;
+        const int b_idx = bucket_index_for(chunk);
+        const int bucket = kBuckets[b_idx];
+        const int buf = ctx.stage_idx;
+        ctx.stage_idx ^= 1;
+
+        std::memcpy(ctx.h_slots[buf], hidden_slots + offset, static_cast<size_t>(chunk) * sizeof(uint32_t));
+        for (int i = chunk; i < bucket; ++i) {
+            ctx.h_slots[buf][i] = hidden_slots[offset];
+        }
+
+        err = cudaMemcpyAsync(
+            ctx.arena.d_slots,
+            ctx.h_slots[buf],
+            static_cast<size_t>(bucket) * sizeof(uint32_t),
+            cudaMemcpyHostToDevice,
+            ctx.stream
+        );
+        if (err == cudaSuccess) {
+            err = cudaGraphLaunch(ctx.tier2_graphs[b_idx], ctx.stream);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                ctx.h_evals[buf],
+                ctx.arena.d_evals,
+                static_cast<size_t>(chunk) * sizeof(FinnEvalOut),
+                cudaMemcpyDeviceToHost,
+                ctx.stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                ctx.h_policy[buf],
+                ctx.arena.d_policy,
+                static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                ctx.stream
+            );
+        }
+        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx.stream);
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        std::memcpy(out_evals + offset, ctx.h_evals[buf], static_cast<size_t>(chunk) * sizeof(FinnEvalOut));
+        std::memcpy(
+            out_policy + static_cast<size_t>(offset) * FINN_POLICY_SIZE,
+            ctx.h_policy[buf],
+            static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float)
+        );
+        offset += chunk;
+    }
+    return 0;
+}
+
+}  // extern "C"
