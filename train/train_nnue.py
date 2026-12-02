@@ -474,13 +474,131 @@ def export_fnnue(model: ThreatNnue, path: Path | str) -> Path:
     return out_path
 
 
+def train_nnue_packed_npz(
+    npz_paths: Sequence[Path],
+    config: NnueTrainConfig,
+    epochs: int = 8,
+    model: ThreatNnue | None = None,
+) -> tuple[ThreatNnue, list[float]]:
+    """Train ThreatNnue directly from packed CSR .npz feature shards on GPU/CPU."""
+    w_idx_parts: list[np.ndarray] = []
+    b_idx_parts: list[np.ndarray] = []
+    w_len_parts: list[np.ndarray] = []
+    b_len_parts: list[np.ndarray] = []
+    stm_parts: list[np.ndarray] = []
+    cp_parts: list[np.ndarray] = []
+
+    for path in npz_paths:
+        with np.load(path) as data:
+            w_off = np.asarray(data["w_offsets"], dtype=np.int64)
+            b_off = np.asarray(data["b_offsets"], dtype=np.int64)
+            w_idx_parts.append(np.asarray(data["w_indices"], dtype=np.int64))
+            b_idx_parts.append(np.asarray(data["b_indices"], dtype=np.int64))
+            w_len_parts.append(np.diff(w_off))
+            b_len_parts.append(np.diff(b_off))
+            stm_parts.append(np.asarray(data["stm"], dtype=np.uint8))
+            cp_parts.append(np.asarray(data["cp"], dtype=np.float32))
+
+    w_indices = np.concatenate(w_idx_parts)
+    b_indices = np.concatenate(b_idx_parts)
+    w_lens = np.concatenate(w_len_parts)
+    b_lens = np.concatenate(b_len_parts)
+    stms = np.concatenate(stm_parts)
+    cps = np.concatenate(cp_parts)
+
+    n = int(stms.shape[0])
+    if n == 0:
+        raise ValueError("packed NPZ contains 0 samples")
+
+    w_offsets = np.empty(n + 1, dtype=np.int64)
+    w_offsets[0] = 0
+    np.cumsum(w_lens, out=w_offsets[1:])
+    b_offsets = np.empty(n + 1, dtype=np.int64)
+    b_offsets[0] = 0
+    np.cumsum(b_lens, out=b_offsets[1:])
+
+    # Pre-orient stm/ntm CSR arrays once so inner training batches slice contiguously.
+    stm_indices = np.empty_like(w_indices)
+    ntm_indices = np.empty_like(b_indices)
+    stm_offsets = np.empty(n + 1, dtype=np.int64)
+    ntm_offsets = np.empty(n + 1, dtype=np.int64)
+    stm_offsets[0] = 0
+    ntm_offsets[0] = 0
+    s_cur = 0
+    n_cur = 0
+    for i in range(n):
+        ws, we = int(w_offsets[i]), int(w_offsets[i + 1])
+        bs, be = int(b_offsets[i]), int(b_offsets[i + 1])
+        wl, bl = we - ws, be - bs
+        if stms[i] == WHITE:
+            stm_indices[s_cur : s_cur + wl] = w_indices[ws:we]
+            ntm_indices[n_cur : n_cur + bl] = b_indices[bs:be]
+            s_cur += wl
+            n_cur += bl
+        else:
+            stm_indices[s_cur : s_cur + bl] = b_indices[bs:be]
+            ntm_indices[n_cur : n_cur + wl] = w_indices[ws:we]
+            s_cur += bl
+            n_cur += wl
+        stm_offsets[i + 1] = s_cur
+        ntm_offsets[i + 1] = n_cur
+
+    targets_all = 1.0 / (1.0 + np.exp(-np.clip(cps, -4000.0, 4000.0) / config.wdl_scale))
+
+    torch.manual_seed(config.seed)
+    device = torch.device(config.device)
+    net = model.to(device) if model is not None else ThreatNnue().to(device)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=config.lr, weight_decay=config.weight_decay)
+
+    batch_sz = min(config.batch_size, n)
+    steps_per_epoch = max(1, (n + batch_sz - 1) // batch_sz)
+    total_steps = max(1, epochs * steps_per_epoch)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=total_steps, eta_min=config.lr * 0.05
+    )
+
+    stm_idx_t = torch.from_numpy(stm_indices).to(device)
+    ntm_idx_t = torch.from_numpy(ntm_indices).to(device)
+    stm_off_t = torch.from_numpy(stm_offsets).to(device)
+    ntm_off_t = torch.from_numpy(ntm_offsets).to(device)
+    targets_t = torch.from_numpy(targets_all.astype(np.float32)).to(device)
+
+    losses: list[float] = []
+    net.train()
+    for _ in range(epochs):
+        # Contiguous chunked batches avoid expensive scatter gathers on EmbeddingBag.
+        for start in range(0, n, batch_sz):
+            end = min(n, start + batch_sz)
+            s0 = int(stm_offsets[start])
+            s1 = int(stm_offsets[end])
+            n0 = int(ntm_offsets[start])
+            n1 = int(ntm_offsets[end])
+
+            optimizer.zero_grad(set_to_none=True)
+            eval_cp = net(
+                stm_idx_t[s0:s1],
+                stm_off_t[start : end + 1] - s0,
+                ntm_idx_t[n0:n1],
+                ntm_off_t[start : end + 1] - n0,
+            )
+            loss = wdl_sigmoid_mse(eval_cp, targets_t[start:end], scale=config.wdl_scale)
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+            net.clamp_quant_ranges()
+            losses.append(float(loss.detach().cpu().item()))
+
+    return net, losses
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Train Finn Threat-Input SCReLU NNUE from JSONL shards and export FNNUE001."
+        description="Train Finn Threat-Input SCReLU NNUE from JSONL or packed NPZ shards and export FNNUE001."
     )
-    parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL shard paths")
+    parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL or .npz shard paths")
     parser.add_argument("--out", type=Path, required=True, help="Output .fnnue file path")
     parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -489,7 +607,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
 
-    samples = load_jsonl_samples(args.shards, max_samples=args.max_samples)
     cfg = NnueTrainConfig(
         steps=args.steps,
         batch_size=args.batch_size,
@@ -498,10 +615,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
     )
-    model, losses = train_nnue(samples, cfg)
+    if all(p.suffix == ".npz" for p in args.shards):
+        model, losses = train_nnue_packed_npz(args.shards, cfg, epochs=args.epochs)
+        sample_label = f"{len(args.shards)} packed npz shard(s) x {args.epochs} epochs"
+    else:
+        samples = load_jsonl_samples(args.shards, max_samples=args.max_samples)
+        model, losses = train_nnue(samples, cfg)
+        sample_label = f"{len(samples)} JSONL samples x {cfg.steps} steps"
+
     out_path = export_fnnue(model, args.out)
     print(
-        f"trained {len(samples)} samples for {cfg.steps} steps "
+        f"trained {sample_label} "
         f"(loss {losses[0]:.6f} -> {losses[-1]:.6f}); exported {out_path} ({out_path.stat().st_size} bytes)"
     )
     return 0
