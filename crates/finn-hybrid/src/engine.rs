@@ -1021,7 +1021,7 @@ impl HybridEngine {
             Some(ms) if ms < 80 => 12u64,
             _ => 25u64,
         };
-        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(5, 7);
+        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(4, 5);
         let stop_flag = AtomicBool::new(false);
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
         let mut verified_this_pass: Vec<Move> = Vec::with_capacity(32);
@@ -1137,7 +1137,7 @@ impl HybridEngine {
         };
         if root_ab_best != Move::NONE
             && let Some(idx) = edges.iter().position(|e| e.mv == root_ab_best)
-            && let Some(cp) = verify_single(idx, root_ab_best, verify_depth, 4_000)
+            && let Some(cp) = verify_single(idx, root_ab_best, verify_depth, 2_000)
         {
             root_baseline_cp = cp;
         }
@@ -1146,6 +1146,7 @@ impl HybridEngine {
         // Moves that drop material in quiescence use fast shallow verification so even dozens of
         // hanging-piece candidates cannot exhaust the verification budget.
         let mut qs_checker = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let mut over_budget_fast_checks = 0u8;
         for _ in 0..64 {
             let Some(choice) =
                 self.mcgs
@@ -1178,18 +1179,22 @@ impl HybridEngine {
             let qs = qs_checker.quiescence_filter(&child_pos, 192);
             let qs_root_cp = -qs.qs_cp;
             let over_budget = verify_start.elapsed().as_millis() as u64 >= verify_budget_ms;
-            let tactical_drop = qs_root_cp <= root_baseline_cp - 220;
+            let tactical_drop = qs_root_cp <= root_baseline_cp - 120;
 
             let (d, cap) = if tactical_drop {
                 if over_budget {
                     (1, 192)
                 } else {
-                    (verify_depth.min(3), 1_000)
+                    (3, 800)
                 }
             } else if over_budget {
-                break;
+                if over_budget_fast_checks >= 12 {
+                    break;
+                }
+                over_budget_fast_checks += 1;
+                (2, 512)
             } else {
-                (verify_depth, 4_000)
+                (verify_depth, 2_000)
             };
 
             if let Some(cp) = verify_single(edge_idx, choice.mv, d, cap) {
