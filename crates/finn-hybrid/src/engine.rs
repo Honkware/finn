@@ -1406,7 +1406,9 @@ fn gpu_feeder_worker(
     let mut policy_buf = vec![0.0f32; max_batch * POLICY_SIZE];
     let mut t2_slots_buf = vec![0u32; max_batch];
     let mut t2_jobs = Vec::with_capacity(max_batch);
-    let mut pending = Vec::with_capacity(max_batch);
+    let mut pending: Vec<PendingLeaf> = Vec::with_capacity(max_batch);
+    let mut collisions: Vec<Vec<PathStep>> = Vec::with_capacity(max_batch);
+    let collision_flush_limit = (max_batch / 2).clamp(4, 16);
     let mut move_list = MoveList::new();
     let mut priors_scratch = Vec::with_capacity(256);
     let mut qs_searcher = TacticalSearcher::new(nnue, tt);
@@ -1481,8 +1483,9 @@ fn gpu_feeder_worker(
             }
         }
 
-        // Phase B: Gather up to max_batch leaves with microsecond CPU pre-filtering.
+        // Phase B: Gather up to max_batch unique leaves with microsecond CPU pre-filtering.
         pending.clear();
+        collisions.clear();
         for _ in 0..max_batch {
             if is_stopped(local_stop, external_stop) {
                 break;
@@ -1570,6 +1573,16 @@ fn gpu_feeder_worker(
                         continue;
                     }
 
+                    // Deduplicate repeated hits on the same unexpanded leaf within this batch so
+                    // GPU slots evaluate unique positions and forced lines expand faster.
+                    if pending.iter().any(|p| p.node_id == node) {
+                        collisions.push(path);
+                        if collisions.len() >= collision_flush_limit {
+                            break;
+                        }
+                        continue;
+                    }
+
                     // 3. Fast quiescence tactical pre-filter on shallow or checking leaves.
                     let (qs_spike, qs_cp) = if path.len() <= QS_PREFILTER_MAX_PLY || pos.in_check()
                     {
@@ -1605,6 +1618,9 @@ fn gpu_feeder_worker(
 
         // Phase C: Single batched Tier-1 GPU evaluation and 3-signal routing.
         if pending.is_empty() {
+            for cpath in collisions.drain(..) {
+                unwind_in_flight(mcgs, &cpath);
+            }
             continue;
         }
         let batch_len = pending.len();
@@ -1621,7 +1637,14 @@ fn gpu_feeder_worker(
             for item in pending.drain(..) {
                 unwind_in_flight(mcgs, &item.path);
             }
+            for cpath in collisions.drain(..) {
+                unwind_in_flight(mcgs, &cpath);
+            }
             continue;
+        }
+
+        for cpath in collisions.drain(..) {
+            unwind_in_flight(mcgs, &cpath);
         }
 
         for (i, item) in pending.drain(..).enumerate() {
