@@ -341,3 +341,159 @@ fn tactical_puzzles_and_quiescence_filter() {
     assert!(qs_quiet.stand_pat_cp.abs() < 40);
     assert!(probe_q.score_cp > MATE_THRESHOLD);
 }
+
+#[test]
+fn mate_in_3_philidor_legacy() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(4));
+    let mut searcher = TacticalSearcher::new(weights, tt);
+    let stop = AtomicBool::new(false);
+
+    // Philidor's Legacy: 1. Nh6+ Kh8 2. Qg8+ Rxg8 3. Nf7# (forced mate-in-3 = 5 plies).
+    let pos = Position::from_fen("5rk1/5Npp/8/8/8/1Q6/5PPP/6K1 w - - 0 1").unwrap();
+    let probe = searcher.probe_tactical(&pos, 7, 1_000_000, &stop);
+    assert_eq!(
+        probe.best_move.to_uci(),
+        "f7h6",
+        "expected double-check f7h6, got {probe:?}"
+    );
+    assert!(probe.is_mate, "expected forced mate-in-3, got {probe:?}");
+    assert_eq!(
+        probe.mate_plies, 5,
+        "expected mate_plies == 5, got {probe:?}"
+    );
+}
+
+#[test]
+fn perpetual_check_repetition_draw_detection() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(4));
+    let mut searcher = TacticalSearcher::new(weights, tt);
+    let stop = AtomicBool::new(false);
+
+    // White is down two rooks and faces back-rank mate, but forces 1. Qd8+ Kh7 2. Qh4+ Kg8 draw.
+    let pos = Position::from_fen("6k1/5pp1/6p1/8/7Q/2q5/rr4PP/7K w - - 0 1").unwrap();
+    let static_cp = searcher.eval_cp(&pos);
+    assert!(
+        static_cp < -600,
+        "expected strongly negative static eval, got {static_cp}"
+    );
+
+    let probe = searcher.probe_tactical(&pos, 6, 500_000, &stop);
+    assert_eq!(
+        probe.best_move.to_uci(),
+        "h4d8",
+        "expected perpetual check h4d8, got {probe:?}"
+    );
+    assert!(
+        !probe.is_mate,
+        "perpetual check draw must not hallucinate mate: {probe:?}"
+    );
+    assert!(
+        probe.score_cp.abs() <= 20,
+        "expected draw score near 0, got {probe:?}"
+    );
+}
+
+#[test]
+fn kiwipete_depth7_node_efficiency_and_corr_history() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(8));
+    let mut searcher = TacticalSearcher::new(weights, tt);
+    let stop = AtomicBool::new(false);
+
+    let kiwipete = Position::from_fen(
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let probe = searcher.probe_tactical(&kiwipete, 7, 1_000_000, &stop);
+    let elapsed_s = start.elapsed().as_secs_f64().max(1e-9);
+    let nps = (probe.nodes as f64) / elapsed_s;
+    println!(
+        "kiwipete d7: best={} score={} nodes={} elapsed={:.4}s nps={:.0}",
+        probe.best_move.to_uci(),
+        probe.score_cp,
+        probe.nodes,
+        elapsed_s,
+        nps
+    );
+
+    assert_eq!(probe.depth, 7, "expected full depth 7 completion: {probe:?}");
+    assert_ne!(probe.best_move, Move::NONE);
+    assert!(probe.nodes > 0);
+    assert!(
+        probe.nodes < 500_000,
+        "expected < 500_000 nodes at Kiwipete depth 7, got {}",
+        probe.nodes
+    );
+    assert!(nps > 0.0, "expected positive NPS, got {nps}");
+
+    // Second probe reuses warm TT and populated pawn correction history.
+    let warm = searcher.probe_tactical(&kiwipete, 7, 1_000_000, &stop);
+    assert_eq!(warm.depth, 7);
+    assert_ne!(warm.best_move, Move::NONE);
+    assert!(warm.nodes < 500_000);
+}
+
+#[test]
+fn priors_and_root_candidate_blunder_verification() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(4));
+    let mut searcher = TacticalSearcher::new(weights, tt);
+    let stop = AtomicBool::new(false);
+
+    // 1. probe_tactical_with_priors protects high-prior quiet moves and solves tactical lines.
+    let fork_pos =
+        Position::from_fen("r3k3/ppp2ppp/8/3N4/8/8/PPP2PPP/3R2K1 w - - 0 1").unwrap();
+    let fork_mv = Move::from_uci(&fork_pos, "d5c7").unwrap();
+    let quiet_hi = Move::from_uci(&fork_pos, "d1e1").unwrap();
+    let priors = vec![(quiet_hi, 0.35_f32), (fork_mv, 0.55_f32)];
+    let prior_probe = searcher.probe_tactical_with_priors(&fork_pos, 5, 500_000, &stop, &priors);
+    assert_eq!(prior_probe.best_move, fork_mv);
+    assert!(prior_probe.score_cp > 350, "prior_probe={prior_probe:?}");
+
+    // 2. verify_root_candidates cleanly separates safe move, rook blunder, and back-rank mate blunder.
+    let trap = Position::from_fen("4r1k1/3q1ppp/8/8/3Q4/8/5PPP/4R1K1 w - - 0 1").unwrap();
+    let safe_trade = Move::from_uci(&trap, "e1e8").unwrap();
+    let rook_blunder = Move::from_uci(&trap, "g2g3").unwrap();
+    let mate_blunder = Move::from_uci(&trap, "d4d7").unwrap();
+
+    let verified = searcher.verify_root_candidates(
+        &trap,
+        &[safe_trade, rook_blunder, mate_blunder],
+        5,
+        200_000,
+        &stop,
+    );
+    assert_eq!(verified.len(), 3);
+    assert_eq!(verified[0].0, safe_trade);
+    assert_eq!(verified[1].0, rook_blunder);
+    assert_eq!(verified[2].0, mate_blunder);
+
+    let safe_res = verified[0].1;
+    let rook_res = verified[1].1;
+    let mate_res = verified[2].1;
+
+    assert!(!safe_res.is_mate, "Rxe8+ must not be mate: {safe_res:?}");
+    assert!(
+        safe_res.score_cp.abs() < 150,
+        "Rxe8+ should be near equal, got {safe_res:?}"
+    );
+    assert!(
+        !rook_res.is_mate && rook_res.score_cp < -350,
+        "g2g3 drops a rook, got {rook_res:?}"
+    );
+    assert!(
+        mate_res.is_mate && mate_res.mate_plies == -2,
+        "Qxd7?? walks into Rxe1# (-2 plies), got {mate_res:?}"
+    );
+    assert_eq!(
+        mate_res.best_move.to_uci(),
+        "e8e1",
+        "expected opponent refutation e8e1, got {mate_res:?}"
+    );
+    assert!(safe_res.score_cp > rook_res.score_cp);
+    assert!(rook_res.score_cp > mate_res.score_cp);
+}
