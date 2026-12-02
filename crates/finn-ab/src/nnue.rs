@@ -1,0 +1,1308 @@
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
+
+pub const L1_SIZE: usize = 512;
+pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
+pub const THREAT_SQ_BUCKETS: usize = 8;
+pub const THREAT_FEATURES: usize = 2 * 6 * THREAT_SQ_BUCKETS * 2;
+pub const NUM_FEATURES: usize = HALF_PS_FEATURES + THREAT_FEATURES;
+
+pub const QA: i32 = 255;
+pub const QB: i32 = 64;
+pub const EVAL_SCALE: i32 = 400;
+
+pub const MAGIC: &[u8; 8] = b"FNNUE001";
+const HEADER_LEN: usize = 24;
+const PAYLOAD_LEN: usize =
+    L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
+const FILE_LEN: usize = HEADER_LEN + PAYLOAD_LEN + 4;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlignedL1 {
+    pub vals: [i16; L1_SIZE],
+}
+
+impl Default for AlignedL1 {
+    fn default() -> Self {
+        Self { vals: [0; L1_SIZE] }
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlignedOutWeights {
+    pub vals: [[i8; L1_SIZE]; 2],
+}
+
+impl Default for AlignedOutWeights {
+    fn default() -> Self {
+        Self {
+            vals: [[0; L1_SIZE]; 2],
+        }
+    }
+}
+
+/// Compact Threat-Input SCReLU NNUE weights (HalfPS + pairwise attack/defense features).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NnueWeights {
+    pub ft_biases: AlignedL1,
+    pub ft_weights: Box<[AlignedL1; NUM_FEATURES]>,
+    pub out_weights: AlignedOutWeights,
+    pub out_bias: i32,
+}
+
+/// Perspective-split L1 accumulator refreshed from scratch or incrementally per move.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accumulator {
+    pub sides: [[i16; L1_SIZE]; 2],
+}
+
+impl Default for Accumulator {
+    fn default() -> Self {
+        Self {
+            sides: [[0; L1_SIZE]; 2],
+        }
+    }
+}
+
+#[inline]
+pub const fn orient_square(persp: Color, sq: Square) -> usize {
+    match persp {
+        Color::White => sq.0 as usize,
+        Color::Black => (sq.0 ^ 56) as usize,
+    }
+}
+
+#[inline]
+pub const fn half_ps_feature(persp: Color, piece_color: Color, piece: Piece, sq: Square) -> usize {
+    let rel_color = if (piece_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    rel_color * 384 + piece.index() * 64 + orient_square(persp, sq)
+}
+
+#[inline]
+pub const fn threat_sq_bucket(persp: Color, sq: Square) -> usize {
+    let osq = orient_square(persp, sq);
+    let rank_band = osq >> 4;
+    let file = osq & 7;
+    let is_center = if file >= 2 && file <= 5 { 1 } else { 0 };
+    rank_band * 2 + is_center
+}
+
+/// Maps an attacked piece to its threat feature index in `[HALF_PS_FEATURES, NUM_FEATURES)`.
+#[inline]
+pub const fn threat_feature(
+    persp: Color,
+    victim_color: Color,
+    victim_piece: Piece,
+    sq: Square,
+    defended: bool,
+) -> usize {
+    let rel_owner = if (victim_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    let bucket = threat_sq_bucket(persp, sq);
+    HALF_PS_FEATURES
+        + (rel_owner * 6 + victim_piece.index()) * (THREAT_SQ_BUCKETS * 2)
+        + bucket * 2
+        + (defended as usize)
+}
+
+impl Accumulator {
+    pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
+        self.sides[0] = weights.ft_biases.vals;
+        self.sides[1] = weights.ft_biases.vals;
+
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let opp_atk = pos.threats[c.flip().index()];
+            let own_atk = pos.threats[ci];
+            for piece in Piece::ALL {
+                let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
+                let mut bb = cp_bb;
+                while bb != 0 {
+                    let sq = Square(bb.trailing_zeros() as u8);
+                    let wf = half_ps_feature(Color::White, c, piece, sq);
+                    let bf = half_ps_feature(Color::Black, c, piece, sq);
+                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    bb &= bb - 1;
+                }
+
+                let mut hanging = cp_bb & opp_atk & !own_atk;
+                while hanging != 0 {
+                    let sq = Square(hanging.trailing_zeros() as u8);
+                    let wf = threat_feature(Color::White, c, piece, sq, false);
+                    let bf = threat_feature(Color::Black, c, piece, sq, false);
+                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    hanging &= hanging - 1;
+                }
+
+                let mut defended = cp_bb & opp_atk & own_atk;
+                while defended != 0 {
+                    let sq = Square(defended.trailing_zeros() as u8);
+                    let wf = threat_feature(Color::White, c, piece, sq, true);
+                    let bf = threat_feature(Color::Black, c, piece, sq, true);
+                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    defended &= defended - 1;
+                }
+            }
+        }
+    }
+
+    /// Incrementally updates both perspective accumulators across a legal move transition.
+    pub fn update_for_move(
+        &mut self,
+        prev: &Position,
+        mv: Move,
+        next: &Position,
+        weights: &NnueWeights,
+    ) {
+        let us = prev.side;
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let kind = mv.kind();
+
+        let (_, mover) = prev
+            .piece_on(from)
+            .expect("update_for_move missing source piece");
+        let placed = mv.promotion_piece().unwrap_or(mover);
+
+        // Update HalfPS for the moving piece (fused sub+add).
+        let w_sub = half_ps_feature(Color::White, us, mover, from);
+        let w_add = half_ps_feature(Color::White, us, placed, to);
+        sub_add_l1(
+            &mut self.sides[0],
+            &weights.ft_weights[w_sub].vals,
+            &weights.ft_weights[w_add].vals,
+        );
+        let b_sub = half_ps_feature(Color::Black, us, mover, from);
+        let b_add = half_ps_feature(Color::Black, us, placed, to);
+        sub_add_l1(
+            &mut self.sides[1],
+            &weights.ft_weights[b_sub].vals,
+            &weights.ft_weights[b_add].vals,
+        );
+
+        // Remove captured piece HalfPS feature if capture or en passant.
+        if kind == MoveKind::EnPassant {
+            let cap_sq = if us == Color::White {
+                Square(to.0 - 8)
+            } else {
+                Square(to.0 + 8)
+            };
+            let wc = half_ps_feature(Color::White, them, Piece::Pawn, cap_sq);
+            let bc = half_ps_feature(Color::Black, them, Piece::Pawn, cap_sq);
+            sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+            sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+        } else if mv.is_capture()
+            && let Some((_, cap_piece)) = prev.piece_on(to)
+        {
+            let wc = half_ps_feature(Color::White, them, cap_piece, to);
+            let bc = half_ps_feature(Color::Black, them, cap_piece, to);
+            sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+            sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+        }
+
+        // Shift castling rook HalfPS feature.
+        if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
+            let (r_from, r_to) = match (us, kind) {
+                (Color::White, MoveKind::CastleKing) => (Square(7), Square(5)),
+                (Color::White, MoveKind::CastleQueen) => (Square(0), Square(3)),
+                (Color::Black, MoveKind::CastleKing) => (Square(63), Square(61)),
+                _ => (Square(56), Square(59)),
+            };
+            let wr_sub = half_ps_feature(Color::White, us, Piece::Rook, r_from);
+            let wr_add = half_ps_feature(Color::White, us, Piece::Rook, r_to);
+            sub_add_l1(
+                &mut self.sides[0],
+                &weights.ft_weights[wr_sub].vals,
+                &weights.ft_weights[wr_add].vals,
+            );
+            let br_sub = half_ps_feature(Color::Black, us, Piece::Rook, r_from);
+            let br_add = half_ps_feature(Color::Black, us, Piece::Rook, r_to);
+            sub_add_l1(
+                &mut self.sides[1],
+                &weights.ft_weights[br_sub].vals,
+                &weights.ft_weights[br_add].vals,
+            );
+        }
+
+        // Diff threat bitboards per (color, piece) so discovered and blocked attacks stay exact.
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let oi = c.flip().index();
+            let old_opp_atk = prev.threats[oi];
+            let old_own_atk = prev.threats[ci];
+            let new_opp_atk = next.threats[oi];
+            let new_own_atk = next.threats[ci];
+
+            let old_hang_all = prev.color_bb[ci] & old_opp_atk & !old_own_atk;
+            let new_hang_all = next.color_bb[ci] & new_opp_atk & !new_own_atk;
+            let old_def_all = prev.color_bb[ci] & old_opp_atk & old_own_atk;
+            let new_def_all = next.color_bb[ci] & new_opp_atk & new_own_atk;
+
+            if old_hang_all != new_hang_all {
+                for piece in Piece::ALL {
+                    let old_p = old_hang_all & prev.piece_bb[piece.index()];
+                    let new_p = new_hang_all & next.piece_bb[piece.index()];
+                    if old_p == new_p {
+                        continue;
+                    }
+                    let mut removed = old_p & !new_p;
+                    while removed != 0 {
+                        let sq = Square(removed.trailing_zeros() as u8);
+                        let wf = threat_feature(Color::White, c, piece, sq, false);
+                        let bf = threat_feature(Color::Black, c, piece, sq, false);
+                        sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        removed &= removed - 1;
+                    }
+                    let mut added = new_p & !old_p;
+                    while added != 0 {
+                        let sq = Square(added.trailing_zeros() as u8);
+                        let wf = threat_feature(Color::White, c, piece, sq, false);
+                        let bf = threat_feature(Color::Black, c, piece, sq, false);
+                        add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        added &= added - 1;
+                    }
+                }
+            }
+
+            if old_def_all != new_def_all {
+                for piece in Piece::ALL {
+                    let old_p = old_def_all & prev.piece_bb[piece.index()];
+                    let new_p = new_def_all & next.piece_bb[piece.index()];
+                    if old_p == new_p {
+                        continue;
+                    }
+                    let mut removed = old_p & !new_p;
+                    while removed != 0 {
+                        let sq = Square(removed.trailing_zeros() as u8);
+                        let wf = threat_feature(Color::White, c, piece, sq, true);
+                        let bf = threat_feature(Color::Black, c, piece, sq, true);
+                        sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        removed &= removed - 1;
+                    }
+                    let mut added = new_p & !old_p;
+                    while added != 0 {
+                        let sq = Square(added.trailing_zeros() as u8);
+                        let wf = threat_feature(Color::White, c, piece, sq, true);
+                        let bf = threat_feature(Color::Black, c, piece, sq, true);
+                        add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        added &= added - 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl NnueWeights {
+    pub fn evaluate(&self, acc: &Accumulator, stm: Color) -> i32 {
+        let stm_idx = stm.index();
+        let ntm_idx = stm.flip().index();
+        let sum = screlu_dot_dispatch(
+            &acc.sides[stm_idx],
+            &self.out_weights.vals[0],
+            &acc.sides[ntm_idx],
+            &self.out_weights.vals[1],
+        );
+        scale_eval_i64(sum, self.out_bias)
+    }
+
+    pub fn evaluate_position(&self, pos: &Position) -> i32 {
+        let mut acc = Accumulator::default();
+        acc.refresh(pos, self);
+        self.evaluate(&acc, pos.side)
+    }
+
+    /// Deterministic calibrated chess weights encoded directly into the SCReLU NNUE layers.
+    /// Linear terms use symmetric (b0 + d)^2 - (b0 - d)^2 = 4*b0*d neuron pairs;
+    /// nonlinear synergies (bishop pair, castled shield, 7th-rank rooks, multi-piece forks)
+    /// use thresholded SCReLU neurons.
+    pub fn bootstrap() -> Self {
+        let mut weights = NnueWeights {
+            ft_biases: AlignedL1::default(),
+            ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
+            out_weights: AlignedOutWeights::default(),
+            out_bias: 0,
+        };
+
+        // Operating point b0 = 124 with W = 21 yields 4 * 124 * 21 / 10404 = 1.00115 cp/unit.
+        // With W = 105 (= 5 * 21), 1 unit = 5.0058 cp and |d| <= 124 covers 620 cp per pair.
+        const B0: i16 = 124;
+        const W_FINE: i8 = 21;
+        const W_COARSE: i8 = 105;
+
+        let mut next_neuron = 0usize;
+        let alloc_pair = |w: &mut NnueWeights, idx: &mut usize, out_stm: i8, out_ntm: i8| -> (usize, usize) {
+            let p = *idx;
+            let n = *idx + 1;
+            *idx += 2;
+            w.ft_biases.vals[p] = B0;
+            w.ft_biases.vals[n] = B0;
+            w.out_weights.vals[0][p] = out_stm;
+            w.out_weights.vals[0][n] = -out_stm;
+            w.out_weights.vals[1][p] = out_ntm;
+            w.out_weights.vals[1][n] = -out_ntm;
+            (p, n)
+        };
+
+        // 1. Material bank (32 pairs = 64 neurons, coarse 5 cp/unit, own pieces only).
+        // Each perspective scores its own material positively; out_weights[1] negates opponent's.
+        let piece_banks: [(Piece, usize, i16, i16); 5] = [
+            (Piece::Pawn, 4, 5, 5),     // 4 * 5 * 5 = 100 cp
+            (Piece::Knight, 4, 16, 16), // 4 * 16 * 5 = 320 cp
+            (Piece::Bishop, 4, 16, 17), // (2*16 + 2*17) * 5 = 330 cp
+            (Piece::Rook, 8, 12, 13),   // (4*12 + 4*13) * 5 = 500 cp
+            (Piece::Queen, 12, 15, 16), // (4*15 + 8*16) * 5 = 940 cp
+        ];
+        for (piece, pairs, lo, hi) in piece_banks {
+            let lo_count = match piece {
+                Piece::Queen => 4,
+                _ => pairs / 2,
+            };
+            for k in 0..pairs {
+                let (p, n) = alloc_pair(&mut weights, &mut next_neuron, W_COARSE, -W_COARSE);
+                let val = if k < lo_count { lo } else { hi };
+                for sq_i in 0..64u8 {
+                    let feat = half_ps_feature(Color::White, Color::White, piece, Square(sq_i));
+                    weights.ft_weights[feat].vals[p] += val;
+                    weights.ft_weights[feat].vals[n] -= val;
+                }
+            }
+        }
+
+        // 2. Piece-Square Table + passed-pawn advancement + king safety bank (24 pairs = 48 neurons).
+        // Split 4 pairs per piece type at W_FINE (~1 cp/unit) so sums stay well inside [-124, 124].
+        let pst_tables: [[i16; 64]; 6] = [
+            PAWN_PST, KNIGHT_PST, BISHOP_PST, ROOK_PST, QUEEN_PST, KING_PST,
+        ];
+        for (pi, table) in pst_tables.iter().enumerate() {
+            let piece = Piece::ALL[pi];
+            let mut pairs = [(0usize, 0usize); 4];
+            for slot in &mut pairs {
+                *slot = alloc_pair(&mut weights, &mut next_neuron, W_FINE, -W_FINE);
+            }
+            for (sq_i, &pst_cp) in table.iter().enumerate() {
+                let feat = half_ps_feature(Color::White, Color::White, piece, Square(sq_i as u8));
+                let q = pst_cp / 4;
+                let r = pst_cp % 4;
+                for (k, &(p, n)) in pairs.iter().enumerate() {
+                    let extra = if r > 0 && (k as i16) < r {
+                        1
+                    } else if r < 0 && (k as i16) < -r {
+                        -1
+                    } else {
+                        0
+                    };
+                    let d = q + extra;
+                    weights.ft_weights[feat].vals[p] += d;
+                    weights.ft_weights[feat].vals[n] -= d;
+                }
+            }
+        }
+
+        // 3. Threat / hanging-piece bank (12 pairs = 24 neurons, W_FINE = 1 cp/unit).
+        // Asymmetric STM/NTM weights reflect tempo: an enemy hanging piece is immediately
+        // capturable by STM (+bonus), while STM's own hanging piece can often escape (-smaller penalty).
+        let hanging_penalties_stm: [i16; 6] = [-14, -40, -42, -62, -108, -28];
+        let hanging_bonuses_stm: [i16; 6] = [22, 68, 72, 100, 168, 36];
+        let defended_penalties_stm: [i16; 6] = [-4, -12, -12, -20, -32, -12];
+        let defended_bonuses_stm: [i16; 6] = [6, 16, 16, 26, 42, 16];
+
+        // 3 pairs scored from STM perspective and 3 pairs from NTM perspective so both
+        // (our_piece, attacked_by_enemy) and (enemy_piece, attacked_by_us) contribute cleanly.
+        for split in 0..2 {
+            for _ in 0..3 {
+                let (p, n) = if split == 0 {
+                    alloc_pair(&mut weights, &mut next_neuron, W_FINE, 0)
+                } else {
+                    alloc_pair(&mut weights, &mut next_neuron, 0, -W_FINE)
+                };
+                for pi in 0..6 {
+                    let our_h = if split == 0 {
+                        hanging_penalties_stm[pi] / 6
+                    } else {
+                        -hanging_bonuses_stm[pi] / 6
+                    };
+                    let opp_h = if split == 0 {
+                        hanging_bonuses_stm[pi] / 6
+                    } else {
+                        -hanging_penalties_stm[pi] / 6
+                    };
+                    let our_d = if split == 0 {
+                        defended_penalties_stm[pi] / 6
+                    } else {
+                        -defended_bonuses_stm[pi] / 6
+                    };
+                    let opp_d = if split == 0 {
+                        defended_bonuses_stm[pi] / 6
+                    } else {
+                        -defended_penalties_stm[pi] / 6
+                    };
+                    for bucket in 0..THREAT_SQ_BUCKETS {
+                        let base_our = HALF_PS_FEATURES + pi * (THREAT_SQ_BUCKETS * 2) + bucket * 2;
+                        let base_opp =
+                            HALF_PS_FEATURES + (6 + pi) * (THREAT_SQ_BUCKETS * 2) + bucket * 2;
+                        // Slightly stronger threat weight on central buckets.
+                        let b_scale = if (bucket & 1) == 1 { 1 } else { 0 };
+                        let oh = our_h + b_scale * our_h.signum();
+                        let op = opp_h + b_scale * opp_h.signum();
+
+                        weights.ft_weights[base_our].vals[p] += oh;
+                        weights.ft_weights[base_our].vals[n] -= oh;
+                        weights.ft_weights[base_our + 1].vals[p] += our_d;
+                        weights.ft_weights[base_our + 1].vals[n] -= our_d;
+
+                        weights.ft_weights[base_opp].vals[p] += op;
+                        weights.ft_weights[base_opp].vals[n] -= op;
+                        weights.ft_weights[base_opp + 1].vals[p] += opp_d;
+                        weights.ft_weights[base_opp + 1].vals[n] -= opp_d;
+                    }
+                }
+            }
+        }
+
+        // 4. Nonlinear SCReLU synergy neurons (thresholded quadratic activations).
+        // 4a. Bishop pair: bias = -100, +100 per own bishop -> 1 bishop = 0, 2 bishops -> +34 cp.
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -100;
+            weights.out_weights.vals[0][idx] = 35;
+            weights.out_weights.vals[1][idx] = -35;
+            for sq_i in 0..64u8 {
+                let feat = half_ps_feature(Color::White, Color::White, Piece::Bishop, Square(sq_i));
+                weights.ft_weights[feat].vals[idx] = 100;
+            }
+        }
+
+        // 4b. Rook on 7th rank / doubled rooks on 7th: bias = -40, +90 per own rook on rank 7.
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -40;
+            weights.out_weights.vals[0][idx] = 16;
+            weights.out_weights.vals[1][idx] = -16;
+            for file in 0..8u8 {
+                let sq = Square::new(file, 6);
+                let feat = half_ps_feature(Color::White, Color::White, Piece::Rook, sq);
+                weights.ft_weights[feat].vals[idx] = 90;
+            }
+        }
+
+        // 4c. Castled king pawn shelter (kingside g1/h1 + f2/g2/h2 pawns).
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -100;
+            weights.out_weights.vals[0][idx] = 32;
+            weights.out_weights.vals[1][idx] = -32;
+            for ksq in [Square::new(6, 0), Square::new(7, 0)] {
+                let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
+                weights.ft_weights[f].vals[idx] = 100;
+            }
+            for psq in [
+                Square::new(5, 1),
+                Square::new(6, 1),
+                Square::new(7, 1),
+                Square::new(6, 2),
+            ] {
+                let f = half_ps_feature(Color::White, Color::White, Piece::Pawn, psq);
+                weights.ft_weights[f].vals[idx] = 34;
+            }
+        }
+
+        // 4d. Castled king pawn shelter (queenside a1/b1/c1 + a2/b2/c2 pawns).
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -100;
+            weights.out_weights.vals[0][idx] = 28;
+            weights.out_weights.vals[1][idx] = -28;
+            for ksq in [Square::new(0, 0), Square::new(1, 0), Square::new(2, 0)] {
+                let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
+                weights.ft_weights[f].vals[idx] = 100;
+            }
+            for psq in [
+                Square::new(0, 1),
+                Square::new(1, 1),
+                Square::new(2, 1),
+                Square::new(1, 2),
+            ] {
+                let f = half_ps_feature(Color::White, Color::White, Piece::Pawn, psq);
+                weights.ft_weights[f].vals[idx] = 34;
+            }
+        }
+
+        // 4e. Multi-piece fork / double-attack detector: fires when 2+ enemy non-pawn pieces
+        // are simultaneously attacked by us.
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -65;
+            weights.out_weights.vals[0][idx] = 52;
+            weights.out_weights.vals[1][idx] = -36;
+            for pi in 1..6 {
+                let add = match pi {
+                    4 => 85,
+                    3 => 75,
+                    _ => 65,
+                };
+                for bucket in 0..THREAT_SQ_BUCKETS {
+                    let base = HALF_PS_FEATURES + (6 + pi) * (THREAT_SQ_BUCKETS * 2) + bucket * 2;
+                    weights.ft_weights[base].vals[idx] = add;
+                    weights.ft_weights[base + 1].vals[idx] = add / 2;
+                }
+            }
+        }
+
+        // 4f. Advanced passed/connected pawn duo on ranks 5-7.
+        {
+            let idx = next_neuron;
+            next_neuron += 1;
+            weights.ft_biases.vals[idx] = -50;
+            weights.out_weights.vals[0][idx] = 24;
+            weights.out_weights.vals[1][idx] = -24;
+            for rank in 4..7u8 {
+                let w = match rank {
+                    4 => 40,
+                    5 => 70,
+                    _ => 115,
+                };
+                for file in 0..8u8 {
+                    let f = half_ps_feature(
+                        Color::White,
+                        Color::White,
+                        Piece::Pawn,
+                        Square::new(file, rank),
+                    );
+                    weights.ft_weights[f].vals[idx] = w;
+                }
+            }
+        }
+
+        debug_assert!(next_neuron <= L1_SIZE);
+
+        // Tempo bonus: ~12 cp for side to move (out_bias scaled by QA * QB = 16320; 1 cp ~ 40.8).
+        weights.out_bias = 490;
+        weights
+    }
+}
+
+#[inline]
+fn scale_eval_i64(sum: i64, out_bias: i32) -> i32 {
+    let total = sum + (out_bias as i64) * (QA as i64);
+    let denom = (QA as i64) * (QA as i64) * (QB as i64);
+    let scaled = total * (EVAL_SCALE as i64);
+    // Round to nearest integer to stay within 0.5 cp of the FP32 oracle.
+    let half = denom / 2;
+    let rounded = if scaled >= 0 {
+        (scaled + half) / denom
+    } else {
+        (scaled - half) / denom
+    };
+    rounded as i32
+}
+
+/// Exact scalar integer reference evaluation (never uses SIMD).
+pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
+    let mut sides = [weights.ft_biases.vals; 2];
+    for c in [Color::White, Color::Black] {
+        let ci = c.index();
+        let opp_atk = pos.threats[c.flip().index()];
+        let own_atk = pos.threats[ci];
+        for piece in Piece::ALL {
+            let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
+            let mut bb = cp_bb;
+            while bb != 0 {
+                let sq = Square(bb.trailing_zeros() as u8);
+                let wf = half_ps_feature(Color::White, c, piece, sq);
+                let bf = half_ps_feature(Color::Black, c, piece, sq);
+                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
+                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                bb &= bb - 1;
+            }
+            let mut hanging = cp_bb & opp_atk & !own_atk;
+            while hanging != 0 {
+                let sq = Square(hanging.trailing_zeros() as u8);
+                let wf = threat_feature(Color::White, c, piece, sq, false);
+                let bf = threat_feature(Color::Black, c, piece, sq, false);
+                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
+                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                hanging &= hanging - 1;
+            }
+            let mut defended = cp_bb & opp_atk & own_atk;
+            while defended != 0 {
+                let sq = Square(defended.trailing_zeros() as u8);
+                let wf = threat_feature(Color::White, c, piece, sq, true);
+                let bf = threat_feature(Color::Black, c, piece, sq, true);
+                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
+                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                defended &= defended - 1;
+            }
+        }
+    }
+    let stm_i = pos.side.index();
+    let ntm_i = pos.side.flip().index();
+    let sum = screlu_dot_scalar(
+        &sides[stm_i],
+        &weights.out_weights.vals[0],
+        &sides[ntm_i],
+        &weights.out_weights.vals[1],
+    );
+    scale_eval_i64(sum, weights.out_bias)
+}
+
+/// Naive FP32 reference oracle for SIMD/quantization parity tests.
+pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
+    let mut sides = [[0.0f32; L1_SIZE]; 2];
+    for i in 0..L1_SIZE {
+        let b = weights.ft_biases.vals[i] as f32;
+        sides[0][i] = b;
+        sides[1][i] = b;
+    }
+    for c in [Color::White, Color::Black] {
+        let ci = c.index();
+        let opp_atk = pos.threats[c.flip().index()];
+        let own_atk = pos.threats[ci];
+        for piece in Piece::ALL {
+            let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
+            let mut bb = cp_bb;
+            while bb != 0 {
+                let sq = Square(bb.trailing_zeros() as u8);
+                let wf = half_ps_feature(Color::White, c, piece, sq);
+                let bf = half_ps_feature(Color::Black, c, piece, sq);
+                for i in 0..L1_SIZE {
+                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
+                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                }
+                bb &= bb - 1;
+            }
+            let mut hanging = cp_bb & opp_atk & !own_atk;
+            while hanging != 0 {
+                let sq = Square(hanging.trailing_zeros() as u8);
+                let wf = threat_feature(Color::White, c, piece, sq, false);
+                let bf = threat_feature(Color::Black, c, piece, sq, false);
+                for i in 0..L1_SIZE {
+                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
+                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                }
+                hanging &= hanging - 1;
+            }
+            let mut defended = cp_bb & opp_atk & own_atk;
+            while defended != 0 {
+                let sq = Square(defended.trailing_zeros() as u8);
+                let wf = threat_feature(Color::White, c, piece, sq, true);
+                let bf = threat_feature(Color::Black, c, piece, sq, true);
+                for i in 0..L1_SIZE {
+                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
+                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                }
+                defended &= defended - 1;
+            }
+        }
+    }
+
+    let stm_i = pos.side.index();
+    let ntm_i = pos.side.flip().index();
+    let inv_qa = 1.0f32 / (QA as f32);
+    let inv_qb = 1.0f32 / (QB as f32);
+    let mut sum = 0.0f32;
+    for i in 0..L1_SIZE {
+        let a_stm = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
+        let a_ntm = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
+        sum += a_stm * a_stm * (weights.out_weights.vals[0][i] as f32 * inv_qb);
+        sum += a_ntm * a_ntm * (weights.out_weights.vals[1][i] as f32 * inv_qb);
+    }
+    let bias = (weights.out_bias as f32) / ((QA * QB) as f32);
+    (sum + bias) * (EVAL_SCALE as f32)
+}
+
+#[inline]
+fn add_l1_scalar(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    for i in 0..L1_SIZE {
+        dst[i] = dst[i].wrapping_add(src[i]);
+    }
+}
+
+#[inline]
+fn sub_l1_scalar(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    for i in 0..L1_SIZE {
+        dst[i] = dst[i].wrapping_sub(src[i]);
+    }
+}
+
+#[inline]
+fn sub_add_l1_scalar(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+    for i in 0..L1_SIZE {
+        dst[i] = dst[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+    }
+}
+
+#[inline]
+fn screlu_dot_scalar(
+    stm: &[i16; L1_SIZE],
+    w_stm: &[i8; L1_SIZE],
+    ntm: &[i16; L1_SIZE],
+    w_ntm: &[i8; L1_SIZE],
+) -> i64 {
+    let mut sum = 0i64;
+    for i in 0..L1_SIZE {
+        let vs = (stm[i] as i32).clamp(0, QA);
+        let vn = (ntm[i] as i32).clamp(0, QA);
+        sum += (vs * vs * (w_stm[i] as i32)) as i64;
+        sum += (vn * vn * (w_ntm[i] as i32)) as i64;
+    }
+    sum
+}
+
+#[inline]
+fn add_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            unsafe {
+                add_l1_avx512(dst, src);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            unsafe {
+                add_l1_avx2(dst, src);
+            }
+            return;
+        }
+    }
+    add_l1_scalar(dst, src);
+}
+
+#[inline]
+fn sub_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            unsafe {
+                sub_l1_avx512(dst, src);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            unsafe {
+                sub_l1_avx2(dst, src);
+            }
+            return;
+        }
+    }
+    sub_l1_scalar(dst, src);
+}
+
+#[inline]
+fn sub_add_l1(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            unsafe {
+                sub_add_l1_avx512(dst, sub, add);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            unsafe {
+                sub_add_l1_avx2(dst, sub, add);
+            }
+            return;
+        }
+    }
+    sub_add_l1_scalar(dst, sub, add);
+}
+
+#[inline]
+fn screlu_dot_dispatch(
+    stm: &[i16; L1_SIZE],
+    w_stm: &[i8; L1_SIZE],
+    ntm: &[i16; L1_SIZE],
+    w_ntm: &[i8; L1_SIZE],
+) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            return unsafe { screlu_dot_avx512(stm, w_stm, ntm, w_ntm) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            return unsafe { screlu_dot_avx2(stm, w_stm, ntm, w_ntm) };
+        }
+    }
+    screlu_dot_scalar(stm, w_stm, ntm, w_ntm)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{_mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256};
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst and src.
+    unsafe {
+        while i < L1_SIZE {
+            let a = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let b = _mm256_loadu_si256(s_ptr.add(i).cast());
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_add_epi16(a, b));
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16};
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst and src.
+    unsafe {
+        while i < L1_SIZE {
+            let a = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let b = _mm256_loadu_si256(s_ptr.add(i).cast());
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_sub_epi16(a, b));
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub_add_l1_avx2(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{
+        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    };
+    let d_ptr = dst.as_mut_ptr();
+    let sub_ptr = sub.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst, sub, add.
+    unsafe {
+        while i < L1_SIZE {
+            let cur = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
+            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
+            let res = _mm256_add_epi16(_mm256_sub_epi16(cur, s), a);
+            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn screlu_dot_avx2(
+    stm: &[i16; L1_SIZE],
+    w_stm: &[i8; L1_SIZE],
+    ntm: &[i16; L1_SIZE],
+    w_ntm: &[i8; L1_SIZE],
+) -> i64 {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    let mut lanes_stm = [0i32; 8];
+    let mut lanes_ntm = [0i32; 8];
+    // SAFETY: L1_SIZE (512) is a multiple of 16; pointer offsets i..i+16 stay within each array.
+    // Max |v * w| <= 255 * 127 = 32385 < i16::MAX, and 32 madd iterations per lane fit in i32.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa_vec = _mm256_set1_epi16(QA as i16);
+        let mut acc_stm = _mm256_setzero_si256();
+        let mut acc_ntm = _mm256_setzero_si256();
+
+        let stm_ptr = stm.as_ptr();
+        let ws_ptr = w_stm.as_ptr();
+        let ntm_ptr = ntm.as_ptr();
+        let wn_ptr = w_ntm.as_ptr();
+
+        let mut i = 0usize;
+        while i < L1_SIZE {
+            let s_raw = _mm256_loadu_si256(stm_ptr.add(i).cast());
+            let s_v = _mm256_min_epi16(_mm256_max_epi16(s_raw, zero), qa_vec);
+            let s_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
+            let s_vw = _mm256_mullo_epi16(s_v, s_w);
+            acc_stm = _mm256_add_epi32(acc_stm, _mm256_madd_epi16(s_vw, s_v));
+
+            let n_raw = _mm256_loadu_si256(ntm_ptr.add(i).cast());
+            let n_v = _mm256_min_epi16(_mm256_max_epi16(n_raw, zero), qa_vec);
+            let n_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
+            let n_vw = _mm256_mullo_epi16(n_v, n_w);
+            acc_ntm = _mm256_add_epi32(acc_ntm, _mm256_madd_epi16(n_vw, n_v));
+
+            i += 16;
+        }
+
+        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), acc_stm);
+        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+    }
+
+    let mut total = 0i64;
+    for k in 0..8 {
+        total += lanes_stm[k] as i64 + lanes_ntm[k] as i64;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn add_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{_mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512};
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst and src.
+    unsafe {
+        while i < L1_SIZE {
+            let a = _mm512_loadu_si512(d_ptr.add(i).cast());
+            let b = _mm512_loadu_si512(s_ptr.add(i).cast());
+            _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_add_epi16(a, b));
+            i += 32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn sub_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16};
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst and src.
+    unsafe {
+        while i < L1_SIZE {
+            let a = _mm512_loadu_si512(d_ptr.add(i).cast());
+            let b = _mm512_loadu_si512(s_ptr.add(i).cast());
+            _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_sub_epi16(a, b));
+            i += 32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn sub_add_l1_avx512(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+    use std::arch::x86_64::{
+        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
+    };
+    let d_ptr = dst.as_mut_ptr();
+    let sub_ptr = sub.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst, sub, add.
+    unsafe {
+        while i < L1_SIZE {
+            let cur = _mm512_loadu_si512(d_ptr.add(i).cast());
+            let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
+            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
+            let res = _mm512_add_epi16(_mm512_sub_epi16(cur, s), a);
+            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
+            i += 32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn screlu_dot_avx512(
+    stm: &[i16; L1_SIZE],
+    w_stm: &[i8; L1_SIZE],
+    ntm: &[i16; L1_SIZE],
+    w_ntm: &[i8; L1_SIZE],
+) -> i64 {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_add_epi32, _mm512_cvtepi8_epi16, _mm512_loadu_si512,
+        _mm512_madd_epi16, _mm512_max_epi16, _mm512_min_epi16, _mm512_mullo_epi16,
+        _mm512_set1_epi16, _mm512_setzero_si512, _mm512_storeu_si512,
+    };
+
+    let mut lanes_stm = [0i32; 16];
+    let mut lanes_ntm = [0i32; 16];
+    // SAFETY: L1_SIZE (512) is a multiple of 32; pointer offsets i..i+32 stay within each array.
+    // Max |v * w| <= 255 * 127 = 32385 < i16::MAX, and 16 madd iterations per lane fit in i32.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let qa_vec = _mm512_set1_epi16(QA as i16);
+        let mut acc_stm = _mm512_setzero_si512();
+        let mut acc_ntm = _mm512_setzero_si512();
+
+        let stm_ptr = stm.as_ptr();
+        let ws_ptr = w_stm.as_ptr();
+        let ntm_ptr = ntm.as_ptr();
+        let wn_ptr = w_ntm.as_ptr();
+
+        let mut i = 0usize;
+        while i < L1_SIZE {
+            let s_raw = _mm512_loadu_si512(stm_ptr.add(i).cast());
+            let s_v = _mm512_min_epi16(_mm512_max_epi16(s_raw, zero), qa_vec);
+            let s_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
+            let s_vw = _mm512_mullo_epi16(s_v, s_w);
+            acc_stm = _mm512_add_epi32(acc_stm, _mm512_madd_epi16(s_vw, s_v));
+
+            let n_raw = _mm512_loadu_si512(ntm_ptr.add(i).cast());
+            let n_v = _mm512_min_epi16(_mm512_max_epi16(n_raw, zero), qa_vec);
+            let n_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
+            let n_vw = _mm512_mullo_epi16(n_v, n_w);
+            acc_ntm = _mm512_add_epi32(acc_ntm, _mm512_madd_epi16(n_vw, n_v));
+
+            i += 32;
+        }
+
+        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), acc_stm);
+        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+    }
+
+    let mut total = 0i64;
+    for k in 0..16 {
+        total += lanes_stm[k] as i64 + lanes_ntm[k] as i64;
+    }
+    total
+}
+
+/// IEEE 802.3 CRC32 (polynomial 0xEDB88320).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1);
+                } else {
+                    c >>= 1;
+                }
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
+
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc = TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(FILE_LEN);
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&(NUM_FEATURES as u32).to_le_bytes());
+    buf.extend_from_slice(&(L1_SIZE as u32).to_le_bytes());
+    buf.extend_from_slice(&(QA as u16).to_le_bytes());
+    buf.extend_from_slice(&(QB as u16).to_le_bytes());
+    buf.extend_from_slice(&(EVAL_SCALE as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    for &v in &weights.ft_biases.vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for row in weights.ft_weights.iter() {
+        for &v in &row.vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for side in &weights.out_weights.vals {
+        for &v in side {
+            buf.push(v as u8);
+        }
+    }
+    buf.extend_from_slice(&weights.out_bias.to_le_bytes());
+
+    let crc = crc32_ieee(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    debug_assert_eq!(buf.len(), FILE_LEN);
+
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
+    let mut buf = Vec::with_capacity(FILE_LEN);
+    File::open(path)?.read_to_end(&mut buf)?;
+
+    if buf.len() != FILE_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid .fnnue size: expected {FILE_LEN}, got {}", buf.len()),
+        ));
+    }
+    if &buf[0..8] != MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid .fnnue magic header",
+        ));
+    }
+
+    let stored_crc = u32::from_le_bytes(buf[FILE_LEN - 4..FILE_LEN].try_into().unwrap());
+    let actual_crc = crc32_ieee(&buf[..FILE_LEN - 4]);
+    if stored_crc != actual_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                ".fnnue CRC32 mismatch: expected {stored_crc:#010x}, computed {actual_crc:#010x}"
+            ),
+        ));
+    }
+
+    let num_features = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    let l1_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    let qa = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as i32;
+    let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
+    let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
+    if num_features != NUM_FEATURES || l1_size != L1_SIZE || qa != QA || qb != QB || scale != EVAL_SCALE
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incompatible .fnnue architecture or quantization parameters",
+        ));
+    }
+
+    let mut weights = NnueWeights {
+        ft_biases: AlignedL1::default(),
+        ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
+        out_weights: AlignedOutWeights::default(),
+        out_bias: 0,
+    };
+
+    let mut off = HEADER_LEN;
+    for v in &mut weights.ft_biases.vals {
+        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+        off += 2;
+    }
+    for row in weights.ft_weights.iter_mut() {
+        for v in &mut row.vals {
+            *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+            off += 2;
+        }
+    }
+    for side in &mut weights.out_weights.vals {
+        for v in side.iter_mut() {
+            *v = buf[off] as i8;
+            off += 1;
+        }
+    }
+    weights.out_bias = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    Ok(weights)
+}
+
+// Piece-square tables indexed by White's square (a1 = 0 .. h8 = 63).
+#[rustfmt::skip]
+const PAWN_PST: [i16; 64] = [
+     0,  0,  0,  0,  0,  0,  0,  0,
+     4,  8,  8,-18,-18,  8,  8,  4,
+     2, -2, -6,  4,  4, -6, -2,  2,
+     0,  2,  6, 20, 20,  6,  2,  0,
+     6,  8, 12, 24, 24, 12,  8,  6,
+    18, 22, 26, 34, 34, 26, 22, 18,
+    52, 56, 58, 62, 62, 58, 56, 52,
+     0,  0,  0,  0,  0,  0,  0,  0,
+];
+
+#[rustfmt::skip]
+const KNIGHT_PST: [i16; 64] = [
+   -44,-32,-24,-20,-20,-24,-32,-44,
+   -30,-16,  0,  4,  4,  0,-16,-30,
+   -22,  4, 14, 18, 18, 14,  4,-22,
+   -18,  6, 18, 24, 24, 18,  6,-18,
+   -18,  8, 20, 26, 26, 20,  8,-18,
+   -20,  6, 16, 22, 22, 16,  6,-20,
+   -28,-14,  2,  6,  6,  2,-14,-28,
+   -44,-34,-24,-20,-20,-24,-34,-44,
+];
+
+#[rustfmt::skip]
+const BISHOP_PST: [i16; 64] = [
+   -18,-10,-10,-10,-10,-10,-10,-18,
+   -10,  6,  2,  2,  2,  2,  6,-10,
+   -10,  8, 12, 12, 12, 12,  8,-10,
+   -10,  4, 12, 16, 16, 12,  4,-10,
+   -10,  6, 12, 16, 16, 12,  6,-10,
+   -10,  8, 10, 12, 12, 10,  8,-10,
+   -10,  4,  0,  2,  2,  0,  4,-10,
+   -18,-10,-10,-10,-10,-10,-10,-18,
+];
+
+#[rustfmt::skip]
+const ROOK_PST: [i16; 64] = [
+     0,  0,  4, 10, 10,  4,  0,  0,
+    -4,  0,  0,  2,  2,  0,  0, -4,
+    -4,  0,  0,  2,  2,  0,  0, -4,
+    -4,  0,  0,  2,  2,  0,  0, -4,
+    -4,  0,  0,  2,  2,  0,  0, -4,
+    -2,  2,  4,  6,  6,  4,  2, -2,
+    12, 18, 18, 20, 20, 18, 18, 12,
+     2,  4,  6,  8,  8,  6,  4,  2,
+];
+
+#[rustfmt::skip]
+const QUEEN_PST: [i16; 64] = [
+   -16,-10, -8, -4, -4, -8,-10,-16,
+   -10,  0,  4,  2,  2,  0,  0,-10,
+    -8,  4,  6,  6,  6,  6,  0, -8,
+    -4,  0,  6,  8,  8,  6,  0, -4,
+    -4,  0,  6,  8,  8,  6,  0, -4,
+    -8,  0,  6,  6,  6,  6,  0, -8,
+   -10,  0,  2,  2,  2,  2,  0,-10,
+   -16,-10, -8, -4, -4, -8,-10,-16,
+];
+
+#[rustfmt::skip]
+const KING_PST: [i16; 64] = [
+    16, 26, 12, -8,  0, -6, 28, 18,
+    12, 14, -4,-14,-14, -4, 14, 12,
+   -10,-16,-20,-24,-24,-20,-16,-10,
+   -20,-26,-28,-32,-32,-28,-26,-20,
+   -26,-32,-34,-38,-38,-34,-32,-26,
+   -30,-36,-38,-42,-42,-38,-36,-30,
+   -34,-38,-42,-44,-44,-42,-38,-34,
+   -36,-40,-44,-46,-46,-44,-40,-36,
+];
