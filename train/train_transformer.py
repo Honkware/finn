@@ -242,6 +242,7 @@ def train_stage1(
     resume_ckpt: Path | None = None,
     save_ckpt: Path | None = None,
     log_every: int = 0,
+    compile_model: bool = False,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
@@ -250,6 +251,8 @@ def train_stage1(
 
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
@@ -266,23 +269,25 @@ def train_stage1(
     )
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
-    loader_iter = None
-    loader = None
+    train_model: torch.nn.Module = model
+    if compile_model and device.type == "cuda":
+        train_model = torch.compile(model)
+
+    dataset: NpzShardDataset | None = None
+    n_samples = 0
+    perm: torch.Tensor | None = None
+    cursor = 0
+    perm_gen = torch.Generator(device="cpu").manual_seed(seed)
     if not smoke and data_path is not None:
         dataset = NpzShardDataset(data_path)
-        loader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=True,
-            drop_last=False,
-            pin_memory=(device.type == "cuda"),
-        )
-        loader_iter = iter(loader)
+        n_samples = len(dataset)
+        perm = torch.randperm(n_samples, generator=perm_gen)
+        cursor = 0
 
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
     last_top1 = 0.0
-    model.train()
+    train_model.train()
 
     for step in range(steps):
         if qat_start_step is not None and step == qat_start_step:
@@ -295,18 +300,19 @@ def train_stage1(
         if smoke:
             batch = make_synthetic_batch(batch_size, seed=seed + step, device=device)
         else:
-            assert loader is not None and loader_iter is not None
-            try:
-                raw_planes, raw_wdl, raw_pol, raw_mlh, raw_w = next(loader_iter)
-            except StopIteration:
-                loader_iter = iter(loader)
-                raw_planes, raw_wdl, raw_pol, raw_mlh, raw_w = next(loader_iter)
+            assert dataset is not None and perm is not None
+            if cursor >= n_samples:
+                perm = torch.randperm(n_samples, generator=perm_gen)
+                cursor = 0
+            end = min(n_samples, cursor + batch_size)
+            idx = perm[cursor:end]
+            cursor = end
             batch = TrainingBatch(
-                planes=raw_planes.to(device, non_blocking=True).float(),
-                wdl=raw_wdl.to(device, non_blocking=True),
-                policy=raw_pol.to(device, non_blocking=True),
-                mlh=raw_mlh.to(device, non_blocking=True),
-                weight=raw_w.to(device, non_blocking=True),
+                planes=dataset.planes[idx].to(device, non_blocking=True).float(),
+                wdl=dataset.wdl[idx].to(device, non_blocking=True),
+                policy=dataset.policy[idx].to(device, non_blocking=True),
+                mlh=dataset.mlh[idx].to(device, non_blocking=True),
+                weight=dataset.weight[idx].to(device, non_blocking=True),
             )
 
         optimizer.zero_grad(set_to_none=True)
@@ -316,8 +322,8 @@ def train_stage1(
             else nullcontext()
         )
         with autocast_ctx:
-            out_t1, loop_state = model.forward_tier1(batch.planes)
-            out_t2 = model.forward_tier2(loop_state)
+            out_t1, loop_state = train_model.forward_tier1(batch.planes)
+            out_t2 = train_model.forward_tier2(loop_state)
             loss, metrics = compute_multitask_loss(out_t1, out_t2, batch, cfg=loss_cfg)
 
         loss.backward()
@@ -381,6 +387,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -406,6 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_every=args.log_every,
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
+        compile_model=args.compile,
         seed=args.seed,
     )
     print(

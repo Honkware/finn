@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = ["finn-hybrid/cuda", "finn-gpu/cuda"]
+syzygy = ["finn-core/syzygy"]
 
 [dependencies]
 finn-core = { path = "../finn-core" }

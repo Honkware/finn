@@ -58,7 +58,7 @@ elif [[ -x "/usr/local/cuda/bin/nvcc" ]]; then
 fi
 
 cuda_enabled=0
-cargo_args=(build --release --bin finn)
+cargo_args=(build --release -p finn-uci --bin finn)
 if ((force_cuda == 1)) || [[ -n "$nvcc_bin" ]]; then
     if [[ -z "$nvcc_bin" ]]; then
         printf 'update.sh: --cuda requested but nvcc not found on PATH or /usr/local/cuda/bin/nvcc\n' >&2
