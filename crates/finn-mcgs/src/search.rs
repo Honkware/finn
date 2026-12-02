@@ -1272,6 +1272,17 @@ impl McgsSearch {
         let mut visited = Vec::with_capacity(max_len + 1);
         visited.push(root);
 
+        let mut cur_pos = hist_ctx.map(|(p, _)| *p);
+        let mut hist_hashes: Vec<u64> = if let Some((rp, gh)) = hist_ctx {
+            let mut h: Vec<u64> = gh.iter().map(|p| p.hash).collect();
+            if h.last().copied() != Some(rp.hash) {
+                h.push(rp.hash);
+            }
+            h
+        } else {
+            Vec::new()
+        };
+
         let mut curr = root;
         for ply in 0..max_len {
             let choice = if ply == 0 {
@@ -1286,6 +1297,14 @@ impl McgsSearch {
                 break;
             }
             pv.push(choice.mv);
+            if let Some(ref mut p) = cur_pos {
+                p.make_move(choice.mv);
+                let prior_count = hist_hashes.iter().filter(|&&h| h == p.hash).count();
+                hist_hashes.push(p.hash);
+                if prior_count >= 2 || p.is_fifty_move_draw() || p.is_insufficient_material() {
+                    break;
+                }
+            }
             if choice.child.is_none() || visited.contains(&choice.child) {
                 break;
             }
