@@ -241,6 +241,7 @@ def train_stage1(
     quant_mode: str = "int8",
     resume_ckpt: Path | None = None,
     save_ckpt: Path | None = None,
+    save_every: int = 0,
     log_every: int = 0,
     compile_model: bool = False,
     seed: int = 42,
@@ -357,6 +358,11 @@ def train_stage1(
                 f"pol={metrics['policy']:.4f} top1={last_top1 * 100.0:.1f}% mlh={metrics['mlh']:.3f}",
                 flush=True,
             )
+        if save_every > 0 and save_ckpt is not None and (step + 1) % save_every == 0 and (step + 1) < steps:
+            save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            tmp_ckpt = save_ckpt.with_suffix(".pt.tmp")
+            torch.save({"model": model.state_dict(), "step": step + 1}, tmp_ckpt)
+            tmp_ckpt.replace(save_ckpt)
 
     summary = {
         "steps": float(steps),
@@ -396,6 +402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--qat-start-step", type=int, default=None)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
     parser.add_argument("--save-ckpt", type=Path, default=None)
+    parser.add_argument("--save-every", type=int, default=0, help="Periodic checkpoint interval in steps")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
@@ -422,6 +429,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         qat_start_step=args.qat_start_step,
         resume_ckpt=args.resume_ckpt,
         save_ckpt=args.save_ckpt,
+        save_every=args.save_every,
         log_every=args.log_every,
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
