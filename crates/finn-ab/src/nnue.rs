@@ -13,12 +13,27 @@ pub const NUM_FEATURES: usize = HALF_PS_FEATURES + THREAT_FEATURES;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 pub const EVAL_SCALE: i32 = 400;
+pub const OUTPUT_BUCKETS: usize = 8;
 
 pub const MAGIC: &[u8; 8] = b"FNNUE001";
+pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
 const FILE_LEN: usize = HEADER_LEN + PAYLOAD_LEN + 4;
+const PAYLOAD_LEN_V2: usize =
+    L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + OUTPUT_BUCKETS * (2 * L1_SIZE + 4);
+const FILE_LEN_V2: usize = HEADER_LEN + PAYLOAD_LEN_V2 + 4;
+
+#[inline]
+pub const fn output_bucket(piece_count: u32) -> usize {
+    let raw = piece_count.saturating_sub(2) / 4;
+    if raw >= OUTPUT_BUCKETS as u32 {
+        OUTPUT_BUCKETS - 1
+    } else {
+        raw as usize
+    }
+}
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +61,14 @@ impl Default for AlignedOutWeights {
     }
 }
 
-/// Compact Threat-Input SCReLU NNUE weights (HalfPS + pairwise attack/defense features).
+/// Compact Threat-Input SCReLU NNUE weights (HalfPS + pairwise attack/defense features,
+/// 8 material-phase output buckets with backward-compatible FNNUE001 loading).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnueWeights {
     pub ft_biases: AlignedL1,
     pub ft_weights: Box<[AlignedL1; NUM_FEATURES]>,
-    pub out_weights: AlignedOutWeights,
-    pub out_bias: i32,
+    pub out_weights: Box<[AlignedOutWeights; OUTPUT_BUCKETS]>,
+    pub out_biases: [i32; OUTPUT_BUCKETS],
 }
 
 /// Perspective-split L1 accumulator refreshed from scratch or incrementally per move.
@@ -315,22 +331,28 @@ impl Accumulator {
 }
 
 impl NnueWeights {
-    pub fn evaluate(&self, acc: &Accumulator, stm: Color) -> i32 {
+    #[inline]
+    pub fn evaluate_bucket(&self, acc: &Accumulator, stm: Color, piece_count: u32) -> i32 {
+        let bucket = output_bucket(piece_count);
         let stm_idx = stm.index();
         let ntm_idx = stm.flip().index();
         let sum = screlu_dot_dispatch(
             &acc.sides[stm_idx],
-            &self.out_weights.vals[0],
+            &self.out_weights[bucket].vals[0],
             &acc.sides[ntm_idx],
-            &self.out_weights.vals[1],
+            &self.out_weights[bucket].vals[1],
         );
-        scale_eval_i64(sum, self.out_bias)
+        scale_eval_i64(sum, self.out_biases[bucket])
+    }
+
+    pub fn evaluate(&self, acc: &Accumulator, stm: Color) -> i32 {
+        self.evaluate_bucket(acc, stm, 32)
     }
 
     pub fn evaluate_position(&self, pos: &Position) -> i32 {
         let mut acc = Accumulator::default();
         acc.refresh(pos, self);
-        self.evaluate(&acc, pos.side)
+        self.evaluate_bucket(&acc, pos.side, pos.occupancy().count_ones())
     }
 
     /// Deterministic calibrated chess weights encoded directly into the SCReLU NNUE layers.
@@ -341,8 +363,8 @@ impl NnueWeights {
         let mut weights = NnueWeights {
             ft_biases: AlignedL1::default(),
             ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
-            out_weights: AlignedOutWeights::default(),
-            out_bias: 0,
+            out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+            out_biases: [0; OUTPUT_BUCKETS],
         };
 
         // Operating point b0 = 124 with W = 21 yields 4 * 124 * 21 / 10404 = 1.00115 cp/unit.
@@ -358,10 +380,10 @@ impl NnueWeights {
             *idx += 2;
             w.ft_biases.vals[p] = B0;
             w.ft_biases.vals[n] = B0;
-            w.out_weights.vals[0][p] = out_stm;
-            w.out_weights.vals[0][n] = -out_stm;
-            w.out_weights.vals[1][p] = out_ntm;
-            w.out_weights.vals[1][n] = -out_ntm;
+            w.out_weights[0].vals[0][p] = out_stm;
+            w.out_weights[0].vals[0][n] = -out_stm;
+            w.out_weights[0].vals[1][p] = out_ntm;
+            w.out_weights[0].vals[1][n] = -out_ntm;
             (p, n)
         };
 
@@ -487,8 +509,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -100;
-            weights.out_weights.vals[0][idx] = 35;
-            weights.out_weights.vals[1][idx] = -35;
+            weights.out_weights[0].vals[0][idx] = 35;
+            weights.out_weights[0].vals[1][idx] = -35;
             for sq_i in 0..64u8 {
                 let feat = half_ps_feature(Color::White, Color::White, Piece::Bishop, Square(sq_i));
                 weights.ft_weights[feat].vals[idx] = 100;
@@ -500,8 +522,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -40;
-            weights.out_weights.vals[0][idx] = 16;
-            weights.out_weights.vals[1][idx] = -16;
+            weights.out_weights[0].vals[0][idx] = 16;
+            weights.out_weights[0].vals[1][idx] = -16;
             for file in 0..8u8 {
                 let sq = Square::new(file, 6);
                 let feat = half_ps_feature(Color::White, Color::White, Piece::Rook, sq);
@@ -514,8 +536,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -100;
-            weights.out_weights.vals[0][idx] = 32;
-            weights.out_weights.vals[1][idx] = -32;
+            weights.out_weights[0].vals[0][idx] = 32;
+            weights.out_weights[0].vals[1][idx] = -32;
             for ksq in [Square::new(6, 0), Square::new(7, 0)] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
                 weights.ft_weights[f].vals[idx] = 100;
@@ -536,8 +558,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -100;
-            weights.out_weights.vals[0][idx] = 28;
-            weights.out_weights.vals[1][idx] = -28;
+            weights.out_weights[0].vals[0][idx] = 28;
+            weights.out_weights[0].vals[1][idx] = -28;
             for ksq in [Square::new(0, 0), Square::new(1, 0), Square::new(2, 0)] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
                 weights.ft_weights[f].vals[idx] = 100;
@@ -559,8 +581,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -65;
-            weights.out_weights.vals[0][idx] = 52;
-            weights.out_weights.vals[1][idx] = -36;
+            weights.out_weights[0].vals[0][idx] = 52;
+            weights.out_weights[0].vals[1][idx] = -36;
             for pi in 1..6 {
                 let add = match pi {
                     4 => 85,
@@ -580,8 +602,8 @@ impl NnueWeights {
             let idx = next_neuron;
             next_neuron += 1;
             weights.ft_biases.vals[idx] = -50;
-            weights.out_weights.vals[0][idx] = 24;
-            weights.out_weights.vals[1][idx] = -24;
+            weights.out_weights[0].vals[0][idx] = 24;
+            weights.out_weights[0].vals[1][idx] = -24;
             for rank in 4..7u8 {
                 let w = match rank {
                     4 => 40,
@@ -603,7 +625,12 @@ impl NnueWeights {
         debug_assert!(next_neuron <= L1_SIZE);
 
         // Tempo bonus: ~12 cp for side to move (out_bias scaled by QA * QB = 16320; 1 cp ~ 40.8).
-        weights.out_bias = 490;
+        weights.out_biases[0] = 490;
+        let b0 = weights.out_weights[0];
+        for b in 1..OUTPUT_BUCKETS {
+            weights.out_weights[b] = b0;
+            weights.out_biases[b] = weights.out_biases[0];
+        }
         weights
     }
 }
@@ -661,15 +688,16 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
             }
         }
     }
+    let bucket = output_bucket(pos.occupancy().count_ones());
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
     let sum = screlu_dot_scalar(
         &sides[stm_i],
-        &weights.out_weights.vals[0],
+        &weights.out_weights[bucket].vals[0],
         &sides[ntm_i],
-        &weights.out_weights.vals[1],
+        &weights.out_weights[bucket].vals[1],
     );
-    scale_eval_i64(sum, weights.out_bias)
+    scale_eval_i64(sum, weights.out_biases[bucket])
 }
 
 /// Naive FP32 reference oracle for SIMD/quantization parity tests.
@@ -722,6 +750,7 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
         }
     }
 
+    let bucket = output_bucket(pos.occupancy().count_ones());
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
     let inv_qa = 1.0f32 / (QA as f32);
@@ -730,10 +759,10 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     for i in 0..L1_SIZE {
         let a_stm = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
         let a_ntm = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
-        sum += a_stm * a_stm * (weights.out_weights.vals[0][i] as f32 * inv_qb);
-        sum += a_ntm * a_ntm * (weights.out_weights.vals[1][i] as f32 * inv_qb);
+        sum += a_stm * a_stm * (weights.out_weights[bucket].vals[0][i] as f32 * inv_qb);
+        sum += a_ntm * a_ntm * (weights.out_weights[bucket].vals[1][i] as f32 * inv_qb);
     }
-    let bias = (weights.out_bias as f32) / ((QA * QB) as f32);
+    let bias = (weights.out_biases[bucket] as f32) / ((QA * QB) as f32);
     (sum + bias) * (EVAL_SCALE as f32)
 }
 
@@ -1132,14 +1161,14 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(FILE_LEN);
-    buf.extend_from_slice(MAGIC);
+    let mut buf = Vec::with_capacity(FILE_LEN_V2);
+    buf.extend_from_slice(MAGIC_V2);
     buf.extend_from_slice(&(NUM_FEATURES as u32).to_le_bytes());
     buf.extend_from_slice(&(L1_SIZE as u32).to_le_bytes());
     buf.extend_from_slice(&(QA as u16).to_le_bytes());
     buf.extend_from_slice(&(QB as u16).to_le_bytes());
     buf.extend_from_slice(&(EVAL_SCALE as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
 
     for &v in &weights.ft_biases.vals {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -1149,16 +1178,20 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
-    for side in &weights.out_weights.vals {
-        for &v in side {
-            buf.push(v as u8);
+    for bucket in weights.out_weights.iter() {
+        for side in &bucket.vals {
+            for &v in side {
+                buf.push(v as u8);
+            }
         }
     }
-    buf.extend_from_slice(&weights.out_bias.to_le_bytes());
+    for &b in &weights.out_biases {
+        buf.extend_from_slice(&b.to_le_bytes());
+    }
 
     let crc = crc32_ieee(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
-    debug_assert_eq!(buf.len(), FILE_LEN);
+    debug_assert_eq!(buf.len(), FILE_LEN_V2);
 
     let mut file = File::create(path)?;
     file.write_all(&buf)?;
@@ -1166,24 +1199,37 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
 }
 
 pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
-    let mut buf = Vec::with_capacity(FILE_LEN);
+    let mut buf = Vec::with_capacity(FILE_LEN_V2);
     File::open(path)?.read_to_end(&mut buf)?;
 
-    if buf.len() != FILE_LEN {
+    if buf.len() < HEADER_LEN + 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid .fnnue size: expected {FILE_LEN}, got {}", buf.len()),
+            format!("truncated .fnnue file: {} bytes", buf.len()),
         ));
     }
-    if &buf[0..8] != MAGIC {
+
+    let is_v2 = if &buf[0..8] == MAGIC_V2 {
+        true
+    } else if &buf[0..8] == MAGIC {
+        false
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid .fnnue magic header",
         ));
+    };
+
+    let expected_len = if is_v2 { FILE_LEN_V2 } else { FILE_LEN };
+    if buf.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid .fnnue size: expected {expected_len}, got {}", buf.len()),
+        ));
     }
 
-    let stored_crc = u32::from_le_bytes(buf[FILE_LEN - 4..FILE_LEN].try_into().unwrap());
-    let actual_crc = crc32_ieee(&buf[..FILE_LEN - 4]);
+    let stored_crc = u32::from_le_bytes(buf[expected_len - 4..expected_len].try_into().unwrap());
+    let actual_crc = crc32_ieee(&buf[..expected_len - 4]);
     if stored_crc != actual_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1198,7 +1244,13 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     let qa = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as i32;
     let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
     let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
-    if num_features != NUM_FEATURES || l1_size != L1_SIZE || qa != QA || qb != QB || scale != EVAL_SCALE
+    let file_buckets = u16::from_le_bytes(buf[22..24].try_into().unwrap()) as usize;
+    if num_features != NUM_FEATURES
+        || l1_size != L1_SIZE
+        || qa != QA
+        || qb != QB
+        || scale != EVAL_SCALE
+        || (is_v2 && file_buckets != OUTPUT_BUCKETS)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1209,8 +1261,8 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     let mut weights = NnueWeights {
         ft_biases: AlignedL1::default(),
         ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
-        out_weights: AlignedOutWeights::default(),
-        out_bias: 0,
+        out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+        out_biases: [0; OUTPUT_BUCKETS],
     };
 
     let mut off = HEADER_LEN;
@@ -1224,13 +1276,33 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
             off += 2;
         }
     }
-    for side in &mut weights.out_weights.vals {
-        for v in side.iter_mut() {
-            *v = buf[off] as i8;
-            off += 1;
+    if is_v2 {
+        for bucket in weights.out_weights.iter_mut() {
+            for side in &mut bucket.vals {
+                for v in side.iter_mut() {
+                    *v = buf[off] as i8;
+                    off += 1;
+                }
+            }
+        }
+        for b in &mut weights.out_biases {
+            *b = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            off += 4;
+        }
+    } else {
+        for side in &mut weights.out_weights[0].vals {
+            for v in side.iter_mut() {
+                *v = buf[off] as i8;
+                off += 1;
+            }
+        }
+        let bias0 = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let b0 = weights.out_weights[0];
+        for b in 0..OUTPUT_BUCKETS {
+            weights.out_weights[b] = b0;
+            weights.out_biases[b] = bias0;
         }
     }
-    weights.out_bias = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
     Ok(weights)
 }
 

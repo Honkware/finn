@@ -157,3 +157,51 @@ def test_colab_scripts_cli_help_and_env_detect() -> None:
         )
         assert proc.returncode == 0, f"{script_rel} --help failed: {proc.stderr}"
         assert "usage:" in proc.stdout.lower()
+
+
+def test_train_export_fnnue_v2_8buckets_and_rust_load(tmp_path: Path) -> None:
+    from train.train_nnue import FILE_LEN_V2, MAGIC_V2, OUTPUT_BUCKETS, ThreatNnue
+
+    shard_path = tmp_path / "nnue_v2.jsonl"
+    rows = [
+        {"fen": STARTPOS_FEN, "wdl_target": 0.5, "weight": 1.0},
+        {"fen": "4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1", "wdl_target": 0.98, "weight": 1.5},
+        {"fen": "4k3/4q3/8/8/8/8/8/4K3 b - - 0 1", "wdl_target": 0.98, "weight": 1.5},
+        {"fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", "wdl_target": 0.55, "weight": 1.0},
+    ]
+    shard_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    samples = load_jsonl_samples([shard_path])
+    cfg = NnueTrainConfig(steps=4, batch_size=4, lr=1e-2, seed=11, device="cpu")
+    model, losses = train_nnue(samples, cfg, model=ThreatNnue(num_buckets=OUTPUT_BUCKETS))
+    assert losses[-1] < losses[0]
+
+    nnue_path = export_fnnue(model, tmp_path / "trained_b8.fnnue")
+    raw = nnue_path.read_bytes()
+    assert len(raw) == FILE_LEN_V2
+    magic, n_feat, l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:24])
+    assert (magic, n_feat, l1, qa, qb, scale, buckets) == (
+        MAGIC_V2,
+        NUM_FEATURES,
+        L1_SIZE,
+        QA,
+        QB,
+        EVAL_SCALE,
+        OUTPUT_BUCKETS,
+    )
+    assert struct.unpack("<I", raw[-4:])[0] == (zlib.crc32(raw[:-4]) & 0xFFFF_FFFF)
+
+    finn_bin = REPO_ROOT / "target" / "release" / "finn"
+    subprocess.run(["cargo", "build", "--release", "--bin", "finn"], cwd=str(REPO_ROOT), check=True)
+    proc = subprocess.run(
+        [str(finn_bin)],
+        input=f"uci\nsetoption name NnueFile value {nnue_path}\nisready\nposition startpos\ngo movetime 40\nquit\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"finn exited {proc.returncode}: {proc.stderr}"
+    assert "engine rebuild failed" not in (proc.stdout + proc.stderr).lower()
+    assert "readyok" in proc.stdout
+    assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
+

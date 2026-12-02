@@ -25,11 +25,15 @@ NUM_FEATURES = HALF_PS_FEATURES + THREAT_FEATURES
 QA = 255
 QB = 64
 EVAL_SCALE = 400
+OUTPUT_BUCKETS = 8
 
 MAGIC = b"FNNUE001"
+MAGIC_V2 = b"FNNUE002"
 HEADER_LEN = 24
 PAYLOAD_LEN = L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4
 FILE_LEN = HEADER_LEN + PAYLOAD_LEN + 4
+PAYLOAD_LEN_V2 = L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + OUTPUT_BUCKETS * (2 * L1_SIZE + 4)
+FILE_LEN_V2 = HEADER_LEN + PAYLOAD_LEN_V2 + 4
 
 WHITE = 0
 BLACK = 1
@@ -266,14 +270,26 @@ class NnueTrainConfig:
 class ThreatNnue(nn.Module):
     """Sparse Threat-Input SCReLU NNUE mirroring crates/finn-ab/src/nnue.rs."""
 
-    def __init__(self, num_features: int = NUM_FEATURES, l1_size: int = L1_SIZE) -> None:
+    def __init__(
+        self,
+        num_features: int = NUM_FEATURES,
+        l1_size: int = L1_SIZE,
+        num_buckets: int = 1,
+    ) -> None:
         super().__init__()
+        if num_buckets not in (1, OUTPUT_BUCKETS):
+            raise ValueError(f"num_buckets must be 1 or {OUTPUT_BUCKETS}, got {num_buckets}")
         self.num_features = num_features
         self.l1_size = l1_size
+        self.num_buckets = num_buckets
         self.ft = nn.EmbeddingBag(num_features, l1_size, mode="sum", include_last_offset=True)
         self.ft_bias = nn.Parameter(torch.zeros(l1_size))
-        self.out_weight = nn.Parameter(torch.empty(2, l1_size))
-        self.out_bias = nn.Parameter(torch.zeros(()))
+        if num_buckets == 1:
+            self.out_weight = nn.Parameter(torch.empty(2, l1_size))
+            self.out_bias = nn.Parameter(torch.zeros(()))
+        else:
+            self.out_weight = nn.Parameter(torch.empty(num_buckets, 2, l1_size))
+            self.out_bias = nn.Parameter(torch.zeros(num_buckets))
         nn.init.normal_(self.ft.weight, mean=0.0, std=0.05)
         nn.init.normal_(self.out_weight, mean=0.0, std=0.05)
 
@@ -283,16 +299,32 @@ class ThreatNnue(nn.Module):
         stm_offsets: Tensor,
         ntm_indices: Tensor,
         ntm_offsets: Tensor,
+        buckets: Tensor | None = None,
     ) -> Tensor:
         acc_stm = self.ft(stm_indices, stm_offsets) + self.ft_bias
         acc_ntm = self.ft(ntm_indices, ntm_offsets) + self.ft_bias
         act_stm = torch.clamp(acc_stm, 0.0, 1.0).square()
         act_ntm = torch.clamp(acc_ntm, 0.0, 1.0).square()
-        raw = (
-            torch.matmul(act_stm, self.out_weight[0])
-            + torch.matmul(act_ntm, self.out_weight[1])
-            + self.out_bias
-        )
+        if self.num_buckets == 1:
+            raw = (
+                torch.matmul(act_stm, self.out_weight[0])
+                + torch.matmul(act_ntm, self.out_weight[1])
+                + self.out_bias
+            )
+        else:
+            if buckets is None:
+                n = act_stm.shape[0]
+                counts = torch.empty(n, dtype=torch.long, device=stm_indices.device)
+                for i in range(n):
+                    seg = stm_indices[int(stm_offsets[i]) : int(stm_offsets[i + 1])]
+                    counts[i] = (seg < HALF_PS_FEATURES).sum()
+                buckets = torch.clamp((counts - 2) // 4, 0, self.num_buckets - 1)
+            w = self.out_weight[buckets]
+            raw = (
+                (act_stm * w[:, 0]).sum(dim=-1)
+                + (act_ntm * w[:, 1]).sum(dim=-1)
+                + self.out_bias[buckets]
+            )
         return raw * float(EVAL_SCALE)
 
     @torch.no_grad()
@@ -318,11 +350,21 @@ class ThreatNnue(nn.Module):
         ) + self.ft_bias
         act_stm = torch.clamp(acc_stm, 0.0, 1.0).square()
         act_ntm = torch.clamp(acc_ntm, 0.0, 1.0).square()
-        raw = (
-            torch.matmul(act_stm, self.out_weight[0])
-            + torch.matmul(act_ntm, self.out_weight[1])
-            + self.out_bias
-        )
+        if self.num_buckets == 1:
+            raw = (
+                torch.matmul(act_stm, self.out_weight[0])
+                + torch.matmul(act_ntm, self.out_weight[1])
+                + self.out_bias
+            )
+        else:
+            piece_counts = (stm_pad < HALF_PS_FEATURES).sum(dim=1)
+            buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
+            w = self.out_weight[buckets]
+            raw = (
+                (act_stm * w[:, 0]).sum(dim=-1)
+                + (act_ntm * w[:, 1]).sum(dim=-1)
+                + self.out_bias[buckets]
+            )
         return raw * float(EVAL_SCALE)
 
     @torch.no_grad()
@@ -459,7 +501,7 @@ def train_nnue(
 
 
 def pack_fnnue_bytes(model: ThreatNnue) -> bytes:
-    """Serialize ThreatNnue to the exact FNNUE001 binary layout expected by finn-ab."""
+    """Serialize ThreatNnue to FNNUE001 (1 bucket) or FNNUE002 (8 material buckets)."""
     if model.num_features != NUM_FEATURES or model.l1_size != L1_SIZE:
         raise ValueError(
             f"unsupported architecture ({model.num_features}x{model.l1_size}), "
@@ -470,27 +512,49 @@ def pack_fnnue_bytes(model: ThreatNnue) -> bytes:
         ft_biases_f = model.ft_bias.detach().cpu().to(torch.float64).numpy()
         ft_weights_f = model.ft.weight.detach().cpu().to(torch.float64).numpy()
         out_weights_f = model.out_weight.detach().cpu().to(torch.float64).numpy()
-        out_bias_f = float(model.out_bias.detach().cpu().item())
+        out_bias_f = model.out_bias.detach().cpu().to(torch.float64).numpy()
 
     ft_biases_i16 = np.clip(np.rint(ft_biases_f * QA), -32768, 32767).astype("<i2")
     ft_weights_i16 = np.clip(np.rint(ft_weights_f * QA), -32768, 32767).astype("<i2")
     out_weights_i8 = np.clip(np.rint(out_weights_f * QB), -127, 127).astype("<i1")
-    out_bias_i32 = int(np.clip(round(out_bias_f * QA * QB), -2_147_483_648, 2_147_483_647))
 
-    header = struct.pack("<8sIIHHHH", MAGIC, NUM_FEATURES, L1_SIZE, QA, QB, EVAL_SCALE, 0)
-    body = b"".join(
-        (
-            header,
-            ft_biases_i16.tobytes(order="C"),
-            ft_weights_i16.tobytes(order="C"),
-            out_weights_i8.tobytes(order="C"),
-            struct.pack("<i", out_bias_i32),
+    if model.num_buckets == OUTPUT_BUCKETS:
+        out_biases_i32 = np.clip(
+            np.rint(out_bias_f * QA * QB), -2_147_483_648, 2_147_483_647
+        ).astype("<i4")
+        header = struct.pack(
+            "<8sIIHHHH", MAGIC_V2, NUM_FEATURES, L1_SIZE, QA, QB, EVAL_SCALE, OUTPUT_BUCKETS
         )
-    )
+        body = b"".join(
+            (
+                header,
+                ft_biases_i16.tobytes(order="C"),
+                ft_weights_i16.tobytes(order="C"),
+                out_weights_i8.tobytes(order="C"),
+                out_biases_i32.tobytes(order="C"),
+            )
+        )
+        expected_len = FILE_LEN_V2
+    else:
+        out_bias_i32 = int(
+            np.clip(round(float(out_bias_f) * QA * QB), -2_147_483_648, 2_147_483_647)
+        )
+        header = struct.pack("<8sIIHHHH", MAGIC, NUM_FEATURES, L1_SIZE, QA, QB, EVAL_SCALE, 0)
+        body = b"".join(
+            (
+                header,
+                ft_biases_i16.tobytes(order="C"),
+                ft_weights_i16.tobytes(order="C"),
+                out_weights_i8.tobytes(order="C"),
+                struct.pack("<i", out_bias_i32),
+            )
+        )
+        expected_len = FILE_LEN
+
     crc = zlib.crc32(body) & 0xFFFF_FFFF
     blob = body + struct.pack("<I", crc)
-    if len(blob) != FILE_LEN:
-        raise ValueError(f"internal FNNUE001 packing size mismatch: {len(blob)} != {FILE_LEN}")
+    if len(blob) != expected_len:
+        raise ValueError(f"internal FNNUE packing size mismatch: {len(blob)} != {expected_len}")
     return blob
 
 
@@ -535,6 +599,7 @@ def train_nnue_packed_npz(
     epochs: int = 8,
     model: ThreatNnue | None = None,
     val_frac: float = 0.05,
+    num_buckets: int = 1,
 ) -> tuple[ThreatNnue, list[float]]:
     """Train ThreatNnue from packed CSR .npz shards with per-epoch shuffling and validation checkpointing."""
     w_idx_parts: list[np.ndarray] = []
@@ -589,7 +654,7 @@ def train_nnue_packed_npz(
 
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
-    net = model.to(device) if model is not None else ThreatNnue().to(device)
+    net = model.to(device) if model is not None else ThreatNnue(num_buckets=num_buckets).to(device)
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
@@ -670,7 +735,7 @@ def train_nnue_packed_npz(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Train Finn Threat-Input SCReLU NNUE from JSONL or packed NPZ shards and export FNNUE001."
+        description="Train Finn Threat-Input SCReLU NNUE from JSONL or packed NPZ shards and export FNNUE001/FNNUE002."
     )
     parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL or .npz shard paths")
     parser.add_argument("--out", type=Path, required=True, help="Output .fnnue file path")
@@ -679,6 +744,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--buckets", type=int, choices=(1, OUTPUT_BUCKETS), default=1)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -693,12 +759,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=args.device,
     )
     if all(p.suffix == ".npz" for p in args.shards):
-        model, losses = train_nnue_packed_npz(args.shards, cfg, epochs=args.epochs)
-        sample_label = f"{len(args.shards)} packed npz shard(s) x {args.epochs} epochs"
+        model, losses = train_nnue_packed_npz(
+            args.shards, cfg, epochs=args.epochs, num_buckets=args.buckets
+        )
+        sample_label = f"{len(args.shards)} packed npz shard(s) x {args.epochs} epochs (buckets={args.buckets})"
     else:
         samples = load_jsonl_samples(args.shards, max_samples=args.max_samples)
-        model, losses = train_nnue(samples, cfg)
-        sample_label = f"{len(samples)} JSONL samples x {cfg.steps} steps"
+        model, losses = train_nnue(samples, cfg, model=ThreatNnue(num_buckets=args.buckets))
+        sample_label = f"{len(samples)} JSONL samples x {cfg.steps} steps (buckets={args.buckets})"
 
     out_path = export_fnnue(model, args.out)
     print(

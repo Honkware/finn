@@ -136,7 +136,9 @@ impl TacticalSearcher {
         self.path_floor[0] = 0;
 
         self.acc_stack[0].refresh(&board, &self.weights);
-        let stand_pat_cp = self.weights.evaluate(&self.acc_stack[0], board.side);
+        let stand_pat_cp =
+            self.weights
+                .evaluate_bucket(&self.acc_stack[0], board.side, board.occupancy().count_ones());
 
         let never_stop = AtomicBool::new(false);
         let qs_cp = self.qsearch(&mut board, 0, 0, -MATE_SCORE, MATE_SCORE, &never_stop);
@@ -262,7 +264,11 @@ impl TacticalSearcher {
                     if self.root_best_move != Move::NONE {
                         best_move = self.root_best_move;
                     }
-                    best_score = self.weights.evaluate(&self.acc_stack[0], board.side);
+                    best_score = self.weights.evaluate_bucket(
+                        &self.acc_stack[0],
+                        board.side,
+                        board.occupancy().count_ones(),
+                    );
                     bound = ProbeBound::Upper;
                 }
                 break;
@@ -738,7 +744,11 @@ impl TacticalSearcher {
         let raw_static_eval = if in_check {
             EVAL_NONE
         } else {
-            self.weights.evaluate(&self.acc_stack[ply], pos.side)
+            self.weights.evaluate_bucket(
+                &self.acc_stack[ply],
+                pos.side,
+                pos.occupancy().count_ones(),
+            )
         };
         let mut corrected_eval = if in_check {
             EVAL_NONE
@@ -1318,12 +1328,20 @@ impl TacticalSearcher {
 
         let in_check = pos.in_check();
         if ply >= MAX_PLY - 1 {
-            return self.weights.evaluate(&self.acc_stack[ply], pos.side);
+            return self.weights.evaluate_bucket(
+                &self.acc_stack[ply],
+                pos.side,
+                pos.occupancy().count_ones(),
+            );
         }
 
         let mut stand_pat = -MATE_SCORE + ply as i32;
         if !in_check {
-            stand_pat = self.weights.evaluate(&self.acc_stack[ply], pos.side);
+            stand_pat = self.weights.evaluate_bucket(
+                &self.acc_stack[ply],
+                pos.side,
+                pos.occupancy().count_ones(),
+            );
             if stand_pat >= beta {
                 return stand_pat;
             }
