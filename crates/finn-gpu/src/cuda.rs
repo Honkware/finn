@@ -1,8 +1,9 @@
 use std::ffi::c_int;
 use std::ptr;
 
+use crate::reference::{SmolgenMhaParams, SmolgenWeightsRef};
 use crate::weights::FinnWeights;
-use crate::EvalOut;
+use crate::{BOARD_SQUARES, EvalOut};
 
 #[repr(C)]
 struct FinnCudaConfig {
@@ -52,6 +53,57 @@ unsafe extern "C" {
         out_evals: *mut EvalOut,
         out_policy: *mut f32,
     ) -> c_int;
+    fn finn_cuda_test_smolgen_mha(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        hidden: *const f32,
+        w_compress: *const f32,
+        w_fc1: *const f32,
+        w_fc2: *const f32,
+        w_gen: *const f32,
+        out: *mut f32,
+        batch: c_int,
+        d_model: c_int,
+        n_heads: c_int,
+        smolgen_hidden: c_int,
+        smolgen_gen_sz: c_int,
+    ) -> c_int;
+}
+
+pub fn test_smolgen_mha(
+    params: &SmolgenMhaParams,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    hidden: &[f32],
+    weights: &SmolgenWeightsRef<'_>,
+) -> Result<Vec<f32>, String> {
+    params.validate_inputs(q, k, v, hidden, weights)?;
+    let mut out = vec![0.0f32; params.batch * BOARD_SQUARES * params.d_model];
+    // SAFETY: `validate_inputs` checked every slice length against the exact dimensions passed.
+    let rc = unsafe {
+        finn_cuda_test_smolgen_mha(
+            q.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            hidden.as_ptr(),
+            weights.w_compress.as_ptr(),
+            weights.w_fc1.as_ptr(),
+            weights.w_fc2.as_ptr(),
+            weights.w_gen.as_ptr(),
+            out.as_mut_ptr(),
+            params.batch as c_int,
+            params.d_model as c_int,
+            params.n_heads as c_int,
+            params.smolgen_hidden as c_int,
+            params.smolgen_gen_sz as c_int,
+        )
+    };
+    if rc != 0 {
+        return Err(format!("finn_cuda_test_smolgen_mha failed with code {rc}"));
+    }
+    Ok(out)
 }
 
 pub struct CudaBackend {

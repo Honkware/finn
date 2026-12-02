@@ -1,6 +1,7 @@
 #include "finn_kernels.h"
 
 #include <math.h>
+#include <vector>
 
 namespace {
 
@@ -262,4 +263,165 @@ void finn_launch_mha_64x64(
         n_heads,
         d_head
     );
+}
+
+extern "C" int finn_cuda_test_smolgen_mha(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* hidden,
+    const float* w_compress,
+    const float* w_fc1,
+    const float* w_fc2,
+    const float* w_gen,
+    float* out,
+    int batch,
+    int d_model,
+    int n_heads,
+    int smolgen_hidden,
+    int smolgen_gen_sz
+) {
+    if (!q || !k || !v || !hidden || !w_compress || !w_fc1 || !w_fc2 || !w_gen || !out) {
+        return -1;
+    }
+    if (batch <= 0 || d_model <= 0 || n_heads <= 0 || (d_model % n_heads) != 0) {
+        return -2;
+    }
+    if (smolgen_hidden <= 0 || smolgen_hidden > kMaxSmolHidden ||
+        smolgen_gen_sz <= 0 || smolgen_gen_sz > kMaxSmolGen) {
+        return -3;
+    }
+
+    cudaError_t err = cudaSetDevice(0);
+    if (err != cudaSuccess) {
+        return static_cast<int>(err);
+    }
+
+    const size_t tokens = static_cast<size_t>(batch) * kBoardSquares;
+    const size_t hidden_elems = tokens * static_cast<size_t>(d_model);
+    const size_t qkv_elems = hidden_elems * 3;
+    const size_t comp_elems = static_cast<size_t>(d_model) * kSmolCompressDim;
+    const size_t fc1_elems =
+        static_cast<size_t>(smolgen_hidden) * kBoardSquares * kSmolCompressDim;
+    const size_t fc2_elems =
+        static_cast<size_t>(n_heads) * smolgen_gen_sz * smolgen_hidden;
+    const size_t gen_elems =
+        static_cast<size_t>(smolgen_gen_sz) * kBoardSquares * kBoardSquares;
+    const size_t bias_elems =
+        static_cast<size_t>(batch) * n_heads * kBoardSquares * kBoardSquares;
+
+    std::vector<__half> h_qkv(qkv_elems);
+    std::vector<__half> h_hidden(hidden_elems);
+    std::vector<__half> h_w_compress(comp_elems);
+    std::vector<__half> h_w_fc1(fc1_elems);
+    std::vector<__half> h_w_fc2(fc2_elems);
+    std::vector<__half> h_w_gen(gen_elems);
+    std::vector<__half> h_out(hidden_elems);
+
+    for (size_t t = 0; t < tokens; ++t) {
+        const size_t src_base = t * static_cast<size_t>(d_model);
+        const size_t dst_base = t * 3 * static_cast<size_t>(d_model);
+        for (int d = 0; d < d_model; ++d) {
+            const size_t idx = src_base + static_cast<size_t>(d);
+            h_hidden[idx] = __float2half(hidden[idx]);
+            h_qkv[dst_base + static_cast<size_t>(d)] = __float2half(q[idx]);
+            h_qkv[dst_base + static_cast<size_t>(d_model) + static_cast<size_t>(d)] =
+                __float2half(k[idx]);
+            h_qkv[dst_base + 2 * static_cast<size_t>(d_model) + static_cast<size_t>(d)] =
+                __float2half(v[idx]);
+        }
+    }
+    for (size_t i = 0; i < comp_elems; ++i) h_w_compress[i] = __float2half(w_compress[i]);
+    for (size_t i = 0; i < fc1_elems; ++i) h_w_fc1[i] = __float2half(w_fc1[i]);
+    for (size_t i = 0; i < fc2_elems; ++i) h_w_fc2[i] = __float2half(w_fc2[i]);
+    for (size_t i = 0; i < gen_elems; ++i) h_w_gen[i] = __float2half(w_gen[i]);
+
+    __half* d_hidden = nullptr;
+    __half* d_qkv = nullptr;
+    __half* d_w_compress = nullptr;
+    __half* d_w_fc1 = nullptr;
+    __half* d_w_fc2 = nullptr;
+    __half* d_w_gen = nullptr;
+    float* d_bias = nullptr;
+    __half* d_out = nullptr;
+
+    if (err == cudaSuccess) err = cudaMalloc(&d_hidden, hidden_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_qkv, qkv_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_w_compress, comp_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_w_fc1, fc1_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_w_fc2, fc2_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_w_gen, gen_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_bias, bias_elems * sizeof(float));
+    if (err == cudaSuccess) err = cudaMalloc(&d_out, hidden_elems * sizeof(__half));
+
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_hidden, h_hidden.data(), hidden_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_qkv, h_qkv.data(), qkv_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_w_compress, h_w_compress.data(), comp_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_w_fc1, h_w_fc1.data(), fc1_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_w_fc2, h_w_fc2.data(), fc2_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_w_gen, h_w_gen.data(), gen_elems * sizeof(__half), cudaMemcpyHostToDevice);
+    }
+
+    if (err == cudaSuccess) {
+        finn_launch_smolgen_bias(
+            d_hidden,
+            d_w_compress,
+            d_w_fc1,
+            d_w_fc2,
+            d_w_gen,
+            d_bias,
+            batch,
+            d_model,
+            n_heads,
+            smolgen_hidden,
+            smolgen_gen_sz,
+            nullptr
+        );
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) {
+        finn_launch_mha_64x64(
+            d_qkv,
+            d_bias,
+            d_out,
+            batch,
+            n_heads,
+            d_model / n_heads,
+            nullptr
+        );
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(nullptr);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(h_out.data(), d_out, hidden_elems * sizeof(__half), cudaMemcpyDeviceToHost);
+    }
+    if (err == cudaSuccess) {
+        for (size_t i = 0; i < hidden_elems; ++i) {
+            out[i] = __half2float(h_out[i]);
+        }
+    }
+
+    cudaFree(d_hidden);
+    cudaFree(d_qkv);
+    cudaFree(d_w_compress);
+    cudaFree(d_w_fc1);
+    cudaFree(d_w_fc2);
+    cudaFree(d_w_gen);
+    cudaFree(d_bias);
+    cudaFree(d_out);
+
+    return err == cudaSuccess ? 0 : static_cast<int>(err);
 }

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef FINN_KERNELS_H
+#define FINN_KERNELS_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -68,6 +69,23 @@ int finn_cuda_eval_tier2(
     int batch_len,
     FinnEvalOut* out_evals,
     float* out_policy
+);
+
+int finn_cuda_test_smolgen_mha(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* hidden,
+    const float* w_compress,
+    const float* w_fc1,
+    const float* w_fc2,
+    const float* w_gen,
+    float* out,
+    int batch,
+    int d_model,
+    int n_heads,
+    int smolgen_hidden,
+    int smolgen_gen_sz
 );
 
 #ifdef __cplusplus
@@ -161,3 +179,5 @@ void finn_run_tier2_pipeline(
     cudaStream_t stream
 );
 #endif
+
+#endif  // FINN_KERNELS_H
