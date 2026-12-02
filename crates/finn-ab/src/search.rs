@@ -729,13 +729,29 @@ impl TacticalSearcher {
         } else {
             self.weights.evaluate(&self.acc_stack[ply], pos.side)
         };
-        let corrected_eval = if in_check {
+        let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
             let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256;
             (raw_static_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
         self.static_evals[ply] = corrected_eval;
+
+        if !in_check
+            && let Some(entry) = tt_hit
+        {
+            let tt_score = score_from_tt(entry.score, ply);
+            if tt_score.abs() < MATE_THRESHOLD {
+                let use_tt = match entry.bound {
+                    ProbeBound::Exact => true,
+                    ProbeBound::Lower => tt_score > corrected_eval,
+                    ProbeBound::Upper => tt_score < corrected_eval,
+                };
+                if use_tt {
+                    corrected_eval = tt_score;
+                }
+            }
+        }
 
         let improving = !in_check
             && ((ply >= 2
@@ -922,28 +938,41 @@ impl TacticalSearcher {
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
 
-            // Late move pruning, history pruning, and low-depth futility before NNUE update.
+            // Late move pruning, history pruning, futility, and SEE pruning before NNUE update.
             if !is_pv
                 && !in_check
                 && !gives_check
-                && !is_tactical
                 && !prior_protected
                 && best_score > -MATE_THRESHOLD
                 && moves_searched > 0
             {
-                let lmp_limit =
-                    (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
-                if depth <= 5 && moves_searched >= lmp_limit {
-                    pos.unmake_move(mv, undo);
-                    continue;
-                }
-                if depth <= 4 && moves_searched >= 2 && hist_score < -3_000 * (depth as i32) {
-                    pos.unmake_move(mv, undo);
-                    continue;
-                }
-                if depth <= 3
-                    && alpha.abs() < MATE_THRESHOLD
-                    && corrected_eval + 140 * (depth as i32) <= alpha
+                if !is_tactical {
+                    let lmp_limit =
+                        (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
+                    if depth <= 5 && moves_searched >= lmp_limit {
+                        pos.unmake_move(mv, undo);
+                        continue;
+                    }
+                    if depth <= 4 && moves_searched >= 2 && hist_score < -3_000 * (depth as i32) {
+                        pos.unmake_move(mv, undo);
+                        continue;
+                    }
+                    if depth <= 3
+                        && alpha.abs() < MATE_THRESHOLD
+                        && corrected_eval + 140 * (depth as i32) <= alpha
+                    {
+                        pos.unmake_move(mv, undo);
+                        continue;
+                    }
+                    if depth <= 5
+                        && static_exchange_eval(&prev, mv) < -55 * (depth as i32) * (depth as i32)
+                    {
+                        pos.unmake_move(mv, undo);
+                        continue;
+                    }
+                } else if !mv.is_promotion()
+                    && depth <= 6
+                    && static_exchange_eval(&prev, mv) < -85 * (depth as i32)
                 {
                     pos.unmake_move(mv, undo);
                     continue;
@@ -1162,6 +1191,24 @@ impl TacticalSearcher {
         self.path_hashes[ply] = pos.hash;
         self.nodes += 1;
 
+        let is_pv = beta - alpha > 1;
+        let orig_alpha = alpha;
+        let mut tt_move = Move::NONE;
+        if ply > 0
+            && let Some(entry) = self.tt.probe(pos.hash)
+        {
+            tt_move = entry.best_move;
+            if !is_pv {
+                let tt_score = score_from_tt(entry.score, ply);
+                match entry.bound {
+                    ProbeBound::Exact => return tt_score,
+                    ProbeBound::Lower if tt_score >= beta => return tt_score,
+                    ProbeBound::Upper if tt_score <= alpha => return tt_score,
+                    _ => {}
+                }
+            }
+        }
+
         let in_check = pos.in_check();
         if ply >= MAX_PLY - 1 {
             return self.weights.evaluate(&self.acc_stack[ply], pos.side);
@@ -1194,10 +1241,15 @@ impl TacticalSearcher {
         let len = list.len();
         let mut scores = [0i32; 256];
         for (i, &mv) in list.as_slice().iter().enumerate() {
-            scores[i] = score_tactical_move(pos, mv);
+            scores[i] = if mv == tt_move {
+                2_000_000
+            } else {
+                score_tactical_move(pos, mv)
+            };
         }
 
         let mut best_score = stand_pat;
+        let mut best_move = Move::NONE;
         for move_idx in 0..len {
             pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
             let mv = list.as_slice()[move_idx];
@@ -1240,16 +1292,36 @@ impl TacticalSearcher {
 
             if score > best_score {
                 best_score = score;
+                best_move = mv;
                 if ply == 0 {
                     self.qs_best_move = mv;
                 }
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
-                        return alpha;
+                        break;
                     }
                 }
             }
+        }
+
+        if ply > 0 {
+            let bound = if best_score >= beta {
+                ProbeBound::Lower
+            } else if best_score > orig_alpha {
+                ProbeBound::Exact
+            } else {
+                ProbeBound::Upper
+            };
+            let eval_to_store = if in_check { 0 } else { stand_pat };
+            self.tt.store(
+                pos.hash,
+                best_move,
+                score_to_tt(best_score, ply),
+                0,
+                bound,
+                eval_to_store,
+            );
         }
 
         best_score
