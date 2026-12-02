@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -26,10 +29,15 @@ const QS_PREFILTER_MAX_NODES: u64 = 256;
 const COORDINATOR_POLL_MS: u64 = 2;
 const INFO_INTERVAL_MS: u64 = 50;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
+const WATCHDOG_INITIAL_VISITS: u32 = 64;
+const WATCHDOG_MAX_DEPTH: u8 = 12;
+
+type DisagreeLogHandle = Arc<Mutex<BufWriter<File>>>;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SearchLimits {
     pub max_nodes: Option<u64>,
+    pub soft_time_ms: Option<u64>,
     pub max_time_ms: Option<u64>,
     pub max_depth: Option<u32>,
 }
@@ -152,6 +160,18 @@ impl BoundedAbQueue {
         self.cv.notify_one();
     }
 
+    fn push_priority(&self, job: ProbeJob) {
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if q.len() >= self.cap {
+            q.pop_back();
+        }
+        q.push_front(job);
+        self.cv.notify_one();
+    }
+
     fn pop_wait(&self, local_stop: &AtomicBool, external_stop: &AtomicBool) -> Option<ProbeJob> {
         let mut q = self
             .inner
@@ -225,6 +245,8 @@ pub struct HybridEngine {
     cache: Arc<NeuralCache>,
     tb: Arc<SyzygyTablebase>,
     mcgs: McgsSearch,
+    last_root_mlh: Option<f32>,
+    disagree_log: Option<DisagreeLogHandle>,
 }
 
 impl HybridEngine {
@@ -237,6 +259,28 @@ impl HybridEngine {
         let tt = Arc::new(TranspositionTable::new(config.hash_mb));
         let cache = Arc::new(NeuralCache::new(config.cache_mb));
         let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
+        let disagree_log = config
+            .disagree_log
+            .clone()
+            .or_else(|| {
+                std::env::var_os("FINN_DISAGREE_LOG")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .and_then(|path| {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && fs::create_dir_all(parent).is_err()
+                {
+                    return None;
+                }
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(|f| Arc::new(Mutex::new(BufWriter::new(f))))
+            });
         Self {
             config,
             backend: Arc::new(backend),
@@ -245,6 +289,8 @@ impl HybridEngine {
             cache,
             tb: Arc::new(tb),
             mcgs,
+            last_root_mlh: None,
+            disagree_log,
         }
     }
 
@@ -260,10 +306,27 @@ impl HybridEngine {
         &self.cache
     }
 
+    pub fn root_mlh_estimate(&self, pos: &Position) -> Option<f32> {
+        if let Some(nid) = self.mcgs.arena().lookup_node(pos.hash) {
+            let mlh = self.mcgs.arena().node(nid).mlh();
+            if mlh > 0.0 && mlh.is_finite() {
+                return Some(mlh);
+            }
+        }
+        if let Some(cached) = self.cache.probe(pos.hash) {
+            let mlh = cached.eval.mlh;
+            if mlh > 0.0 && mlh.is_finite() {
+                return Some(mlh);
+            }
+        }
+        self.last_root_mlh
+    }
+
     pub fn clear(&mut self) {
         self.mcgs.reset();
         self.tt.clear();
         self.cache.clear();
+        self.last_root_mlh = None;
     }
 
     pub fn search<F>(
@@ -307,15 +370,13 @@ impl HybridEngine {
             };
         }
 
-        let root_id = match self.mcgs.get_or_create_root(root_pos) {
-            Some(id) => id,
-            None => {
-                self.mcgs.reset();
-                self.mcgs
-                    .get_or_create_root(root_pos)
-                    .expect("fresh MCGS arena must allocate root node")
-            }
-        };
+        let root_id = self.mcgs.prepare_root(root_pos);
+        let initial_root_visits = self
+            .mcgs
+            .arena()
+            .node(root_id)
+            .visits
+            .load(Ordering::Relaxed);
 
         // Fast return on forced single legal move after static eval.
         if root_moves.len() == 1 {
@@ -429,6 +490,7 @@ impl HybridEngine {
                     let stats_ref = &stats;
                     let local_stop_ref = &local_stop;
                     let ext_stop = Arc::clone(&stop);
+                    let log_ref = self.disagree_log.as_ref().map(Arc::clone);
 
                     scope.spawn(move || {
                         cpu_ab_worker(
@@ -440,18 +502,71 @@ impl HybridEngine {
                             stats_ref,
                             local_stop_ref,
                             &ext_stop,
+                            log_ref.as_ref(),
                         );
                     });
                 }
 
-                // Coordinator monitor loop checks limits, emits periodic SearchInfo, and signals shutdown.
+                // Coordinator monitor loop handles root watchdog probes, smart pruning,
+                // instability extensions, periodic SearchInfo updates, and shutdown.
                 let mut last_info_at = Instant::now();
                 let mut last_reported_depth = 0u32;
+                let mut watchdog_next_visits = WATCHDOG_INITIAL_VISITS;
+                let mut watchdog_probed: Vec<(NodeId, u8)> = Vec::new();
+                let mut last_best_move = self.mcgs.select_best_move(root_id).map(|c| c.mv);
+                let mut last_flip_at_ms = 0u64;
+                let mut last_disagree_count = stats.disagree_triggers.load(Ordering::Relaxed);
+                let mut last_disagree_at_ms = 0u64;
+
                 loop {
                     let elapsed_ms = start.elapsed().as_millis() as u64;
                     let cur_nodes = stats.nodes.load(Ordering::Relaxed);
-                    let root_done = self.mcgs.arena().node(root_id).bound_kind().is_proved();
-                    let time_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
+
+                    if let Some(choice) = self.mcgs.select_best_move(root_id) {
+                        if let Some(prev) = last_best_move
+                            && prev != choice.mv
+                        {
+                            last_flip_at_ms = elapsed_ms.max(1);
+                        }
+                        last_best_move = Some(choice.mv);
+                    }
+                    let cur_disagree = stats.disagree_triggers.load(Ordering::Relaxed);
+                    if cur_disagree > last_disagree_count {
+                        last_disagree_count = cur_disagree;
+                        last_disagree_at_ms = elapsed_ms.max(1);
+                    }
+
+                    if cpu_threads > 0 {
+                        let delta_root_visits = self
+                            .mcgs
+                            .arena()
+                            .node(root_id)
+                            .visits
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(initial_root_visits);
+                        if delta_root_visits >= watchdog_next_visits {
+                            let probe_depth = self
+                                .config
+                                .ab_probe_depth
+                                .saturating_add(2)
+                                .min(WATCHDOG_MAX_DEPTH);
+                            enqueue_root_watchdog_probes(
+                                &self.mcgs,
+                                root_id,
+                                root_pos,
+                                probe_depth,
+                                &ab_queue,
+                                &mut watchdog_probed,
+                            );
+                            while watchdog_next_visits <= delta_root_visits {
+                                watchdog_next_visits = watchdog_next_visits.saturating_mul(4);
+                            }
+                        }
+                    }
+
+                    let stability = self.mcgs.root_stability(root_id);
+                    let root_done = stability.is_proved;
+                    let hard_time_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
                     let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
                     let ext_hit = stop.load(Ordering::Relaxed);
 
@@ -460,7 +575,56 @@ impl HybridEngine {
                         compute_nominal_depth(cur_nodes, 0, sel) >= max_d
                     });
 
-                    if ext_hit || time_hit || nodes_hit || depth_hit || root_done {
+                    let mut soft_stop_hit = false;
+                    if let Some(soft_ms) = limits.soft_time_ms {
+                        let top2_disagree = root_top2_has_disagreement(
+                            &self.mcgs,
+                            root_id,
+                            self.config.disagree_tau,
+                        );
+                        let recent_window_ms = (soft_ms / 3).clamp(40, 250);
+                        let recent_disagree = last_disagree_at_ms > 0
+                            && elapsed_ms.saturating_sub(last_disagree_at_ms) <= recent_window_ms;
+
+                        if elapsed_ms < soft_ms {
+                            let min_prune_ms = (soft_ms * 35 / 100).max(1);
+                            if elapsed_ms >= min_prune_ms
+                                && cur_nodes >= 32
+                                && stability.total_visits > 0
+                            {
+                                let rem_ms = soft_ms.saturating_sub(elapsed_ms);
+                                let visits_per_ms = cur_nodes as f64 / elapsed_ms.max(1) as f64;
+                                let rem_est = (visits_per_ms * rem_ms as f64 * 1.10).ceil() as u64;
+                                let uncatchable = (stability.best_visits as u64)
+                                    > (stability.second_visits as u64).saturating_add(rem_est);
+                                let q_safe = stability.best_q >= stability.second_q - 0.02;
+                                if uncatchable && q_safe && !top2_disagree && !recent_disagree {
+                                    soft_stop_hit = true;
+                                }
+                            }
+                        } else {
+                            let flip_window_ms = (soft_ms / 2).max(100);
+                            let flipped_recently = last_flip_at_ms > 0
+                                && elapsed_ms.saturating_sub(last_flip_at_ms) <= flip_window_ms;
+                            let close_q = stability.second_visits > 0
+                                && (stability.best_q - stability.second_q).abs() < 0.04;
+                            let unstable =
+                                flipped_recently || close_q || recent_disagree || top2_disagree;
+                            let can_extend =
+                                limits.max_time_ms.is_some_and(|hard| elapsed_ms < hard);
+                            if !unstable || !can_extend {
+                                soft_stop_hit = true;
+                            }
+                        }
+                    }
+
+                    if ext_hit
+                        || hard_time_hit
+                        || soft_stop_hit
+                        || nodes_hit
+                        || depth_hit
+                        || root_done
+                    {
                         local_stop.store(true, Ordering::Release);
                         ab_queue.notify_all();
                         break;
@@ -477,13 +641,32 @@ impl HybridEngine {
                         last_info_at = Instant::now();
                     }
 
-                    let sleep_ms = match limits.max_time_ms {
-                        Some(max_ms) => max_ms.saturating_sub(elapsed_ms).clamp(1, COORDINATOR_POLL_MS),
+                    let next_deadline = match (limits.soft_time_ms, limits.max_time_ms) {
+                        (Some(s), Some(h)) if elapsed_ms < s => Some(s.min(h)),
+                        (Some(s), None) if elapsed_ms < s => Some(s),
+                        (_, Some(h)) => Some(h),
+                        _ => None,
+                    };
+                    let sleep_ms = match next_deadline {
+                        Some(deadline) => deadline
+                            .saturating_sub(elapsed_ms)
+                            .clamp(1, COORDINATOR_POLL_MS),
                         None => COORDINATOR_POLL_MS,
                     };
                     thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
+        }
+
+        let root_mlh = self.mcgs.arena().node(root_id).mlh();
+        if root_mlh > 0.0 && root_mlh.is_finite() {
+            self.last_root_mlh = Some(root_mlh);
+        }
+        if let Some(log) = &self.disagree_log
+            && let Ok(mut writer) = log.lock()
+            && let Err(err) = writer.flush()
+        {
+            eprintln!("finn disagree_log flush failed: {err}");
         }
 
         let final_info = self.build_search_info(root_id, &stats, start);
@@ -613,12 +796,29 @@ impl HybridEngine {
         stop: &AtomicBool,
         stats: &AtomicStats,
     ) -> bool {
+        if self.mcgs.arena().node(root_id).bound_kind().is_proved()
+            && self
+                .mcgs
+                .select_best_move(root_id)
+                .is_some_and(|c| c.bound_kind.is_proved())
+        {
+            return true;
+        }
+
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
-        let probe = searcher.probe_tactical(
+        let root_priors: Vec<(Move, f32)> = self
+            .mcgs
+            .arena()
+            .edges(self.mcgs.arena().node(root_id))
+            .iter()
+            .map(|e| (e.mv, e.prior()))
+            .collect();
+        let probe = searcher.probe_tactical_with_priors(
             root_pos,
             self.config.ab_probe_depth,
             self.config.ab_probe_max_nodes,
             stop,
+            &root_priors,
         );
         stats.ab_probes.fetch_add(1, Ordering::Relaxed);
 
@@ -630,6 +830,11 @@ impl HybridEngine {
         let disagree = (root_gpu_q - ab_q).abs() >= self.config.disagree_tau;
         if disagree {
             stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
+        }
+        if (disagree || probe.is_mate)
+            && let Some(log) = &self.disagree_log
+        {
+            write_disagreement_record(log, &self.mcgs, root_id, root_pos, root_gpu_q, &probe);
         }
 
         if probe.is_mate {
@@ -1046,22 +1251,41 @@ fn cpu_ab_worker(
     stats: &AtomicStats,
     local_stop: &AtomicBool,
     external_stop: &AtomicBool,
+    disagree_log: Option<&DisagreeLogHandle>,
 ) {
     let mut searcher = TacticalSearcher::new(nnue, tt);
+    let mut priors_buf: Vec<(Move, f32)> = Vec::with_capacity(64);
 
     while let Some(job) = ab_queue.pop_wait(local_stop, external_stop) {
         if is_stopped(local_stop, external_stop) {
             break;
         }
-        if mcgs.arena().node(job.node_id).bound_kind().is_proved() {
+        let job_node = mcgs.arena().node(job.node_id);
+        if job_node.bound_kind().is_proved() {
             continue;
         }
 
-        let mut probe = searcher.probe_tactical(
+        priors_buf.clear();
+        if job_node.is_expanded() {
+            priors_buf.extend(
+                mcgs.arena()
+                    .edges(job_node)
+                    .iter()
+                    .map(|e| (e.mv, e.prior())),
+            );
+        }
+
+        let node_budget = if job.depth > config.ab_probe_depth {
+            config.ab_probe_max_nodes.saturating_mul(2)
+        } else {
+            config.ab_probe_max_nodes
+        };
+        let mut probe = searcher.probe_tactical_with_priors(
             &job.pos,
             job.depth,
-            config.ab_probe_max_nodes,
+            node_budget,
             local_stop,
+            &priors_buf,
         );
         stats.ab_probes.fetch_add(1, Ordering::Relaxed);
 
@@ -1074,16 +1298,24 @@ fn cpu_ab_worker(
         if disagree {
             stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
             if !probe.is_mate && !is_stopped(local_stop, external_stop) {
-                let deeper = searcher.probe_tactical(
+                let deeper_depth = job.depth.saturating_add(2).min(WATCHDOG_MAX_DEPTH);
+                let deeper = searcher.probe_tactical_with_priors(
                     &job.pos,
-                    job.depth.saturating_add(2),
-                    config.ab_probe_max_nodes.saturating_mul(2),
+                    deeper_depth,
+                    node_budget.saturating_mul(2),
                     local_stop,
+                    &priors_buf,
                 );
                 if deeper.depth > probe.depth || deeper.is_mate {
                     probe = deeper;
                 }
             }
+        }
+
+        if (disagree || probe.is_mate)
+            && let Some(log) = disagree_log
+        {
+            write_disagreement_record(log, mcgs, job.node_id, &job.pos, job.gpu_q, &probe);
         }
 
         if probe.is_mate {
@@ -1116,6 +1348,196 @@ fn cpu_ab_worker(
                 0.0,
             );
         }
+    }
+}
+
+/// Enqueues the top-3 root candidate child positions into the CPU AB worker queue at
+/// priority so sharp refutations at root are hard-clamped before visits accumulate.
+fn enqueue_root_watchdog_probes(
+    mcgs: &McgsSearch,
+    root_id: NodeId,
+    root_pos: &Position,
+    probe_depth: u8,
+    ab_queue: &BoundedAbQueue,
+    already_probed: &mut Vec<(NodeId, u8)>,
+) {
+    let arena = mcgs.arena();
+    let root_node = arena.node(root_id);
+    let edges = arena.edges(root_node);
+    if edges.is_empty() {
+        return;
+    }
+
+    let mut ranked: Vec<(usize, u32, u16)> = edges
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| {
+            (
+                idx,
+                e.visits.load(Ordering::Relaxed),
+                e.prior_q15.load(Ordering::Relaxed),
+            )
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+    for &(edge_idx, _, _) in ranked.iter().take(3) {
+        let edge = &edges[edge_idx];
+        let mut child_pos = *root_pos;
+        child_pos.make_move(edge.mv);
+
+        let child_id = {
+            let linked = edge.child_id();
+            if !linked.is_none() {
+                linked
+            } else {
+                let Some((created, _)) = arena.get_or_create_node(child_pos.hash) else {
+                    continue;
+                };
+                match edge.child.compare_exchange(
+                    NodeId::NONE.0,
+                    created.0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => created,
+                    Err(actual) => NodeId(actual),
+                }
+            }
+        };
+
+        let child_node = arena.node(child_id);
+        if child_node.bound_kind().is_proved() {
+            continue;
+        }
+        if already_probed
+            .iter()
+            .any(|&(nid, d)| nid == child_id && d >= probe_depth)
+        {
+            continue;
+        }
+        already_probed.push((child_id, probe_depth));
+
+        let gpu_q = if child_node.visits.load(Ordering::Relaxed) > 0 {
+            child_node.avg_q()
+        } else {
+            -edge.avg_q()
+        };
+        let path = vec![PathStep {
+            parent: root_id,
+            edge_idx: edge_idx as u32,
+            child: child_id,
+            pos_hash: child_pos.hash,
+        }];
+        ab_queue.push_priority(ProbeJob {
+            node_id: child_id,
+            pos: child_pos,
+            path,
+            depth: probe_depth,
+            gpu_q,
+        });
+    }
+}
+
+/// Returns true if either of the top-2 root candidate children currently shows a
+/// GPU-vs-AB disagreement exceeding `disagree_tau`.
+fn root_top2_has_disagreement(mcgs: &McgsSearch, root_id: NodeId, disagree_tau: f32) -> bool {
+    let arena = mcgs.arena();
+    let edges = arena.edges(arena.node(root_id));
+    if edges.is_empty() {
+        return false;
+    }
+
+    let mut top = [(usize::MAX, 0u32, 0u16); 2];
+    for (idx, edge) in edges.iter().enumerate() {
+        let key = (
+            edge.visits.load(Ordering::Relaxed),
+            edge.prior_q15.load(Ordering::Relaxed),
+        );
+        if top[0].0 == usize::MAX || key > (top[0].1, top[0].2) {
+            top[1] = top[0];
+            top[0] = (idx, key.0, key.1);
+        } else if top[1].0 == usize::MAX || key > (top[1].1, top[1].2) {
+            top[1] = (idx, key.0, key.1);
+        }
+    }
+
+    for &(idx, _, _) in &top {
+        if idx == usize::MAX {
+            continue;
+        }
+        let cid = edges[idx].child_id();
+        if cid.is_none() {
+            continue;
+        }
+        let child = arena.node(cid);
+        let ab_cp = child.ab_eval_cp.load(Ordering::Relaxed);
+        if ab_cp != UNPROBED_CP && !child.bound_kind().is_proved() {
+            let ab_q = TacticalSearcher::cp_to_wdl_q(ab_cp as i32);
+            if (child.avg_q() - ab_q).abs() >= disagree_tau {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Appends one JSONL disagreement record matching `train/co_train.py::load_disagreement_jsonl`.
+fn write_disagreement_record(
+    log: &DisagreeLogHandle,
+    mcgs: &McgsSearch,
+    node_id: NodeId,
+    pos: &Position,
+    gpu_q: f32,
+    probe: &TacticalProbe,
+) {
+    let arena = mcgs.arena();
+    let node = arena.node(node_id);
+    let wdl = node.avg_wdl();
+    let edges = arena.edges(node);
+
+    let total_edge_visits: u64 = edges
+        .iter()
+        .map(|e| e.visits.load(Ordering::Relaxed) as u64)
+        .sum();
+    let mut ranked: Vec<(Move, f32)> = edges
+        .iter()
+        .map(|e| {
+            let p = if total_edge_visits > 0 {
+                e.visits.load(Ordering::Relaxed) as f32 / total_edge_visits as f32
+            } else {
+                e.prior()
+            };
+            (e.mv, p)
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(8);
+
+    let mut policy_json = String::from("[");
+    for (idx, (mv, prob)) in ranked.iter().enumerate() {
+        if idx > 0 {
+            policy_json.push(',');
+        }
+        policy_json.push_str(&format!("[\"{}\",{:.4}]", mv.to_uci(), prob));
+    }
+    policy_json.push(']');
+
+    let best_mv = if probe.best_move == Move::NONE {
+        String::new()
+    } else {
+        probe.best_move.to_uci()
+    };
+    let fen = pos.to_fen();
+    let line = format!(
+        "{{\"fen\":\"{}\",\"gpu_q\":{:.5},\"ab_cp\":{},\"ab_is_mate\":{},\"ab_best_move\":\"{}\",\"mcgs_wdl\":[{:.5},{:.5},{:.5}],\"mcgs_policy_top\":{},\"outcome\":0.0}}\n",
+        fen, gpu_q, probe.score_cp, probe.is_mate, best_mv, wdl[0], wdl[1], wdl[2], policy_json,
+    );
+
+    if let Ok(mut writer) = log.lock()
+        && let Err(err) = writer.write_all(line.as_bytes())
+    {
+        eprintln!("finn disagree_log write failed: {err}");
     }
 }
 

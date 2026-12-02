@@ -206,3 +206,147 @@ fn hybrid_multithread_clean_stop_zero_in_flight() {
         }
     }
 }
+
+#[test]
+fn hybrid_smart_pruning_stops_early_on_forced_mate() {
+    let cfg = HybridConfig {
+        cpu_threads: 2,
+        gpu_threads: 2,
+        arena_mb: 16,
+        hash_mb: 8,
+        cache_mb: 4,
+        ..HybridConfig::default()
+    };
+    let mut engine = make_engine(cfg);
+
+    // Mate in 1: Ra8# (a1a8) with generous soft/hard clock budgets must stop early.
+    let mate1_pos =
+        Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1").expect("valid mate-in-1 FEN");
+    let t0 = std::time::Instant::now();
+    let res1 = engine.search(
+        &mate1_pos,
+        &[mate1_pos],
+        SearchLimits {
+            soft_time_ms: Some(2_000),
+            max_time_ms: Some(4_000),
+            ..SearchLimits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    let elapsed1 = t0.elapsed().as_millis();
+    assert_eq!(res1.best_move.to_uci(), "a1a8");
+    assert_eq!(res1.info.mate_moves, Some(1));
+    assert!(
+        elapsed1 < 400,
+        "mate-in-1 smart pruning should stop in < 400 ms, took {elapsed1} ms"
+    );
+
+    engine.clear();
+
+    // Mate in 2: 1. Re8+ Rxe8 2. Rxe8# (e2e8) must also finish well below soft_time_ms.
+    let mate2_pos = Position::from_fen("r5k1/5ppp/8/8/8/8/4RPPP/4R1K1 w - - 0 1")
+        .expect("valid mate-in-2 FEN");
+    let t1 = std::time::Instant::now();
+    let res2 = engine.search(
+        &mate2_pos,
+        &[mate2_pos],
+        SearchLimits {
+            soft_time_ms: Some(2_000),
+            max_time_ms: Some(4_000),
+            ..SearchLimits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    let elapsed2 = t1.elapsed().as_millis();
+    assert_eq!(res2.best_move.to_uci(), "e2e8");
+    assert_eq!(res2.info.mate_moves, Some(2));
+    assert!(
+        elapsed2 < 400,
+        "mate-in-2 smart pruning should stop in < 400 ms, took {elapsed2} ms"
+    );
+}
+
+#[test]
+fn hybrid_root_watchdog_clamps_tactical_trap() {
+    let log_path = std::env::temp_dir().join(format!(
+        "finn_watchdog_disagree_{}.jsonl",
+        std::process::id()
+    ));
+    if log_path.exists() {
+        std::fs::remove_file(&log_path).expect("cleanup stale log file");
+    }
+
+    let cfg = HybridConfig {
+        cpu_threads: 2,
+        gpu_threads: 2,
+        arena_mb: 16,
+        hash_mb: 8,
+        cache_mb: 4,
+        max_batch_size: 16,
+        ab_probe_depth: 4,
+        disagree_log: Some(log_path.clone()),
+        ..HybridConfig::default()
+    };
+    let mut engine = make_engine(cfg);
+
+    // White has a hanging queen on d4 attacked by Black's c6 knight and f6 queen,
+    // and can capture Black's undefended queen on d5 with Nxd5 (c3d5) or walk into a trap.
+    // Using a sharp hanging-queen position where root watchdog probes top-3 children at depth 6.
+    let trap_pos =
+        Position::from_fen("r1b1kbnr/pppp1ppp/2n5/3q4/3P4/2N2N2/PPP2PPP/R1BQKB1R w KQkq - 0 1")
+            .expect("valid trap FEN");
+    let res = engine.search(
+        &trap_pos,
+        &[trap_pos],
+        SearchLimits {
+            max_nodes: Some(600),
+            max_time_ms: Some(600),
+            ..SearchLimits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+
+    assert_eq!(
+        res.best_move.to_uci(),
+        "c3d5",
+        "watchdog + AB clamp must select Nxd5 winning the queen, got {}",
+        res.best_move.to_uci()
+    );
+    assert!(res.info.stats.ab_probes >= 2, "expected watchdog AB probes");
+    assert!(res.info.stats.ab_clamps > 0, "expected AB clamps on trap");
+
+    let arena = engine.mcgs().arena();
+    let root_id = arena.lookup_node(trap_pos.hash).expect("root in arena");
+    let root_edges = arena.edges(arena.node(root_id));
+    let probed_root_children = root_edges
+        .iter()
+        .filter(|e| {
+            let cid = e.child_id();
+            !cid.is_none()
+                && (arena.node(cid).flags.load(Ordering::Acquire) & finn_mcgs::FLAG_CPU_PROBED) != 0
+        })
+        .count();
+    assert!(
+        probed_root_children >= 1,
+        "root watchdog must CPU-probe top root candidate children"
+    );
+
+    // Verify disagreement JSONL log was populated with valid Phase 4 schema fields.
+    let content = std::fs::read_to_string(&log_path).expect("read disagree log");
+    assert!(
+        !content.trim().is_empty(),
+        "expected disagreement JSONL lines"
+    );
+    let first_line = content.lines().next().expect("at least one JSONL line");
+    assert!(first_line.contains("\"fen\":\""));
+    assert!(first_line.contains("\"gpu_q\":"));
+    assert!(first_line.contains("\"ab_cp\":"));
+    assert!(first_line.contains("\"ab_is_mate\":"));
+    assert!(first_line.contains("\"mcgs_wdl\":"));
+    assert!(first_line.contains("\"mcgs_policy_top\":"));
+
+    std::fs::remove_file(&log_path).expect("cleanup temp disagree log");
+}

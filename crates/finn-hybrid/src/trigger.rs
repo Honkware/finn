@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use finn_ab::{ProbeBound, TacticalProbe, TacticalSearcher};
 use finn_gpu::EvalOut;
 use finn_mcgs::{BP_SCALE, FLAG_CPU_PROBED, FLAG_TIER2_DONE, McgsConfig};
@@ -18,6 +20,7 @@ pub struct HybridConfig {
     pub disagree_tau: f32,
     pub qs_spike_cp: i32,
     pub mcgs: McgsConfig,
+    pub disagree_log: Option<PathBuf>,
 }
 
 impl Default for HybridConfig {
@@ -37,6 +40,7 @@ impl Default for HybridConfig {
             disagree_tau: 0.25,
             qs_spike_cp: 180,
             mcgs: McgsConfig::default(),
+            disagree_log: None,
         }
     }
 }

@@ -376,10 +376,16 @@ fn handle_go(state: &mut UciState, line: &str) {
     }
 
     let is_white = state.pos.side == Color::White;
-    let budget = allocate_time(clock, is_white, state.pos.fullmove, None);
+    let mlh_estimate = state
+        .engine
+        .lock()
+        .ok()
+        .and_then(|guard| guard.root_mlh_estimate(&state.pos));
+    let budget = allocate_time(clock, is_white, state.pos.fullmove, mlh_estimate);
     let limits = SearchLimits {
         max_nodes,
-        max_time_ms: budget.map(|b| b.soft_ms),
+        soft_time_ms: budget.map(|b| b.soft_ms),
+        max_time_ms: budget.map(|b| b.hard_ms),
         max_depth,
     };
 

@@ -358,4 +358,13 @@ impl GraphArena {
     pub fn edge_count(&self) -> u32 {
         self.next_edge.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    pub fn arena_fill_ratio(&self) -> f32 {
+        let node_ratio =
+            self.next_node.load(Ordering::Relaxed) as f32 / self.nodes.len().max(1) as f32;
+        let edge_ratio =
+            self.next_edge.load(Ordering::Relaxed) as f32 / self.edges.len().max(1) as f32;
+        node_ratio.max(edge_ratio)
+    }
 }

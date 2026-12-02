@@ -23,7 +23,10 @@ fn run_uci_session(commands: &[&str]) -> Vec<String> {
             Some("uciok")
         } else if *cmd == "isready" {
             Some("readyok")
-        } else if cmd.starts_with("go movetime") || *cmd == "stop" {
+        } else if cmd.starts_with("go movetime")
+            || cmd.starts_with("go wtime")
+            || *cmd == "stop"
+        {
             Some("bestmove ")
         } else {
             if *cmd == "go infinite" {
@@ -129,4 +132,30 @@ fn uci_finds_mate_in_1_and_handles_go_infinite_stop() {
         "infinite+stop returned null move: {}",
         bestmoves[1]
     );
+}
+
+#[test]
+fn uci_clock_search_across_consecutive_moves() {
+    let lines = run_uci_session(&[
+        "uci",
+        "setoption name Threads value 2",
+        "setoption name GpuThreads value 1",
+        "setoption name ArenaMB value 16",
+        "isready",
+        "ucinewgame",
+        "position startpos",
+        "go wtime 2500 btime 2500 winc 50 binc 50",
+        "position startpos moves e2e4 e7e5",
+        "go wtime 2400 btime 2400 winc 50 binc 50",
+        "quit",
+    ]);
+
+    let bestmoves: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("bestmove "))
+        .collect();
+    assert_eq!(bestmoves.len(), 2, "expected 2 bestmoves, got: {lines:?}");
+    for bm in bestmoves {
+        assert!(!bm.contains("0000"), "unexpected null move: {bm}");
+    }
 }

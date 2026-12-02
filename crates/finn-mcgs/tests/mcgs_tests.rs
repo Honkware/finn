@@ -599,3 +599,92 @@ fn arena_exhaustion_and_reset_do_not_panic() {
     assert!(is_new);
     assert_eq!(reused, NodeId(0));
 }
+
+#[test]
+fn mcgs_tree_reuse_preserves_subtree_across_moves() {
+    let mut search = McgsSearch::with_mb(16, McgsConfig::default());
+    let start = Position::startpos();
+    let root = search.get_or_create_root(&start).expect("root alloc");
+
+    // Bias 1. e4 strongly so its subtree is deeply expanded and visited.
+    expand_with_biased_move(&search, root, &start, Some("e2e4"), [0.45, 0.35, 0.20]);
+
+    for _ in 0..80 {
+        match search.select(root, &start, &[]) {
+            SelectOutcome::Leaf {
+                node,
+                path,
+                pos,
+                needs_expand,
+                ..
+            } => {
+                if needs_expand {
+                    expand_with_biased_move(&search, node, &pos, None, [0.40, 0.35, 0.25]);
+                }
+                search.backup_path(&path, [0.40, 0.35, 0.25], None);
+            }
+            SelectOutcome::Terminal {
+                path,
+                outcome_q,
+                bound_kind,
+                bound_ply,
+                ..
+            } => {
+                let wdl = [(1.0 + outcome_q) * 0.5, 0.0, (1.0 - outcome_q) * 0.5];
+                search.backup_path(&path, wdl, Some((bound_kind, bound_ply)));
+            }
+        }
+    }
+
+    let stability = search.root_stability(root);
+    assert!(stability.total_visits >= 80);
+    assert!(stability.best_visits > stability.second_visits);
+    assert!(!stability.is_proved);
+    assert!(search.arena_fill_ratio() < 0.75);
+
+    let e4 = Move::from_uci(&start, "e2e4").expect("e2e4 legal");
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+
+    let reused_id = search
+        .get_or_create_root(&after_e4)
+        .expect("reused e4 root");
+    let reused_node = search.arena().node(reused_id);
+    let visits_before = reused_node.visits.load(Ordering::Relaxed);
+    let edges_before = search.arena().edges(reused_node).len();
+    let linked_grandchildren_before = search
+        .arena()
+        .edges(reused_node)
+        .iter()
+        .filter(|e| !e.child_id().is_none())
+        .count();
+
+    assert!(visits_before > 0, "reused subtree must preserve visits");
+    assert!(
+        reused_node.is_expanded(),
+        "reused subtree must remain expanded without re-expanding"
+    );
+    assert!(edges_before > 0, "reused subtree must retain edges");
+    assert!(
+        linked_grandchildren_before > 0,
+        "reused subtree must retain linked child nodes"
+    );
+
+    // prepare_root below 75% occupancy must return the exact same NodeId without resetting.
+    let prepared_id = search.prepare_root(&after_e4);
+    assert_eq!(prepared_id, reused_id);
+    assert_eq!(
+        search.arena().node(prepared_id).visits.load(Ordering::Relaxed),
+        visits_before
+    );
+
+    // Once occupancy crosses 75%, prepare_root resets the arena cleanly.
+    let mut tight = McgsSearch::new(GraphArena::with_capacities(4, 32), McgsConfig::default());
+    let _r0 = tight.arena().get_or_create_node(10).expect("slot 0");
+    let _r1 = tight.arena().get_or_create_node(20).expect("slot 1");
+    let _r2 = tight.arena().get_or_create_node(30).expect("slot 2");
+    assert!(tight.arena_fill_ratio() >= 0.75);
+    let fresh = tight.prepare_root(&after_e4);
+    assert_eq!(fresh, NodeId(0));
+    assert_eq!(tight.arena().node_count(), 1);
+}

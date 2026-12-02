@@ -70,6 +70,18 @@ pub struct RootChoice {
     pub bound_ply: i16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RootStability {
+    pub best_visits: u32,
+    pub second_visits: u32,
+    pub total_visits: u32,
+    pub best_q: f32,
+    pub second_q: f32,
+    pub is_proved: bool,
+}
+
+const ARENA_RESET_FILL_RATIO: f32 = 0.75;
+
 pub struct McgsSearch {
     arena: GraphArena,
     config: McgsConfig,
@@ -112,8 +124,31 @@ impl McgsSearch {
     }
 
     #[inline]
+    pub fn arena_fill_ratio(&self) -> f32 {
+        self.arena.arena_fill_ratio()
+    }
+
+    /// Reuses an existing Zobrist-transposed root node (preserving visits, WDL, clamps,
+    /// and children) or allocates a fresh node if absent.
+    #[inline]
     pub fn get_or_create_root(&self, root_pos: &Position) -> Option<NodeId> {
         self.arena.get_or_create_node(root_pos.hash).map(|(id, _)| id)
+    }
+
+    /// Reuses the existing DAG subtree for `root_pos` while arena occupancy is below 75%,
+    /// resetting the arena only once occupancy crosses the threshold or allocation fails.
+    pub fn prepare_root(&mut self, root_pos: &Position) -> NodeId {
+        if self.arena_fill_ratio() >= ARENA_RESET_FILL_RATIO {
+            self.reset();
+        }
+        match self.get_or_create_root(root_pos) {
+            Some(id) => id,
+            None => {
+                self.reset();
+                self.get_or_create_root(root_pos)
+                    .expect("fresh MCGS arena must allocate root node")
+            }
+        }
     }
 
     /// Descends from `root` applying virtual losses and path-local GHI/repetition checks.
@@ -1038,6 +1073,69 @@ impl McgsSearch {
             bound_kind: best.bound_kind,
             bound_ply: best.bound_ply,
         })
+    }
+
+    /// Summarizes visit separation, Q gap, and proof status at `root` for time control.
+    pub fn root_stability(&self, root: NodeId) -> RootStability {
+        let root_node = self.arena.node(root);
+        let root_proved = root_node.bound_kind().is_proved();
+        let edges = self.arena.edges(root_node);
+        if edges.is_empty() {
+            return RootStability {
+                is_proved: root_proved,
+                ..RootStability::default()
+            };
+        }
+
+        let best = self.select_best_move(root);
+        let best_mv = best.map(|c| c.mv);
+        let best_visits = best.map_or(0, |c| c.visits);
+        let best_q = best.map_or(0.0, |c| c.q);
+        let is_proved = root_proved || best.is_some_and(|c| c.bound_kind.is_proved());
+
+        let mut total_visits = 0u32;
+        let mut second_visits = 0u32;
+        let mut second_q = -1.0f32;
+        let mut has_second = false;
+
+        for edge in edges {
+            let ev = edge.visits.load(Ordering::Relaxed);
+            total_visits = total_visits.saturating_add(ev);
+            if Some(edge.mv) == best_mv {
+                continue;
+            }
+            let cid = edge.child_id();
+            let child_opt = if cid.is_none() {
+                None
+            } else {
+                Some(self.arena.node(cid))
+            };
+            let q = if ev > 0 {
+                self.edge_effective_q(edge, child_opt)
+            } else if let Some(child) = child_opt
+                && (child.visits.load(Ordering::Relaxed) > 0
+                    || child.bound_kind() != BoundKind::None)
+            {
+                -child.effective_q(self.config.minimax_blend_visits)
+            } else {
+                -1.0
+            };
+
+            if !has_second || ev > second_visits || (ev == second_visits && q > second_q) {
+                second_visits = ev;
+                second_q = q;
+                has_second = true;
+            }
+        }
+
+        RootStability {
+            best_visits,
+            second_visits,
+            total_visits,
+            best_q,
+            second_q: if has_second { second_q } else { -1.0 },
+            is_proved,
+        }
     }
 
     /// Cycle-safe principal variation extraction through the DAG.
