@@ -131,11 +131,16 @@ pub fn mate_plies_to_moves(bound_ply: i16, is_win: bool) -> i32 {
 pub fn clamp_bounds_from_probe(probe: &TacticalProbe) -> (i16, i16) {
     let q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
     let center_bp = (q * BP_SCALE).round().clamp(-10_000.0, 10_000.0) as i32;
-    // Allow a small margin for NNUE vs neural horizon differences while preserving tactical refutations.
-    let margin_bp = if probe.score_cp.abs() >= 500 {
+    // Keep decisive tactical swings and deep AB probes tightly clamped while giving shallow
+    // verification probes enough room for the GPU transformer's positional judgment.
+    let margin_bp = if probe.score_cp.abs() >= 400 {
         500
+    } else if probe.depth >= 10 {
+        650
+    } else if probe.depth >= 7 {
+        950
     } else {
-        800
+        1_350
     };
     match probe.bound {
         ProbeBound::Exact => (
