@@ -133,6 +133,20 @@ impl CudaBackend {
             return Err("cuda backend requires at least 1 GPU".to_string());
         }
         let spec = weights.spec;
+        if spec.n_prelude as usize > crate::weights::FINN_MAX_PRELUDE
+            || spec.n_loop_layers as usize > crate::weights::FINN_MAX_LOOP
+            || spec.n_coda as usize > crate::weights::FINN_MAX_CODA
+        {
+            return Err(format!(
+                "layer counts exceed CUDA limits: prelude={} (max {}), loop={} (max {}), coda={} (max {})",
+                spec.n_prelude,
+                crate::weights::FINN_MAX_PRELUDE,
+                spec.n_loop_layers,
+                crate::weights::FINN_MAX_LOOP,
+                spec.n_coda,
+                crate::weights::FINN_MAX_CODA,
+            ));
+        }
         let cfg = FinnCudaConfig {
             d_model: spec.d_model,
             n_heads: spec.n_heads,
@@ -148,11 +162,14 @@ impl CudaBackend {
             ring_slots: 4096,
             num_gpus: num_gpus as u32,
         };
-        let raw = weights.raw_bytes();
+        let slab = crate::weights::pack_weights_f16_slab(weights);
+        let slab_bytes = slab.len() * std::mem::size_of::<u16>();
         let mut handle: *mut FinnCudaHandle = ptr::null_mut();
-        // SAFETY: `cfg` and `raw` stay valid for the duration of `finn_cuda_init`,
-        // which copies weights to device memory before returning.
-        let rc = unsafe { finn_cuda_init(&cfg, raw.as_ptr(), raw.len(), &mut handle) };
+        // SAFETY: `cfg` and `slab` stay valid for the duration of `finn_cuda_init`,
+        // which copies the little-endian IEEE FP16 slab to device memory before returning.
+        let rc = unsafe {
+            finn_cuda_init(&cfg, slab.as_ptr().cast::<u8>(), slab_bytes, &mut handle)
+        };
         if rc != 0 || handle.is_null() {
             return Err(format!("finn_cuda_init failed with code {rc}"));
         }

@@ -271,10 +271,18 @@ def _iter_pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
     return fields
 
 
-def _decode_lc0_layer(buf: bytes) -> list[float]:
+LC0_ENC_UNKNOWN = 0
+LC0_ENC_LINEAR16 = 1
+LC0_ENC_FLOAT16 = 2
+LC0_ENC_BFLOAT16 = 3
+
+
+def decode_lc0_layer(buf: bytes, default_encoding: int = LC0_ENC_LINEAR16) -> list[float]:
+    """Decode a pblczero Weights.Layer message (LINEAR16, FLOAT16, or BFLOAT16)."""
     min_val = 0.0
     max_val = 0.0
     raw = b""
+    encoding = LC0_ENC_UNKNOWN
     for fnum, wtype, val in _iter_pb_fields(buf):
         if fnum == 1 and wtype == 5 and isinstance(val, bytes):
             min_val = struct.unpack("<f", val)[0]
@@ -282,12 +290,251 @@ def _decode_lc0_layer(buf: bytes) -> list[float]:
             max_val = struct.unpack("<f", val)[0]
         elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
             raw = val
+        elif fnum == 4 and wtype == 0 and isinstance(val, int):
+            encoding = val
     if not raw or len(raw) % 2 != 0:
         return []
+    eff_enc = encoding if encoding != LC0_ENC_UNKNOWN else default_encoding
     count = len(raw) // 2
+    if eff_enc == LC0_ENC_FLOAT16:
+        return list(struct.unpack(f"<{count}e", raw))
+    if eff_enc == LC0_ENC_BFLOAT16:
+        u16s = struct.unpack(f"<{count}H", raw)
+        return [struct.unpack("<f", struct.pack("<I", u << 16))[0] for u in u16s]
     q_vals = struct.unpack(f"<{count}H", raw)
     span = (max_val - min_val) / 65535.0
     return [min_val + q * span for q in q_vals]
+
+
+def _extract_lc0_real_weights(
+    weights_buf: bytes, default_encoding: int
+) -> tuple[dict[str, tuple[tuple[int, ...], list[float]]], dict[str, int]]:
+    """Extract official pblczero.Weights (Net field 10) into canonical FINNWT01 names."""
+    tensors: dict[str, tuple[tuple[int, ...], list[float]]] = {}
+    encoder_blobs: list[bytes] = []
+    headcount = 0
+    ip_emb_w: list[float] = []
+    ip_emb_b: list[float] = []
+    smolgen_w_vals: list[float] = []
+    val_head_vals: list[float] = []
+    pol_from_vals: list[float] = []
+    pol_to_vals: list[float] = []
+
+    for fnum, wtype, val in _iter_pb_fields(weights_buf):
+        if fnum == 28 and wtype == 0 and isinstance(val, int):
+            headcount = val
+            continue
+        if wtype != 2 or not isinstance(val, bytes):
+            continue
+        if fnum == 25:
+            ip_emb_w = decode_lc0_layer(val, default_encoding)
+        elif fnum == 26:
+            ip_emb_b = decode_lc0_layer(val, default_encoding)
+        elif fnum == 27:
+            encoder_blobs.append(val)
+        elif fnum == 35:
+            smolgen_w_vals = decode_lc0_layer(val, default_encoding)
+        elif fnum == 29 and not val_head_vals:
+            val_head_vals = decode_lc0_layer(val, default_encoding)
+        elif fnum == 17 and not pol_from_vals:
+            pol_from_vals = decode_lc0_layer(val, default_encoding)
+        elif fnum == 19 and not pol_to_vals:
+            pol_to_vals = decode_lc0_layer(val, default_encoding)
+        elif fnum == 44:
+            # ValueHeads: field 1 = winner ValueHead (field 1 = ip_val_w).
+            for vf, vw, vv in _iter_pb_fields(val):
+                if vf == 1 and vw == 2 and isinstance(vv, bytes):
+                    for hf, hw, hv in _iter_pb_fields(vv):
+                        if hf == 1 and hw == 2 and isinstance(hv, bytes):
+                            decoded = decode_lc0_layer(hv, default_encoding)
+                            if decoded:
+                                val_head_vals = decoded
+        elif fnum == 45:
+            # PolicyHeads: field 3 = vanilla PolicyHead (3=ip2_pol_w/from, 5=ip3_pol_w/to).
+            for pf, pw, pv in _iter_pb_fields(val):
+                if pf == 3 and pw == 2 and isinstance(pv, bytes):
+                    for hf, hw, hv in _iter_pb_fields(pv):
+                        if hw != 2 or not isinstance(hv, bytes):
+                            continue
+                        if hf == 3:
+                            decoded = decode_lc0_layer(hv, default_encoding)
+                            if decoded:
+                                pol_from_vals = decoded
+                        elif hf == 5:
+                            decoded = decode_lc0_layer(hv, default_encoding)
+                            if decoded:
+                                pol_to_vals = decoded
+
+    d_model = 256
+    if ip_emb_b:
+        d_model = len(ip_emb_b)
+    elif ip_emb_w and len(ip_emb_w) % 112 == 0:
+        d_model = len(ip_emb_w) // 112
+    elif encoder_blobs:
+        for fnum, wtype, sub in _iter_pb_fields(encoder_blobs[0]):
+            if fnum == 2 and wtype == 2 and isinstance(sub, bytes):
+                ln1 = decode_lc0_layer(sub, default_encoding)
+                if ln1:
+                    d_model = len(ln1)
+                    break
+
+    if ip_emb_w:
+        if len(ip_emb_w) % d_model == 0:
+            tensors["input_embed"] = ((len(ip_emb_w) // d_model, d_model), ip_emb_w)
+        else:
+            tensors["input_embed"] = ((len(ip_emb_w),), ip_emb_w)
+
+    smolgen_gen_sz = 256
+    if smolgen_w_vals:
+        if len(smolgen_w_vals) % 4096 == 0:
+            smolgen_gen_sz = len(smolgen_w_vals) // 4096
+            tensors["smol_weight_gen"] = ((smolgen_gen_sz, 4096), smolgen_w_vals)
+        else:
+            tensors["smol_weight_gen"] = ((len(smolgen_w_vals),), smolgen_w_vals)
+
+    if val_head_vals:
+        v_shape = (
+            (len(val_head_vals) // d_model, d_model)
+            if len(val_head_vals) % d_model == 0
+            else (len(val_head_vals),)
+        )
+        tensors["value_head_w"] = (v_shape, val_head_vals)
+    if pol_from_vals:
+        pf_shape = (
+            (len(pol_from_vals) // d_model, d_model)
+            if len(pol_from_vals) % d_model == 0
+            else (len(pol_from_vals),)
+        )
+        tensors["policy_from_w"] = (pf_shape, pol_from_vals)
+    if pol_to_vals:
+        pt_shape = (
+            (len(pol_to_vals) // d_model, d_model)
+            if len(pol_to_vals) % d_model == 0
+            else (len(pol_to_vals),)
+        )
+        tensors["policy_to_w"] = (pt_shape, pol_to_vals)
+
+    d_ff = d_model * 2
+    smolgen_hidden = 256
+    for idx, enc_buf in enumerate(encoder_blobs):
+        q_vals: list[float] = []
+        k_vals: list[float] = []
+        v_vals: list[float] = []
+        for fnum, wtype, sub in _iter_pb_fields(enc_buf):
+            if wtype != 2 or not isinstance(sub, bytes):
+                continue
+            if fnum == 1:
+                for mf, mw, mv in _iter_pb_fields(sub):
+                    if mw != 2 or not isinstance(mv, bytes):
+                        continue
+                    if mf == 1:
+                        q_vals = decode_lc0_layer(mv, default_encoding)
+                    elif mf == 3:
+                        k_vals = decode_lc0_layer(mv, default_encoding)
+                    elif mf == 5:
+                        v_vals = decode_lc0_layer(mv, default_encoding)
+                    elif mf == 7:
+                        out_vals = decode_lc0_layer(mv, default_encoding)
+                        if out_vals:
+                            shape = (
+                                (d_model, len(out_vals) // d_model)
+                                if len(out_vals) % d_model == 0
+                                else (len(out_vals),)
+                            )
+                            tensors[f"loop.{idx}.out_w"] = (shape, out_vals)
+                    elif mf == 9:
+                        for sf, sw, sv in _iter_pb_fields(mv):
+                            if sw != 2 or not isinstance(sv, bytes):
+                                continue
+                            if sf == 1:
+                                vals = decode_lc0_layer(sv, default_encoding)
+                                if vals:
+                                    shape = (
+                                        (d_model, len(vals) // d_model)
+                                        if len(vals) % d_model == 0
+                                        else (len(vals),)
+                                    )
+                                    tensors[f"loop.{idx}.smol_compress"] = (shape, vals)
+                            elif sf == 2:
+                                vals = decode_lc0_layer(sv, default_encoding)
+                                if vals:
+                                    if len(vals) % (64 * 32) == 0:
+                                        smolgen_hidden = len(vals) // (64 * 32)
+                                        shape = (smolgen_hidden, 64 * 32)
+                                    else:
+                                        shape = (len(vals),)
+                                    tensors[f"loop.{idx}.smol_fc1"] = (shape, vals)
+                            elif sf == 6:
+                                vals = decode_lc0_layer(sv, default_encoding)
+                                if vals:
+                                    shape = (
+                                        (len(vals) // smolgen_hidden, smolgen_hidden)
+                                        if smolgen_hidden > 0 and len(vals) % smolgen_hidden == 0
+                                        else (len(vals),)
+                                    )
+                                    tensors[f"loop.{idx}.smol_fc2"] = (shape, vals)
+            elif fnum == 2:
+                vals = decode_lc0_layer(sub, default_encoding)
+                if vals:
+                    tensors[f"loop.{idx}.ln1_gamma"] = ((len(vals),), vals)
+            elif fnum == 4:
+                for ff, fw, fv in _iter_pb_fields(sub):
+                    if fw != 2 or not isinstance(fv, bytes):
+                        continue
+                    if ff == 1:
+                        vals = decode_lc0_layer(fv, default_encoding)
+                        if vals:
+                            if len(vals) % d_model == 0:
+                                d_ff = len(vals) // d_model
+                                shape = (d_ff, d_model)
+                            else:
+                                shape = (len(vals),)
+                            tensors[f"loop.{idx}.ffn_gate"] = (shape, vals)
+                            tensors[f"loop.{idx}.ffn_up"] = (shape, list(vals))
+                    elif ff == 3:
+                        vals = decode_lc0_layer(fv, default_encoding)
+                        if vals:
+                            shape = (
+                                (d_model, len(vals) // d_model)
+                                if len(vals) % d_model == 0
+                                else (len(vals),)
+                            )
+                            tensors[f"loop.{idx}.ffn_down"] = (shape, vals)
+            elif fnum == 5:
+                vals = decode_lc0_layer(sub, default_encoding)
+                if vals:
+                    tensors[f"loop.{idx}.ln2_gamma"] = ((len(vals),), vals)
+
+        if q_vals and k_vals and v_vals and len(q_vals) == len(k_vals) == len(v_vals):
+            qkv_vals = q_vals + k_vals + v_vals
+            shape = (
+                (len(qkv_vals) // d_model, d_model)
+                if len(qkv_vals) % d_model == 0
+                else (len(qkv_vals),)
+            )
+            tensors[f"loop.{idx}.qkv_w"] = (shape, qkv_vals)
+        else:
+            for tag, vals in (("q_w", q_vals), ("k_w", k_vals), ("v_w", v_vals)):
+                if vals:
+                    shape = (
+                        (d_model, len(vals) // d_model)
+                        if len(vals) % d_model == 0
+                        else (len(vals),)
+                    )
+                    tensors[f"loop.{idx}.mha.{tag}"] = (shape, vals)
+
+    inferred = {
+        "d_model": d_model,
+        "n_heads": headcount if headcount > 0 else max(1, d_model // 32),
+        "d_ff": d_ff,
+        "n_prelude": 0,
+        "n_loop_layers": len(encoder_blobs),
+        "n_coda": 0,
+        "smolgen_hidden": smolgen_hidden,
+        "smolgen_gen_sz": smolgen_gen_sz,
+        "n_encoders": len(encoder_blobs),
+    }
+    return tensors, inferred
 
 
 def load_lc0_protobuf(path: Path) -> tuple[dict[str, tuple[tuple[int, ...], list[float]]], dict[str, int]]:
@@ -295,13 +542,25 @@ def load_lc0_protobuf(path: Path) -> tuple[dict[str, tuple[tuple[int, ...], list
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
 
-    weights_buf = b""
+    default_encoding = LC0_ENC_LINEAR16
+    real_weights_buf = b""
+    legacy_weights_buf = b""
     for fnum, wtype, val in _iter_pb_fields(data):
-        if fnum == 3 and wtype == 2 and isinstance(val, bytes):
-            weights_buf = val
-            break
+        if fnum == 4 and wtype == 2 and isinstance(val, bytes):
+            for ff, fw, fv in _iter_pb_fields(val):
+                if ff == 1 and fw == 0 and isinstance(fv, int) and fv != 0:
+                    default_encoding = fv
+        elif fnum == 10 and wtype == 2 and isinstance(val, bytes):
+            real_weights_buf = val
+        elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
+            legacy_weights_buf = val
+
+    if real_weights_buf:
+        return _extract_lc0_real_weights(real_weights_buf, default_encoding)
+
+    weights_buf = legacy_weights_buf
     if not weights_buf:
-        raise ValueError(f"{path}: missing Lc0 Weights message (field 3)")
+        raise ValueError(f"{path}: missing Lc0 Weights message (field 10 or legacy field 3)")
 
     tensors: dict[str, tuple[tuple[int, ...], list[float]]] = {}
     encoder_blobs: list[bytes] = []
@@ -323,9 +582,9 @@ def load_lc0_protobuf(path: Path) -> tuple[dict[str, tuple[tuple[int, ...], list
         if fnum == 105:
             encoder_blobs.append(val)
         elif fnum == 112:
-            smolgen_w_vals = _decode_lc0_layer(val)
+            smolgen_w_vals = decode_lc0_layer(val, default_encoding)
         elif fnum in top_map:
-            decoded = _decode_lc0_layer(val)
+            decoded = decode_lc0_layer(val, default_encoding)
             if decoded:
                 tensors[top_map[fnum]] = ((len(decoded),), decoded)
 
@@ -352,21 +611,24 @@ def load_lc0_protobuf(path: Path) -> tuple[dict[str, tuple[tuple[int, ...], list
             if wtype != 2 or not isinstance(sub, bytes):
                 continue
             if fnum == 1:
-                # MHA submessage: 1=q_w, 3=k_w, 5=v_w, 7=dense_w, 9=smolgen.
                 mha_names = {1: "q_w", 3: "k_w", 5: "v_w", 7: "out_w"}
                 for mf, mw, mv in _iter_pb_fields(sub):
                     if mw != 2 or not isinstance(mv, bytes):
                         continue
                     if mf in mha_names:
-                        vals = _decode_lc0_layer(mv)
+                        vals = decode_lc0_layer(mv, default_encoding)
                         if vals:
-                            shape = (d_model, len(vals) // d_model) if len(vals) % d_model == 0 else (len(vals),)
+                            shape = (
+                                (d_model, len(vals) // d_model)
+                                if len(vals) % d_model == 0
+                                else (len(vals),)
+                            )
                             tensors[f"encoder.{idx}.mha.{mha_names[mf]}"] = (shape, vals)
                     elif mf == 9:
-                        sm_names = {1: "compress", 2: "dense1_w", 4: "dense2_w"}
+                        sm_names = {1: "compress", 2: "dense1_w", 4: "dense2_w", 6: "dense2_w"}
                         for sf, sw, sv in _iter_pb_fields(mv):
                             if sw == 2 and isinstance(sv, bytes) and sf in sm_names:
-                                vals = _decode_lc0_layer(sv)
+                                vals = decode_lc0_layer(sv, default_encoding)
                                 if vals:
                                     if sf == 2 and len(vals) % (64 * 32) == 0:
                                         smolgen_hidden = len(vals) // (64 * 32)
@@ -377,11 +639,10 @@ def load_lc0_protobuf(path: Path) -> tuple[dict[str, tuple[tuple[int, ...], list
                                         shape = (len(vals),)
                                     tensors[f"encoder.{idx}.smolgen.{sm_names[sf]}"] = (shape, vals)
             elif fnum == 2:
-                # FFN submessage: 1=dense1_w, 3=dense2_w.
                 ffn_names = {1: "dense1_w", 3: "dense2_w"}
                 for ff, fw, fv in _iter_pb_fields(sub):
                     if fw == 2 and isinstance(fv, bytes) and ff in ffn_names:
-                        vals = _decode_lc0_layer(fv)
+                        vals = decode_lc0_layer(fv, default_encoding)
                         if vals:
                             if ff == 1 and len(vals) % d_model == 0:
                                 d_ff = len(vals) // d_model

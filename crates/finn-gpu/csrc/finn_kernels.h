@@ -7,8 +7,12 @@
 #define FINN_INPUT_PLANES 112
 #define FINN_BOARD_SQUARES 64
 #define FINN_POLICY_SIZE 1858
+#define FINN_POLICY_DIM 64
 #define FINN_NUM_BUCKETS 5
 #define FINN_MAX_GPUS 8
+#define FINN_MAX_PRELUDE 4
+#define FINN_MAX_LOOP 24
+#define FINN_MAX_CODA 4
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +44,59 @@ typedef struct FinnCudaConfig {
 } FinnCudaConfig;
 
 typedef struct FinnCudaHandle FinnCudaHandle;
+
+/* Packs 1,858 canonical White-perspective Lc0 policy moves into uint16:
+ * bits 0..6 = from_sq, bits 6..12 = to_sq, bits 12..14 = promo (0=none, 1=N, 2=B, 3=R).
+ * Order matches crates/finn-core/src/encode.rs (1,456 queen slides + 336 knight hops + 66 underpromotions).
+ */
+static inline void finn_fill_policy_move_table(uint16_t* out) {
+    static const int kQueenDirs[8][2] = {
+        {0, 1}, {1, 1}, {1, 0}, {1, -1},
+        {0, -1}, {-1, -1}, {-1, 0}, {-1, 1},
+    };
+    static const int kKnightDirs[8][2] = {
+        {1, 2}, {2, 1}, {2, -1}, {1, -2},
+        {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2},
+    };
+    int next = 0;
+    for (int from_i = 0; from_i < FINN_BOARD_SQUARES; ++from_i) {
+        const int f0 = from_i & 7;
+        const int r0 = from_i >> 3;
+        for (int d = 0; d < 8; ++d) {
+            int f = f0 + kQueenDirs[d][0];
+            int r = r0 + kQueenDirs[d][1];
+            while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+                const int to_i = r * 8 + f;
+                out[next++] = (uint16_t)((from_i & 63) | ((to_i & 63) << 6));
+                f += kQueenDirs[d][0];
+                r += kQueenDirs[d][1];
+            }
+        }
+        for (int d = 0; d < 8; ++d) {
+            const int f = f0 + kKnightDirs[d][0];
+            const int r = r0 + kKnightDirs[d][1];
+            if (f >= 0 && f < 8 && r >= 0 && r < 8) {
+                const int to_i = r * 8 + f;
+                out[next++] = (uint16_t)((from_i & 63) | ((to_i & 63) << 6));
+            }
+        }
+    }
+    for (int file = 0; file < 8; ++file) {
+        const int from_i = 6 * 8 + file;
+        for (int df = -1; df <= 1; ++df) {
+            const int tf = file + df;
+            if (tf < 0 || tf >= 8) {
+                continue;
+            }
+            const int to_i = 7 * 8 + tf;
+            for (int promo = 1; promo <= 3; ++promo) {
+                out[next++] = (uint16_t)(
+                    (from_i & 63) | ((to_i & 63) << 6) | ((promo & 3) << 12)
+                );
+            }
+        }
+    }
+}
 
 int finn_cuda_device_count(int* out_count);
 
@@ -115,13 +172,17 @@ struct FinnLayerWeights {
 struct FinnDeviceWeights {
     const __half* input_embed;
     const __half* pos_embed;
+    const __half* loop_step_embed;
     const __half* smol_weight_gen;
+    const __half* final_ln_gamma;
     const __half* value_head_w;
+    const __half* value_head_b;
     const __half* policy_from_w;
     const __half* policy_to_w;
-    FinnLayerWeights prelude;
-    FinnLayerWeights loop_core;
-    FinnLayerWeights coda;
+    const __half* policy_promo_w;
+    FinnLayerWeights prelude[FINN_MAX_PRELUDE];
+    FinnLayerWeights loop_layers[FINN_MAX_LOOP];
+    FinnLayerWeights coda[FINN_MAX_CODA];
 };
 
 struct FinnGpuArena {
@@ -133,7 +194,12 @@ struct FinnGpuArena {
     __half* d_attn_out;
     __half* d_ffn_buf;
     __half* d_ffn_up;
+    __half* d_smol_comp;
+    __half* d_smol_mid;
+    __half* d_smol_gen;
     float* d_smolgen_bias;
+    __half* d_pol_from;
+    __half* d_pol_to;
     __half* d_ring_cache;
     FinnEvalOut* d_evals;
     float* d_policy;
@@ -141,12 +207,18 @@ struct FinnGpuArena {
     uint32_t ring_slots;
 };
 
-void finn_launch_smolgen_bias(
+cudaError_t finn_init_policy_table();
+
+cublasStatus_t finn_launch_smolgen_bias(
+    cublasHandle_t cublas,
     const __half* hidden,
     const __half* w_compress,
     const __half* w_fc1,
     const __half* w_fc2,
     const __half* w_gen,
+    __half* d_smol_comp,
+    __half* d_smol_mid,
+    __half* d_smol_gen,
     float* out_bias,
     int batch,
     int d_model,

@@ -30,105 +30,70 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
-// One block computes the [n_heads, 64, 64] dynamic attention bias for one board.
-__global__ void finn_smolgen_bias_kernel(
-    const __half* __restrict__ hidden,
-    const __half* __restrict__ w_compress,
-    const __half* __restrict__ w_fc1,
-    const __half* __restrict__ w_fc2,
-    const __half* __restrict__ w_gen,
-    float* __restrict__ out_bias,
-    int d_model,
-    int n_heads,
-    int smol_hidden,
-    int smol_gen
+// In-place per-board LayerNorm (eps=1e-5) + SiLU on [batch, smol_hidden].
+__global__ void finn_smol_ln_silu_kernel(
+    __half* __restrict__ data,
+    int smol_hidden
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const int nthreads = blockDim.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
 
-    const int hidden_dim = smol_hidden < kMaxSmolHidden ? smol_hidden : kMaxSmolHidden;
-    const int gen_dim = smol_gen < kMaxSmolGen ? smol_gen : kMaxSmolGen;
-    const int comp_len = kBoardSquares * kSmolCompressDim;
+    __half* row = data + static_cast<size_t>(b) * smol_hidden;
 
-    __shared__ float s_comp[kBoardSquares * kSmolCompressDim];
-    __shared__ float s_mid[kMaxSmolHidden];
-    __shared__ float s_gen[kMaxSmolGen];
-    __shared__ float s_mean_var[2];
-
-    const __half* x_b = hidden + static_cast<size_t>(b) * kBoardSquares * d_model;
-
-    // 1. Compress per-square token features [64, d_model] -> [64, 32].
-    for (int idx = tid; idx < comp_len; idx += nthreads) {
-        const int sq = idx / kSmolCompressDim;
-        const int c = idx % kSmolCompressDim;
-        const __half* x_sq = x_b + sq * d_model;
-        float acc = 0.0f;
-        for (int d = 0; d < d_model; ++d) {
-            acc += __half2float(x_sq[d]) * __half2float(w_compress[d * kSmolCompressDim + c]);
-        }
-        s_comp[idx] = acc;
-    }
-    __syncthreads();
-
-    // 2. Board-level MLP: fc1 + layer normalization + SiLU.
     float local_sum = 0.0f;
     float local_sq = 0.0f;
-    for (int h = tid; h < hidden_dim; h += nthreads) {
-        float acc = 0.0f;
-        const __half* row = w_fc1 + static_cast<size_t>(h) * comp_len;
-        for (int i = 0; i < comp_len; ++i) {
-            acc += s_comp[i] * __half2float(row[i]);
-        }
-        s_mid[h] = acc;
-        local_sum += acc;
-        local_sq += acc * acc;
+    for (int h = tid; h < smol_hidden; h += blockDim.x) {
+        const float v = __half2float(row[h]);
+        local_sum += v;
+        local_sq += v * v;
     }
 
     local_sum = warp_reduce_sum(local_sum);
     local_sq = warp_reduce_sum(local_sq);
+
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    if (lane == 0) {
+        s_sum[warp] = local_sum;
+        s_sq[warp] = local_sq;
+    }
+    __syncthreads();
+
+    __shared__ float s_mean;
+    __shared__ float s_inv_std;
     if (tid == 0) {
-        s_mean_var[0] = 0.0f;
-        s_mean_var[1] = 0.0f;
-    }
-    __syncthreads();
-    if ((tid & 31) == 0) {
-        atomicAdd(&s_mean_var[0], local_sum);
-        atomicAdd(&s_mean_var[1], local_sq);
-    }
-    __syncthreads();
-
-    const float mean = s_mean_var[0] / static_cast<float>(hidden_dim);
-    const float var = fmaxf(s_mean_var[1] / static_cast<float>(hidden_dim) - mean * mean, 0.0f);
-    const float inv_std = rsqrtf(var + 1e-5f);
-    for (int h = tid; h < hidden_dim; h += nthreads) {
-        s_mid[h] = silu_f((s_mid[h] - mean) * inv_std);
-    }
-    __syncthreads();
-
-    // 3. Per-head generation projected through shared weight_gen -> [64, 64] bias.
-    for (int head = 0; head < n_heads; ++head) {
-        for (int g = tid; g < gen_dim; g += nthreads) {
-            float acc = 0.0f;
-            const __half* row =
-                w_fc2 + (static_cast<size_t>(head) * gen_dim + g) * hidden_dim;
-            for (int h = 0; h < hidden_dim; ++h) {
-                acc += s_mid[h] * __half2float(row[h]);
-            }
-            s_gen[g] = silu_f(acc);
+        float total_sum = 0.0f;
+        float total_sq = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            total_sum += s_sum[w];
+            total_sq += s_sq[w];
         }
-        __syncthreads();
+        const float inv_n = 1.0f / static_cast<float>(smol_hidden);
+        const float mean = total_sum * inv_n;
+        const float var = fmaxf(total_sq * inv_n - mean * mean, 0.0f);
+        s_mean = mean;
+        s_inv_std = rsqrtf(var + 1e-5f);
+    }
+    __syncthreads();
 
-        float* bias_bh =
-            out_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
-        for (int pair = tid; pair < kBoardSquares * kBoardSquares; pair += nthreads) {
-            float acc = 0.0f;
-            for (int g = 0; g < gen_dim; ++g) {
-                acc += s_gen[g] * __half2float(w_gen[static_cast<size_t>(g) * (kBoardSquares * kBoardSquares) + pair]);
-            }
-            bias_bh[pair] = acc;
-        }
-        __syncthreads();
+    const float mean = s_mean;
+    const float inv_std = s_inv_std;
+    for (int h = tid; h < smol_hidden; h += blockDim.x) {
+        const float norm = (__half2float(row[h]) - mean) * inv_std;
+        row[h] = __float2half(silu_f(norm));
+    }
+}
+
+__global__ void finn_silu_f16_kernel(
+    __half* __restrict__ data,
+    size_t n_elems
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n_elems) {
+        data[idx] = __float2half(silu_f(__half2float(data[idx])));
     }
 }
 
@@ -214,12 +179,16 @@ __global__ void finn_mha_64x64_kernel(
 
 }  // namespace
 
-void finn_launch_smolgen_bias(
+cublasStatus_t finn_launch_smolgen_bias(
+    cublasHandle_t cublas,
     const __half* hidden,
     const __half* w_compress,
     const __half* w_fc1,
     const __half* w_fc2,
     const __half* w_gen,
+    __half* d_smol_comp,
+    __half* d_smol_mid,
+    __half* d_smol_gen,
     float* out_bias,
     int batch,
     int d_model,
@@ -228,19 +197,122 @@ void finn_launch_smolgen_bias(
     int smolgen_gen_sz,
     cudaStream_t stream
 ) {
-    dim3 grid(batch);
-    dim3 block(256);
-    finn_smolgen_bias_kernel<<<grid, block, 0, stream>>>(
-        hidden,
-        w_compress,
-        w_fc1,
-        w_fc2,
-        w_gen,
-        out_bias,
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const int tokens = batch * kBoardSquares;
+    const int comp_len = kBoardSquares * kSmolCompressDim;
+    const int head_gen = n_heads * smolgen_gen_sz;
+    const int pair_len = kBoardSquares * kBoardSquares;
+
+    // 1. Row-major: d_smol_comp[B*64, 32] = hidden[B*64, d_model] @ w_compress[d_model, 32]
+    //    Col-major: C^T[32, B*64] = B^T[32, d_model] @ A^T[d_model, B*64]
+    cublasStatus_t st = cublasGemmEx(
+        cublas,
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        kSmolCompressDim,
+        tokens,
         d_model,
-        n_heads,
+        &alpha,
+        w_compress,
+        CUDA_R_16F,
+        kSmolCompressDim,
+        hidden,
+        CUDA_R_16F,
+        d_model,
+        &beta,
+        d_smol_comp,
+        CUDA_R_16F,
+        kSmolCompressDim,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+    }
+
+    // 2. Row-major: d_smol_mid[B, sh] = d_smol_comp[B, 2048] @ w_fc1[sh, 2048]^T
+    //    Col-major: C^T[sh, B] = (B_cm)^T[sh, 2048] @ A^T[2048, B]
+    st = cublasGemmEx(
+        cublas,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
         smolgen_hidden,
-        smolgen_gen_sz
+        batch,
+        comp_len,
+        &alpha,
+        w_fc1,
+        CUDA_R_16F,
+        comp_len,
+        d_smol_comp,
+        CUDA_R_16F,
+        comp_len,
+        &beta,
+        d_smol_mid,
+        CUDA_R_16F,
+        smolgen_hidden,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+    }
+
+    finn_smol_ln_silu_kernel<<<batch, 256, 0, stream>>>(d_smol_mid, smolgen_hidden);
+
+    // 3. Row-major: d_smol_gen[B, H*sg] = d_smol_mid[B, sh] @ w_fc2[H*sg, sh]^T
+    //    Col-major: C^T[H*sg, B] = (B_cm)^T[H*sg, sh] @ A^T[sh, B]
+    st = cublasGemmEx(
+        cublas,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        head_gen,
+        batch,
+        smolgen_hidden,
+        &alpha,
+        w_fc2,
+        CUDA_R_16F,
+        smolgen_hidden,
+        d_smol_mid,
+        CUDA_R_16F,
+        smolgen_hidden,
+        &beta,
+        d_smol_gen,
+        CUDA_R_16F,
+        head_gen,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+    }
+
+    const size_t gen_elems = static_cast<size_t>(batch) * static_cast<size_t>(head_gen);
+    const int silu_blocks = static_cast<int>((gen_elems + 255) / 256);
+    finn_silu_f16_kernel<<<silu_blocks, 256, 0, stream>>>(d_smol_gen, gen_elems);
+
+    // 4. Row-major: out_bias[B*H, 4096] (FP32) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
+    //    Col-major: C^T[4096, B*H] = B^T[4096, sg] @ A^T[sg, B*H]
+    return cublasGemmEx(
+        cublas,
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        pair_len,
+        batch * n_heads,
+        smolgen_gen_sz,
+        &alpha,
+        w_gen,
+        CUDA_R_16F,
+        pair_len,
+        d_smol_gen,
+        CUDA_R_16F,
+        smolgen_gen_sz,
+        &beta,
+        out_bias,
+        CUDA_R_32F,
+        pair_len,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
 }
 
@@ -309,6 +381,9 @@ extern "C" int finn_cuda_test_smolgen_mha(
         static_cast<size_t>(smolgen_gen_sz) * kBoardSquares * kBoardSquares;
     const size_t bias_elems =
         static_cast<size_t>(batch) * n_heads * kBoardSquares * kBoardSquares;
+    const size_t smol_comp_elems = tokens * kSmolCompressDim;
+    const size_t smol_mid_elems = static_cast<size_t>(batch) * smolgen_hidden;
+    const size_t smol_gen_elems = static_cast<size_t>(batch) * n_heads * smolgen_gen_sz;
 
     std::vector<__half> h_qkv(qkv_elems);
     std::vector<__half> h_hidden(hidden_elems);
@@ -342,8 +417,12 @@ extern "C" int finn_cuda_test_smolgen_mha(
     __half* d_w_fc1 = nullptr;
     __half* d_w_fc2 = nullptr;
     __half* d_w_gen = nullptr;
+    __half* d_smol_comp = nullptr;
+    __half* d_smol_mid = nullptr;
+    __half* d_smol_gen = nullptr;
     float* d_bias = nullptr;
     __half* d_out = nullptr;
+    cublasHandle_t cublas = nullptr;
 
     if (err == cudaSuccess) err = cudaMalloc(&d_hidden, hidden_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_qkv, qkv_elems * sizeof(__half));
@@ -351,8 +430,18 @@ extern "C" int finn_cuda_test_smolgen_mha(
     if (err == cudaSuccess) err = cudaMalloc(&d_w_fc1, fc1_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_w_fc2, fc2_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_w_gen, gen_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_smol_comp, smol_comp_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_smol_mid, smol_mid_elems * sizeof(__half));
+    if (err == cudaSuccess) err = cudaMalloc(&d_smol_gen, smol_gen_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_bias, bias_elems * sizeof(float));
     if (err == cudaSuccess) err = cudaMalloc(&d_out, hidden_elems * sizeof(__half));
+
+    if (err == cudaSuccess) {
+        if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetMathMode(cublas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS) {
+            err = cudaErrorUnknown;
+        }
+    }
 
     if (err == cudaSuccess) {
         err = cudaMemcpy(d_hidden, h_hidden.data(), hidden_elems * sizeof(__half), cudaMemcpyHostToDevice);
@@ -374,12 +463,16 @@ extern "C" int finn_cuda_test_smolgen_mha(
     }
 
     if (err == cudaSuccess) {
-        finn_launch_smolgen_bias(
+        const cublasStatus_t st = finn_launch_smolgen_bias(
+            cublas,
             d_hidden,
             d_w_compress,
             d_w_fc1,
             d_w_fc2,
             d_w_gen,
+            d_smol_comp,
+            d_smol_mid,
+            d_smol_gen,
             d_bias,
             batch,
             d_model,
@@ -388,7 +481,7 @@ extern "C" int finn_cuda_test_smolgen_mha(
             smolgen_gen_sz,
             nullptr
         );
-        err = cudaGetLastError();
+        err = st == CUBLAS_STATUS_SUCCESS ? cudaGetLastError() : cudaErrorUnknown;
     }
     if (err == cudaSuccess) {
         finn_launch_mha_64x64(
@@ -414,12 +507,16 @@ extern "C" int finn_cuda_test_smolgen_mha(
         }
     }
 
+    if (cublas) cublasDestroy(cublas);
     cudaFree(d_hidden);
     cudaFree(d_qkv);
     cudaFree(d_w_compress);
     cudaFree(d_w_fc1);
     cudaFree(d_w_fc2);
     cudaFree(d_w_gen);
+    cudaFree(d_smol_comp);
+    cudaFree(d_smol_mid);
+    cudaFree(d_smol_gen);
     cudaFree(d_bias);
     cudaFree(d_out);
 

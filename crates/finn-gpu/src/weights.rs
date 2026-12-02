@@ -464,3 +464,478 @@ pub fn load_finn_weights(path: impl AsRef<Path>) -> Result<FinnWeights, String> 
         fs::read(path.as_ref()).map_err(|e| format!("read {}: {e}", path.as_ref().display()))?;
     parse_finn_weights(bytes)
 }
+
+pub const FINN_MAX_PRELUDE: usize = 4;
+pub const FINN_MAX_LOOP: usize = 24;
+pub const FINN_MAX_CODA: usize = 4;
+
+const F16_ONE_BITS: u16 = 0x3c00;
+
+/// Converts IEEE-754 binary32 to binary16 using round-to-nearest-even,
+/// clamping finite overflows to +/-65504.0 so weight packing never injects Inf.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        return if mant != 0 {
+            sign | 0x7e00
+        } else {
+            sign | 0x7c00
+        };
+    }
+
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 31 {
+        return sign | 0x7bff;
+    }
+    if unbiased <= 0 {
+        if unbiased < -10 {
+            return sign;
+        }
+        let m = 0x0080_0000u32 | mant;
+        let shift = (14 - unbiased) as u32;
+        let half = 1u32 << (shift - 1);
+        let dropped = m & ((1u32 << shift) - 1);
+        let mut sub = m >> shift;
+        if dropped > half || (dropped == half && (sub & 1) != 0) {
+            sub += 1;
+        }
+        return sign | (sub as u16);
+    }
+
+    let mut h = ((unbiased as u32) << 10) | (mant >> 13);
+    let dropped = mant & 0x1fff;
+    if dropped > 0x1000 || (dropped == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    if h >= 0x7c00 {
+        return sign | 0x7bff;
+    }
+    sign | (h as u16)
+}
+
+/// Builds the canonical 1,858-entry White-perspective Lc0 policy move table
+/// matching `crates/finn-core/src/encode.rs` and `finn_fill_policy_move_table`
+/// in `csrc/finn_kernels.h`.
+/// Entry layout: bits `0..6` = `from_sq`, `6..12` = `to_sq`, `12..14` = `promo` (0=none, 1=N, 2=B, 3=R).
+pub fn build_policy_move_table() -> [u16; crate::POLICY_SIZE] {
+    let queen_dirs: [(i32, i32); 8] = [
+        (0, 1),
+        (1, 1),
+        (1, 0),
+        (1, -1),
+        (0, -1),
+        (-1, -1),
+        (-1, 0),
+        (-1, 1),
+    ];
+    let knight_dirs: [(i32, i32); 8] = [
+        (1, 2),
+        (2, 1),
+        (2, -1),
+        (1, -2),
+        (-1, -2),
+        (-2, -1),
+        (-2, 1),
+        (-1, 2),
+    ];
+
+    let mut table = [0u16; crate::POLICY_SIZE];
+    let mut next = 0usize;
+
+    for from_i in 0..crate::BOARD_SQUARES {
+        let f0 = (from_i & 7) as i32;
+        let r0 = (from_i >> 3) as i32;
+        for &(df, dr) in &queen_dirs {
+            let mut f = f0 + df;
+            let mut r = r0 + dr;
+            while (0..8).contains(&f) && (0..8).contains(&r) {
+                let to_i = (r * 8 + f) as u16;
+                table[next] = (from_i as u16 & 63) | ((to_i & 63) << 6);
+                next += 1;
+                f += df;
+                r += dr;
+            }
+        }
+        for &(df, dr) in &knight_dirs {
+            let f = f0 + df;
+            let r = r0 + dr;
+            if (0..8).contains(&f) && (0..8).contains(&r) {
+                let to_i = (r * 8 + f) as u16;
+                table[next] = (from_i as u16 & 63) | ((to_i & 63) << 6);
+                next += 1;
+            }
+        }
+    }
+    debug_assert_eq!(next, 1792);
+
+    for file in 0..8i32 {
+        let from_i = (6 * 8 + file) as u16;
+        for df in [-1i32, 0, 1] {
+            let tf = file + df;
+            if !(0..8).contains(&tf) {
+                continue;
+            }
+            let to_i = (7 * 8 + tf) as u16;
+            for promo in 1u16..=3 {
+                table[next] = (from_i & 63) | ((to_i & 63) << 6) | ((promo & 3) << 12);
+                next += 1;
+            }
+        }
+    }
+    debug_assert_eq!(next, crate::POLICY_SIZE);
+    table
+}
+
+pub const FINN_POLICY_DIM: usize = 64;
+
+/// Exact FP16 element count of the flat GPU weight slab matching
+/// `compute_weight_slab_elems` in `csrc/graph_runner.cu`.
+pub fn compute_weight_slab_elems(spec: &FinnModelSpec) -> usize {
+    let d = spec.d_model as usize;
+    let h = spec.n_heads as usize;
+    let ff = spec.d_ff as usize;
+    let sh = spec.smolgen_hidden as usize;
+    let sg = spec.smolgen_gen_sz as usize;
+    let k_steps = (spec.k_tier1.max(spec.k_tier2) as usize).max(1);
+    let total_layers =
+        spec.n_prelude as usize + spec.n_loop_layers as usize + spec.n_coda as usize;
+    let per_layer = d
+        + (3 * d * d)
+        + (d * d)
+        + (d * 32)
+        + (sh * crate::BOARD_SQUARES * 32)
+        + (h * sg * sh)
+        + d
+        + (ff * d)
+        + (ff * d)
+        + (d * ff);
+    let shared = (crate::INPUT_PLANES * d)
+        + (crate::BOARD_SQUARES * d)
+        + (k_steps * d)
+        + (sg * crate::BOARD_SQUARES * crate::BOARD_SQUARES)
+        + d
+        + (5 * d)
+        + 5
+        + (FINN_POLICY_DIM * d)
+        + (FINN_POLICY_DIM * d)
+        + (3 * FINN_POLICY_DIM);
+    shared + total_layers * per_layer
+}
+
+fn decode_tensor_f16(weights: &FinnWeights, name: &str) -> Option<(Vec<u32>, Vec<u16>)> {
+    let (desc, data) = weights.tensor(name)?;
+    let out = match desc.dtype {
+        TensorDtype::F16 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect(),
+        TensorDtype::F32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32_to_f16(f32::from_le_bytes(c)))
+            .collect(),
+        TensorDtype::I8 => {
+            let scale_name = format!("{name}.scale");
+            let scales: Vec<f32> = weights
+                .tensor(&scale_name)
+                .filter(|(sd, _)| sd.dtype == TensorDtype::F32)
+                .map(|(_, sb)| {
+                    sb.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let out_ch = desc.shape.first().copied().unwrap_or(1).max(1) as usize;
+            let inner = (data.len() / out_ch).max(1);
+            data.iter()
+                .enumerate()
+                .map(|(idx, &raw)| {
+                    let s = if scales.len() == out_ch {
+                        scales[idx / inner]
+                    } else if let Some(&s0) = scales.first() {
+                        s0
+                    } else {
+                        1.0
+                    };
+                    f32_to_f16((raw as i8 as f32) * s)
+                })
+                .collect()
+        }
+        TensorDtype::Fp8E4M3 => {
+            let scale_name = format!("{name}.scale");
+            let scale = weights
+                .tensor(&scale_name)
+                .filter(|(sd, sb)| sd.dtype == TensorDtype::F32 && sb.len() >= 4)
+                .map(|(_, sb)| f32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]))
+                .unwrap_or(1.0);
+            data.iter()
+                .map(|&b| {
+                    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+                    let exp = ((b >> 3) & 0x0f) as i32;
+                    let mant = (b & 0x07) as f32;
+                    let mag = if exp == 0 {
+                        mant * (1.0f32 / 512.0f32)
+                    } else {
+                        (1.0f32 + mant * 0.125f32) * 2.0f32.powi(exp - 7)
+                    };
+                    f32_to_f16(sign * mag * scale)
+                })
+                .collect()
+        }
+    };
+    Some((desc.shape.clone(), out))
+}
+
+fn fill_named_slot(
+    weights: &FinnWeights,
+    aliases: &[&str],
+    dst: &mut [u16],
+    transpose_2d: Option<(usize, usize)>,
+    default_bits: u16,
+) -> bool {
+    dst.fill(default_bits);
+    for &name in aliases {
+        if let Some((shape, vals)) = decode_tensor_f16(weights, name) {
+            if let Some((want_rows, want_cols)) = transpose_2d
+                && shape.len() == 2
+                && shape[0] as usize == want_cols
+                && shape[1] as usize == want_rows
+                && want_rows != want_cols
+                && vals.len() == want_rows * want_cols
+                && dst.len() == want_rows * want_cols
+            {
+                for r in 0..want_rows {
+                    for c in 0..want_cols {
+                        dst[r * want_cols + c] = vals[c * want_rows + r];
+                    }
+                }
+                return true;
+            }
+            let n = vals.len().min(dst.len());
+            dst[..n].copy_from_slice(&vals[..n]);
+            return true;
+        }
+    }
+    false
+}
+
+/// Unpacks named `FINNWT01` tensors (F32, F16, per-channel I8 + `.scale`, or FP8)
+/// into the flat FP16 slab layout expected by `bind_weight_views` in `csrc/graph_runner.cu`.
+pub fn pack_weights_f16_slab(weights: &FinnWeights) -> Vec<u16> {
+    let spec = weights.spec;
+    let d = spec.d_model as usize;
+    let h = spec.n_heads as usize;
+    let ff = spec.d_ff as usize;
+    let sh = spec.smolgen_hidden as usize;
+    let sg = spec.smolgen_gen_sz as usize;
+    let k_steps = (spec.k_tier1.max(spec.k_tier2) as usize).max(1);
+
+    let total = compute_weight_slab_elems(&spec);
+    let mut slab = vec![0u16; total];
+    let mut cur = 0usize;
+
+    let mut take = |len: usize| -> std::ops::Range<usize> {
+        let start = cur;
+        cur += len;
+        start..cur
+    };
+
+    let r = take(crate::INPUT_PLANES * d);
+    fill_named_slot(
+        weights,
+        &["input_embed", "input_proj.weight", "input.embed.w"],
+        &mut slab[r],
+        Some((crate::INPUT_PLANES, d)),
+        0,
+    );
+
+    let r = take(crate::BOARD_SQUARES * d);
+    fill_named_slot(weights, &["pos_embed"], &mut slab[r], None, 0);
+
+    let r = take(k_steps * d);
+    fill_named_slot(weights, &["loop_step_embed"], &mut slab[r], None, 0);
+
+    let r = take(sg * crate::BOARD_SQUARES * crate::BOARD_SQUARES);
+    fill_named_slot(
+        weights,
+        &["smol_weight_gen", "smolgen.weight_gen", "smolgen_weight_gen"],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let r = take(d);
+    fill_named_slot(
+        weights,
+        &["final_ln_gamma", "final_norm.weight"],
+        &mut slab[r],
+        None,
+        F16_ONE_BITS,
+    );
+
+    let r = take(5 * d);
+    fill_named_slot(
+        weights,
+        &[
+            "value_head_w",
+            "value_head.weight",
+            "wdl_head",
+            "value.head.w",
+            "value.embed.w",
+        ],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let r = take(5);
+    fill_named_slot(
+        weights,
+        &["value_head_b", "value_head.bias"],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let r = take(FINN_POLICY_DIM * d);
+    fill_named_slot(
+        weights,
+        &[
+            "policy_from_w",
+            "policy_head.from_proj.weight",
+            "policy_head",
+            "policy.from.w",
+        ],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let r = take(FINN_POLICY_DIM * d);
+    fill_named_slot(
+        weights,
+        &[
+            "policy_to_w",
+            "policy_head.to_proj.weight",
+            "policy.to.w",
+            "policy_head",
+        ],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let r = take(3 * FINN_POLICY_DIM);
+    fill_named_slot(
+        weights,
+        &["policy_promo_w", "policy_head.underpromo_proj.weight"],
+        &mut slab[r],
+        None,
+        0,
+    );
+
+    let groups = [
+        ("prelude", spec.n_prelude),
+        ("loop", spec.n_loop_layers),
+        ("coda", spec.n_coda),
+    ];
+    for (prefix, count) in groups {
+        for i in 0..count {
+            let ln1_a = format!("{prefix}.{i}.ln1_gamma");
+            let ln1_b = format!("{prefix}.{i}.norm_attn.weight");
+            let r = take(d);
+            fill_named_slot(weights, &[&ln1_a, &ln1_b], &mut slab[r], None, F16_ONE_BITS);
+
+            let qkv_a = format!("{prefix}.{i}.qkv_w");
+            let qkv_b = format!("{prefix}.{i}.mha.qkv");
+            let qkv_c = format!("{prefix}.{i}.attn.qkv.weight");
+            let r = take(3 * d * d);
+            let found_qkv = fill_named_slot(weights, &[&qkv_a, &qkv_b, &qkv_c], &mut slab[r.clone()], None, 0);
+            if !found_qkv {
+                let q_name = format!("{prefix}.{i}.mha.q_w");
+                let k_name = format!("{prefix}.{i}.mha.k_w");
+                let v_name = format!("{prefix}.{i}.mha.v_w");
+                let dd = d * d;
+                fill_named_slot(weights, &[&q_name], &mut slab[r.start..r.start + dd], None, 0);
+                fill_named_slot(
+                    weights,
+                    &[&k_name],
+                    &mut slab[r.start + dd..r.start + 2 * dd],
+                    None,
+                    0,
+                );
+                fill_named_slot(
+                    weights,
+                    &[&v_name],
+                    &mut slab[r.start + 2 * dd..r.end],
+                    None,
+                    0,
+                );
+            }
+
+            let out_a = format!("{prefix}.{i}.out_w");
+            let out_b = format!("{prefix}.{i}.mha.out_w");
+            let out_c = format!("{prefix}.{i}.attn.out_proj.weight");
+            let r = take(d * d);
+            fill_named_slot(weights, &[&out_a, &out_b, &out_c], &mut slab[r], None, 0);
+
+            let sc_a = format!("{prefix}.{i}.smol_compress");
+            let sc_b = format!("{prefix}.{i}.smolgen.compress");
+            let sc_c = format!("{prefix}.{i}.attn.smolgen_compress.weight");
+            let r = take(d * 32);
+            fill_named_slot(
+                weights,
+                &[&sc_a, &sc_b, &sc_c],
+                &mut slab[r],
+                Some((d, 32)),
+                0,
+            );
+
+            let s1_a = format!("{prefix}.{i}.smol_fc1");
+            let s1_b = format!("{prefix}.{i}.smolgen.dense1_w");
+            let s1_c = format!("{prefix}.{i}.attn.smolgen_fc1.weight");
+            let r = take(sh * crate::BOARD_SQUARES * 32);
+            fill_named_slot(weights, &[&s1_a, &s1_b, &s1_c], &mut slab[r], None, 0);
+
+            let s2_a = format!("{prefix}.{i}.smol_fc2");
+            let s2_b = format!("{prefix}.{i}.smolgen.dense2_w");
+            let s2_c = format!("{prefix}.{i}.attn.smolgen_fc2.weight");
+            let r = take(h * sg * sh);
+            fill_named_slot(weights, &[&s2_a, &s2_b, &s2_c], &mut slab[r], None, 0);
+
+            let ln2_a = format!("{prefix}.{i}.ln2_gamma");
+            let ln2_b = format!("{prefix}.{i}.norm_ffn.weight");
+            let r = take(d);
+            fill_named_slot(weights, &[&ln2_a, &ln2_b], &mut slab[r], None, F16_ONE_BITS);
+
+            let fg_a = format!("{prefix}.{i}.ffn_gate");
+            let fg_b = format!("{prefix}.{i}.ffn.dense1_w");
+            let fg_c = format!("{prefix}.{i}.w_gate.weight");
+            let r = take(ff * d);
+            fill_named_slot(weights, &[&fg_a, &fg_b, &fg_c], &mut slab[r], None, 0);
+
+            let fu_a = format!("{prefix}.{i}.ffn_up");
+            let fu_b = format!("{prefix}.{i}.w_up.weight");
+            let r = take(ff * d);
+            fill_named_slot(weights, &[&fu_a, &fu_b], &mut slab[r], None, 0);
+
+            let fd_a = format!("{prefix}.{i}.ffn_down");
+            let fd_b = format!("{prefix}.{i}.ffn.dense2_w");
+            let fd_c = format!("{prefix}.{i}.w_down.weight");
+            let r = take(d * ff);
+            fill_named_slot(weights, &[&fd_a, &fd_b, &fd_c], &mut slab[r], None, 0);
+        }
+    }
+
+    debug_assert_eq!(cur, total);
+    slab
+}

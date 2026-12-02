@@ -265,6 +265,122 @@ class TestConvertLc0Weights(unittest.TestCase):
             self.assertIn("prelude.0.smolgen.compress", names)
             self.assertIn("prelude.0.mha.q_w", names)
 
+    def test_lc0_linear16_float16_bfloat16_layer_decoding(self) -> None:
+        # LINEAR16 min/max quantization error is bounded by (max - min) / (2 * 65535).
+        vals = [-2.5, -0.75, 0.0, 0.125, 1.333, 3.75]
+        layer_lin16 = _encode_lc0_layer(vals) + _encode_varint((4 << 3) | 0) + _encode_varint(1)
+        dec_lin16 = conv.decode_lc0_layer(layer_lin16)
+        self.assertEqual(len(dec_lin16), len(vals))
+        bound = (max(vals) - min(vals)) / (2.0 * 65535.0) + 1e-6
+        for expected, actual in zip(vals, dec_lin16):
+            self.assertLessEqual(abs(expected - actual), bound)
+
+        # Constant layer (min == max) decodes cleanly without division by zero.
+        const_layer = _encode_lc0_layer([1.25, 1.25, 1.25, 1.25])
+        self.assertEqual(conv.decode_lc0_layer(const_layer), [1.25, 1.25, 1.25, 1.25])
+
+        # FLOAT16 encoding (enum = 2).
+        raw_f16 = struct.pack("<4e", -1.5, 0.0, 0.5, 4.25)
+        layer_f16 = _pb_bytes(3, raw_f16) + _encode_varint((4 << 3) | 0) + _encode_varint(2)
+        self.assertEqual(conv.decode_lc0_layer(layer_f16), [-1.5, 0.0, 0.5, 4.25])
+
+        # BFLOAT16 encoding (enum = 3).
+        bf16_u16 = [struct.unpack("<I", struct.pack("<f", x))[0] >> 16 for x in (-2.0, 1.0, 3.5)]
+        raw_bf16 = struct.pack("<3H", *bf16_u16)
+        layer_bf16 = _pb_bytes(3, raw_bf16) + _encode_varint((4 << 3) | 0) + _encode_varint(3)
+        self.assertEqual(conv.decode_lc0_layer(layer_bf16), [-2.0, 1.0, 3.5])
+
+    def test_lc0_official_bt4_net_proto_extraction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pb_gz = tmp / "real_bt4_mini.pb.gz"
+            out_finn = tmp / "real_bt4_mini.finn"
+
+            rng = random.Random(19)
+            d_model = 32
+            n_heads = 4
+            d_ff = 64
+            sh = 8
+            sg = 4
+
+            def make_enc(seed_bias: float) -> bytes:
+                q_w = _encode_lc0_layer([seed_bias + rng.uniform(-0.5, 0.5) for _ in range(d_model * d_model)])
+                k_w = _encode_lc0_layer([rng.uniform(-0.5, 0.5) for _ in range(d_model * d_model)])
+                v_w = _encode_lc0_layer([rng.uniform(-0.5, 0.5) for _ in range(d_model * d_model)])
+                out_w = _encode_lc0_layer([rng.uniform(-0.5, 0.5) for _ in range(d_model * d_model)])
+                comp = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(d_model * 32)])
+                d1 = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(sh * 64 * 32)])
+                d2 = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(n_heads * sg * sh)])
+                smol = _pb_bytes(1, comp) + _pb_bytes(2, d1) + _pb_bytes(6, d2)
+                mha = (
+                    _pb_bytes(1, q_w)
+                    + _pb_bytes(3, k_w)
+                    + _pb_bytes(5, v_w)
+                    + _pb_bytes(7, out_w)
+                    + _pb_bytes(9, smol)
+                )
+                ln1 = _encode_lc0_layer([1.0] * d_model)
+                ln2 = _encode_lc0_layer([1.0] * d_model)
+                ffn1 = _encode_lc0_layer([rng.uniform(-0.4, 0.4) for _ in range(d_ff * d_model)])
+                ffn2 = _encode_lc0_layer([rng.uniform(-0.4, 0.4) for _ in range(d_model * d_ff)])
+                ffn = _pb_bytes(1, ffn1) + _pb_bytes(3, ffn2)
+                return _pb_bytes(1, mha) + _pb_bytes(2, ln1) + _pb_bytes(4, ffn) + _pb_bytes(5, ln2)
+
+            ip_emb_w = _encode_lc0_layer([rng.uniform(-0.3, 0.3) for _ in range(112 * d_model)])
+            ip_emb_b = _encode_lc0_layer([0.0] * d_model)
+            smol_gen = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(sg * 4096)])
+            val_w = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(5 * d_model)])
+            pol_from = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(32 * d_model)])
+            pol_to = _encode_lc0_layer([rng.uniform(-0.2, 0.2) for _ in range(32 * d_model)])
+
+            val_heads = _pb_bytes(1, _pb_bytes(1, val_w))
+            pol_heads = _pb_bytes(3, _pb_bytes(3, pol_from) + _pb_bytes(5, pol_to))
+
+            weights_msg = (
+                _pb_bytes(25, ip_emb_w)
+                + _pb_bytes(26, ip_emb_b)
+                + _pb_bytes(27, make_enc(0.1))
+                + _pb_bytes(27, make_enc(-0.1))
+                + _encode_varint((28 << 3) | 0)
+                + _encode_varint(n_heads)
+                + _pb_bytes(35, smol_gen)
+                + _pb_bytes(44, val_heads)
+                + _pb_bytes(45, pol_heads)
+            )
+            fmt_msg = _encode_varint((1 << 3) | 0) + _encode_varint(1)
+            net_msg = _pb_bytes(4, fmt_msg) + _pb_bytes(10, weights_msg)
+            pb_gz.write_bytes(gzip.compress(net_msg))
+
+            spec, records = conv.convert_bundle(pb_gz, out_finn, quant="fp16", k_tier1=1, k_tier2=1)
+            self.assertEqual(spec.d_model, d_model)
+            self.assertEqual(spec.n_heads, n_heads)
+            self.assertEqual(spec.d_ff, d_ff)
+            self.assertEqual(spec.n_prelude, 0)
+            self.assertEqual(spec.n_loop_layers, 2)
+            self.assertEqual(spec.n_coda, 0)
+            self.assertEqual(spec.smolgen_hidden, sh)
+            self.assertEqual(spec.smolgen_gen_sz, sg)
+
+            names = {r.name for r in records}
+            for expected in (
+                "input_embed",
+                "smol_weight_gen",
+                "value_head_w",
+                "policy_from_w",
+                "policy_to_w",
+                "loop.0.qkv_w",
+                "loop.0.out_w",
+                "loop.0.smol_compress",
+                "loop.0.smol_fc1",
+                "loop.0.smol_fc2",
+                "loop.0.ffn_gate",
+                "loop.0.ffn_up",
+                "loop.0.ffn_down",
+                "loop.1.qkv_w",
+                "loop.1.ffn_down",
+            ):
+                self.assertIn(expected, names)
+
 
 if __name__ == "__main__":
     unittest.main()

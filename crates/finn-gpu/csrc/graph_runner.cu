@@ -44,14 +44,23 @@ size_t compute_weight_slab_elems(const FinnCudaConfig& cfg) {
     const size_t ff = cfg.d_ff;
     const size_t sh = cfg.smolgen_hidden;
     const size_t sg = cfg.smolgen_gen_sz;
+    const size_t k_steps =
+        (cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1) > 0
+            ? static_cast<size_t>(cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1)
+            : 1;
+    const size_t total_layers =
+        static_cast<size_t>(cfg.n_prelude) +
+        static_cast<size_t>(cfg.n_loop_layers) +
+        static_cast<size_t>(cfg.n_coda);
     const size_t per_layer =
         d + (3 * d * d) + (d * d) + (d * 32) + (sh * FINN_BOARD_SQUARES * 32) +
         (h * sg * sh) + d + (ff * d) + (ff * d) + (d * ff);
     const size_t shared =
-        (FINN_INPUT_PLANES * d) + (FINN_BOARD_SQUARES * d) +
+        (FINN_INPUT_PLANES * d) + (FINN_BOARD_SQUARES * d) + (k_steps * d) +
         (sg * FINN_BOARD_SQUARES * FINN_BOARD_SQUARES) +
-        (5 * d) + (32 * d) + (32 * d);
-    return shared + 3 * per_layer;
+        d + (5 * d) + 5 + (FINN_POLICY_DIM * d) + (FINN_POLICY_DIM * d) +
+        (3 * FINN_POLICY_DIM);
+    return shared + total_layers * per_layer;
 }
 
 void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeights* out) {
@@ -60,6 +69,10 @@ void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeight
     const size_t ff = cfg.d_ff;
     const size_t sh = cfg.smolgen_hidden;
     const size_t sg = cfg.smolgen_gen_sz;
+    const size_t k_steps =
+        (cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1) > 0
+            ? static_cast<size_t>(cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1)
+            : 1;
 
     __half* p = base;
     auto take = [&](size_t n) -> const __half* {
@@ -67,26 +80,38 @@ void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeight
         p += n;
         return ptr;
     };
+    auto bind_layer = [&](FinnLayerWeights* layer) {
+        layer->ln1_gamma = take(d);
+        layer->qkv_w = take(3 * d * d);
+        layer->out_w = take(d * d);
+        layer->smol_compress = take(d * 32);
+        layer->smol_fc1 = take(sh * FINN_BOARD_SQUARES * 32);
+        layer->smol_fc2 = take(h * sg * sh);
+        layer->ln2_gamma = take(d);
+        layer->ffn_gate = take(ff * d);
+        layer->ffn_up = take(ff * d);
+        layer->ffn_down = take(d * ff);
+    };
 
     out->input_embed = take(FINN_INPUT_PLANES * d);
     out->pos_embed = take(FINN_BOARD_SQUARES * d);
+    out->loop_step_embed = take(k_steps * d);
     out->smol_weight_gen = take(sg * FINN_BOARD_SQUARES * FINN_BOARD_SQUARES);
+    out->final_ln_gamma = take(d);
     out->value_head_w = take(5 * d);
-    out->policy_from_w = take(32 * d);
-    out->policy_to_w = take(32 * d);
+    out->value_head_b = take(5);
+    out->policy_from_w = take(FINN_POLICY_DIM * d);
+    out->policy_to_w = take(FINN_POLICY_DIM * d);
+    out->policy_promo_w = take(3 * FINN_POLICY_DIM);
 
-    FinnLayerWeights* layers[3] = {&out->prelude, &out->loop_core, &out->coda};
-    for (int i = 0; i < 3; ++i) {
-        layers[i]->ln1_gamma = take(d);
-        layers[i]->qkv_w = take(3 * d * d);
-        layers[i]->out_w = take(d * d);
-        layers[i]->smol_compress = take(d * 32);
-        layers[i]->smol_fc1 = take(sh * FINN_BOARD_SQUARES * 32);
-        layers[i]->smol_fc2 = take(h * sg * sh);
-        layers[i]->ln2_gamma = take(d);
-        layers[i]->ffn_gate = take(ff * d);
-        layers[i]->ffn_up = take(ff * d);
-        layers[i]->ffn_down = take(d * ff);
+    for (uint32_t i = 0; i < cfg.n_prelude; ++i) {
+        bind_layer(&out->prelude[i]);
+    }
+    for (uint32_t i = 0; i < cfg.n_loop_layers; ++i) {
+        bind_layer(&out->loop_layers[i]);
+    }
+    for (uint32_t i = 0; i < cfg.n_coda; ++i) {
+        bind_layer(&out->coda[i]);
     }
 }
 
@@ -120,7 +145,12 @@ void destroy_gpu_context(GpuContext& ctx) {
     cudaFree(ctx.arena.d_attn_out);
     cudaFree(ctx.arena.d_ffn_buf);
     cudaFree(ctx.arena.d_ffn_up);
+    cudaFree(ctx.arena.d_smol_comp);
+    cudaFree(ctx.arena.d_smol_mid);
+    cudaFree(ctx.arena.d_smol_gen);
     cudaFree(ctx.arena.d_smolgen_bias);
+    cudaFree(ctx.arena.d_pol_from);
+    cudaFree(ctx.arena.d_pol_to);
     cudaFree(ctx.arena.d_ring_cache);
     cudaFree(ctx.arena.d_evals);
     cudaFree(ctx.arena.d_policy);
@@ -197,6 +227,14 @@ int finn_cuda_init(
     if (cfg->n_heads == 0 || cfg->d_model == 0 || (cfg->d_model % cfg->n_heads) != 0) {
         return -2;
     }
+    if (cfg->n_prelude > FINN_MAX_PRELUDE ||
+        cfg->n_loop_layers > FINN_MAX_LOOP ||
+        cfg->n_coda > FINN_MAX_CODA) {
+        return -5;
+    }
+    if (cfg->smolgen_hidden == 0 || cfg->smolgen_gen_sz == 0) {
+        return -6;
+    }
 
     int avail_gpus = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&avail_gpus);
@@ -219,6 +257,7 @@ int finn_cuda_init(
         ctx.arena.ring_slots = ring_slots;
 
         cudaError_t err = cudaSetDevice(g);
+        if (err == cudaSuccess) err = finn_init_policy_table();
         if (err == cudaSuccess) err = cudaStreamCreateWithFlags(&ctx.stream, cudaStreamNonBlocking);
 
         for (int s = 0; s < 2 && err == cudaSuccess; ++s) {
@@ -251,6 +290,14 @@ int finn_cuda_init(
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_attn_out, max_tokens * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_buf, max_tokens * cfg->d_ff * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_up, max_tokens * cfg->d_ff * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_smol_comp, max_tokens * 32 * sizeof(__half));
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_smol_mid, static_cast<size_t>(kMaxBatch) * cfg->smolgen_hidden * sizeof(__half));
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_smol_gen,
+                static_cast<size_t>(kMaxBatch) * cfg->n_heads * cfg->smolgen_gen_sz * sizeof(__half)
+            );
+        }
         constexpr size_t kCublasWsBytes = 32 * 1024 * 1024;
         if (err == cudaSuccess) err = cudaMalloc(&ctx.d_cublas_ws, kCublasWsBytes);
         if (err == cudaSuccess) {
@@ -258,6 +305,18 @@ int finn_cuda_init(
                 &ctx.arena.d_smolgen_bias,
                 static_cast<size_t>(kMaxBatch) * cfg->n_heads * FINN_BOARD_SQUARES *
                     FINN_BOARD_SQUARES * sizeof(float)
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_pol_from,
+                max_tokens * FINN_POLICY_DIM * sizeof(__half)
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMalloc(
+                &ctx.arena.d_pol_to,
+                max_tokens * FINN_POLICY_DIM * sizeof(__half)
             );
         }
         if (err == cudaSuccess) {

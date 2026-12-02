@@ -25,6 +25,7 @@ struct CliArgs {
     gpus: Option<usize>,
     iters: usize,
     json: bool,
+    dump_eval: Option<String>,
 }
 
 struct ParityReport {
@@ -52,6 +53,7 @@ fn parse_args() -> Result<CliArgs, String> {
         gpus: None,
         iters: 200,
         json: false,
+        dump_eval: None,
     };
 
     while let Some(flag) = args.next() {
@@ -87,9 +89,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 cli.iters = parsed;
             }
             "--json" => cli.json = true,
+            "--dump-eval" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--dump-eval requires an output path".to_string())?;
+                cli.dump_eval = Some(val);
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: cuda_bench [--weights <path>] [--gpus <n>] [--iters <n>] [--json]"
+                    "usage: cuda_bench [--weights <path>] [--gpus <n>] [--iters <n>] [--json] [--dump-eval <path>]"
                 );
                 process::exit(0);
             }
@@ -571,11 +579,59 @@ fn print_table(
     }
 }
 
+fn dump_eval_json(backend: &EvalBackend, out_path: &str) -> Result<(), String> {
+    const N: usize = 4;
+    let planes = build_bench_planes(N);
+    let mut t1_evals = vec![EvalOut::default(); N];
+    let mut t1_policy = vec![0.0f32; N * POLICY_SIZE];
+    backend.eval_tier1_batch(0, &planes, N, &mut t1_evals, &mut t1_policy)?;
+
+    let slots: Vec<u32> = t1_evals.iter().map(|e| e.hidden_slot).collect();
+    let mut t2_evals = vec![EvalOut::default(); N];
+    let mut t2_policy = vec![0.0f32; N * POLICY_SIZE];
+    backend.eval_tier2_refine(0, &slots, &planes, N, &mut t2_evals, &mut t2_policy)?;
+
+    let fmt_tier = |evals: &[EvalOut], policy: &[f32]| -> String {
+        let mut s = String::from("[");
+        for (b, ev) in evals.iter().enumerate() {
+            if b > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                "{{\"wdl\":[{:.7e},{:.7e},{:.7e}],\"uncertainty\":{:.7e},\"policy_entropy\":{:.7e},\"mlh\":{:.7e},\"policy\":[",
+                ev.wdl[0], ev.wdl[1], ev.wdl[2], ev.uncertainty, ev.policy_entropy, ev.mlh
+            ));
+            let row = &policy[b * POLICY_SIZE..(b + 1) * POLICY_SIZE];
+            for (m, &v) in row.iter().enumerate() {
+                if m > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!("{v:.6e}"));
+            }
+            s.push_str("]}");
+        }
+        s.push(']');
+        s
+    };
+
+    let payload = format!(
+        "{{\"batch\":{N},\"tier1\":{},\"tier2\":{}}}\n",
+        fmt_tier(&t1_evals, &t1_policy),
+        fmt_tier(&t2_evals, &t2_policy),
+    );
+    std::fs::write(out_path, payload).map_err(|e| format!("write {out_path}: {e}"))
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     let parity = run_smolgen_parity_check()?;
     let (backend_name, backend) = init_backend(&cli)?;
     let num_gpus = backend.num_gpus();
+
+    if let Some(ref dump_path) = cli.dump_eval {
+        dump_eval_json(&backend, dump_path)?;
+        return Ok(());
+    }
 
     let mut rows = Vec::with_capacity(num_gpus * GRAPH_BUCKETS.len());
     for gpus in 1..=num_gpus {

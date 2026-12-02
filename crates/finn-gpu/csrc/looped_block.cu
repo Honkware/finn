@@ -8,6 +8,8 @@ constexpr int kInputPlanes = FINN_INPUT_PLANES;
 constexpr int kBoardSquares = FINN_BOARD_SQUARES;
 constexpr int kPolicySize = FINN_POLICY_SIZE;
 
+__constant__ uint16_t kPolicyMoveTable[FINN_POLICY_SIZE];
+
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + __expf(-x));
 }
@@ -53,6 +55,18 @@ __global__ void finn_embed_planes_kernel(
             }
         }
         dst[d] = __float2half(acc);
+    }
+}
+
+__global__ void finn_add_loop_step_embed_kernel(
+    __half* __restrict__ hidden,
+    const __half* __restrict__ step_embed,
+    int d_model
+) {
+    const int token = blockIdx.x;
+    __half* row = hidden + static_cast<size_t>(token) * d_model;
+    for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
+        row[d] = __float2half(__half2float(row[d]) + __half2float(step_embed[d]));
     }
 }
 
@@ -174,30 +188,36 @@ __global__ void finn_ring_gather_kernel(
     }
 }
 
-// Computes WDL, calibrated uncertainty, MLH, factorized bilinear 64x64 -> 1858 policy,
-// and exact online-softmax Shannon policy entropy per board.
+// Computes WDL, calibrated uncertainty sigma = exp(0.5 * clamp(logvar, -8, 4)),
+// MLH = softplus(raw), factorized bilinear 64x64 -> 1858 policy from Tensor-Core
+// pre-projected embeddings, and exact online-softmax Shannon policy entropy per board.
 __global__ void finn_output_heads_kernel(
-    const __half* __restrict__ hidden,
+    const __half* __restrict__ norm_hidden,
+    const __half* __restrict__ pol_from,
+    const __half* __restrict__ pol_to,
     const __half* __restrict__ value_head_w,
-    const __half* __restrict__ policy_from_w,
-    const __half* __restrict__ policy_to_w,
+    const __half* __restrict__ value_head_b,
+    const __half* __restrict__ policy_promo_w,
     const uint32_t* __restrict__ slots,
     FinnEvalOut* __restrict__ out_evals,
     float* __restrict__ out_policy,
     int d_model,
     uint8_t tier
 ) {
-    constexpr int kPolDim = 32;
+    constexpr int kPolDim = FINN_POLICY_DIM;
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
 
-    const __half* x_b = hidden + static_cast<size_t>(b) * kBoardSquares * d_model;
+    const __half* x_b = norm_hidden + static_cast<size_t>(b) * kBoardSquares * d_model;
+    const __half* f_b = pol_from + static_cast<size_t>(b) * kBoardSquares * kPolDim;
+    const __half* t_b = pol_to + static_cast<size_t>(b) * kBoardSquares * kPolDim;
     float* pol_b = out_policy + static_cast<size_t>(b) * kPolicySize;
 
     __shared__ float s_pool[1024];
     __shared__ float s_from[kBoardSquares * kPolDim];
     __shared__ float s_to[kBoardSquares * kPolDim];
+    __shared__ float s_promo[3 * kPolDim];
     __shared__ float s_warp_reduce[8];
 
     const int pool_dim = d_model < 1024 ? d_model : 1024;
@@ -209,33 +229,38 @@ __global__ void finn_output_heads_kernel(
         s_pool[d] = sum * (1.0f / static_cast<float>(kBoardSquares));
     }
 
-    // Factorized bilinear policy embeddings per square: [64, 32] from & to.
     for (int idx = tid; idx < kBoardSquares * kPolDim; idx += nthreads) {
-        const int sq = idx / kPolDim;
-        const int p = idx % kPolDim;
-        const __half* row = x_b + sq * d_model;
-        float f_acc = 0.0f;
-        float t_acc = 0.0f;
-        for (int d = 0; d < d_model; ++d) {
-            const float xv = __half2float(row[d]);
-            f_acc += xv * __half2float(policy_from_w[p * d_model + d]);
-            t_acc += xv * __half2float(policy_to_w[p * d_model + d]);
-        }
-        s_from[idx] = f_acc;
-        s_to[idx] = t_acc;
+        s_from[idx] = __half2float(f_b[idx]);
+        s_to[idx] = __half2float(t_b[idx]);
+    }
+    for (int idx = tid; idx < 3 * kPolDim; idx += nthreads) {
+        s_promo[idx] = __half2float(policy_promo_w[idx]);
     }
     __syncthreads();
 
-    // Emit 1858 legal-move logits and track block-wide max for online softmax entropy.
+    // Emit 1,858 canonical Lc0 move logits via __constant__ lookup table.
+    const float pol_scale = rsqrtf(static_cast<float>(kPolDim));
     float local_max = -1e30f;
     for (int m = tid; m < kPolicySize; m += nthreads) {
-        const int from_sq = m & 63;
-        const int to_sq = (from_sq + (m >> 6) * 5 + 1) & 63;
+        const uint16_t packed = kPolicyMoveTable[m];
+        const int from_sq = packed & 63;
+        const int to_sq = (packed >> 6) & 63;
+        const int promo = (packed >> 12) & 3;
+        const float* f_row = s_from + from_sq * kPolDim;
+        const float* t_row = s_to + to_sq * kPolDim;
         float logit = 0.0f;
         for (int p = 0; p < kPolDim; ++p) {
-            logit += s_from[from_sq * kPolDim + p] * s_to[to_sq * kPolDim + p];
+            logit += f_row[p] * t_row[p];
         }
-        logit *= rsqrtf(static_cast<float>(kPolDim));
+        logit *= pol_scale;
+        if (promo != 0) {
+            const float* pr = s_promo + (promo - 1) * kPolDim;
+            float p_delta = 0.0f;
+            for (int p = 0; p < kPolDim; ++p) {
+                p_delta += pr[p] * t_row[p];
+            }
+            logit += p_delta;
+        }
         pol_b[m] = logit;
         local_max = fmaxf(local_max, logit);
     }
@@ -285,11 +310,11 @@ __global__ void finn_output_heads_kernel(
     __syncthreads();
 
     if (tid == 0) {
-        // 5 scalar head outputs: [w_logit, d_logit, l_logit, unc_raw, mlh_raw].
+        // 5 scalar head outputs: [w_logit, d_logit, l_logit, unc_logvar, mlh_raw].
         float head_out[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int k = 0; k < 5; ++k) {
             const __half* w_row = value_head_w + static_cast<size_t>(k) * pool_dim;
-            float acc = 0.0f;
+            float acc = __half2float(value_head_b[k]);
             for (int d = 0; d < pool_dim; ++d) {
                 acc += s_pool[d] * __half2float(w_row[d]);
             }
@@ -302,15 +327,16 @@ __global__ void finn_output_heads_kernel(
         const float el = __expf(head_out[2] - wdl_max);
         const float inv = 1.0f / (ew + ed + el);
 
+        const float logvar = fminf(fmaxf(head_out[3], -8.0f), 4.0f);
         const float entropy = fmaxf(logf(fmaxf(s_z_sum, 1e-12f)) - s_xz_sum / fmaxf(s_z_sum, 1e-12f), 0.0f);
 
         FinnEvalOut res;
         res.wdl[0] = ew * inv;
         res.wdl[1] = ed * inv;
         res.wdl[2] = el * inv;
-        res.uncertainty = softplus_f(head_out[3]) + 1e-4f;
+        res.uncertainty = sqrtf(__expf(logvar));
         res.policy_entropy = entropy;
-        res.mlh = softplus_f(head_out[4]) + 1.0f;
+        res.mlh = softplus_f(head_out[4]);
         res.tier = tier;
         res.hidden_slot = slots[b];
         out_evals[b] = res;
@@ -335,11 +361,15 @@ void run_transformer_block(
         arena.d_hidden, layer.ln1_gamma, arena.d_norm, d_model
     );
     finn_launch_smolgen_bias(
+        arena.cublas,
         arena.d_norm,
         layer.smol_compress,
         layer.smol_fc1,
         layer.smol_fc2,
         w.smol_weight_gen,
+        arena.d_smol_comp,
+        arena.d_smol_mid,
+        arena.d_smol_gen,
         arena.d_smolgen_bias,
         batch,
         d_model,
@@ -376,7 +406,47 @@ void run_transformer_block(
     );
 }
 
+void run_output_heads(
+    const FinnCudaConfig& cfg,
+    const FinnDeviceWeights& w,
+    const FinnGpuArena& arena,
+    int batch,
+    uint8_t tier,
+    cudaStream_t stream
+) {
+    const int d_model = static_cast<int>(cfg.d_model);
+    const int tokens = batch * kBoardSquares;
+    finn_rmsnorm_kernel<<<tokens, 256, 0, stream>>>(
+        arena.d_hidden, w.final_ln_gamma, arena.d_norm, d_model
+    );
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_norm, w.policy_from_w, arena.d_pol_from, tokens, d_model, FINN_POLICY_DIM, false
+    );
+    finn_gemm_f16_tc(
+        arena.cublas, arena.d_norm, w.policy_to_w, arena.d_pol_to, tokens, d_model, FINN_POLICY_DIM, false
+    );
+    finn_output_heads_kernel<<<batch, 256, 0, stream>>>(
+        arena.d_norm,
+        arena.d_pol_from,
+        arena.d_pol_to,
+        w.value_head_w,
+        w.value_head_b,
+        w.policy_promo_w,
+        arena.d_slots,
+        arena.d_evals,
+        arena.d_policy,
+        d_model,
+        tier
+    );
+}
+
 }  // namespace
+
+cudaError_t finn_init_policy_table() {
+    uint16_t h_table[FINN_POLICY_SIZE];
+    finn_fill_policy_move_table(h_table);
+    return cudaMemcpyToSymbol(kPolicyMoveTable, h_table, sizeof(h_table));
+}
 
 void finn_run_tier1_pipeline(
     const FinnCudaConfig& cfg,
@@ -386,17 +456,22 @@ void finn_run_tier1_pipeline(
     cudaStream_t stream
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
+    const int tokens = batch * kBoardSquares;
     finn_embed_planes_kernel<<<dim3(kBoardSquares, batch), 256, 0, stream>>>(
         arena.d_planes, w.input_embed, w.pos_embed, arena.d_hidden, d_model
     );
 
     for (uint32_t i = 0; i < cfg.n_prelude; ++i) {
-        run_transformer_block(cfg, w, w.prelude, arena, batch, stream);
+        run_transformer_block(cfg, w, w.prelude[i], arena, batch, stream);
     }
 
-    const uint32_t tier1_steps = cfg.k_tier1 * cfg.n_loop_layers;
-    for (uint32_t i = 0; i < tier1_steps; ++i) {
-        run_transformer_block(cfg, w, w.loop_core, arena, batch, stream);
+    for (uint32_t k = 0; k < cfg.k_tier1; ++k) {
+        finn_add_loop_step_embed_kernel<<<tokens, 256, 0, stream>>>(
+            arena.d_hidden, w.loop_step_embed + static_cast<size_t>(k) * d_model, d_model
+        );
+        for (uint32_t l = 0; l < cfg.n_loop_layers; ++l) {
+            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, stream);
+        }
     }
 
     // Cache recurrent hidden state into the per-GPU ring buffer for potential Tier-2 promotion.
@@ -405,20 +480,10 @@ void finn_run_tier1_pipeline(
     );
 
     for (uint32_t i = 0; i < cfg.n_coda; ++i) {
-        run_transformer_block(cfg, w, w.coda, arena, batch, stream);
+        run_transformer_block(cfg, w, w.coda[i], arena, batch, stream);
     }
 
-    finn_output_heads_kernel<<<batch, 256, 0, stream>>>(
-        arena.d_hidden,
-        w.value_head_w,
-        w.policy_from_w,
-        w.policy_to_w,
-        arena.d_slots,
-        arena.d_evals,
-        arena.d_policy,
-        d_model,
-        1
-    );
+    run_output_heads(cfg, w, arena, batch, 1, stream);
 }
 
 void finn_run_tier2_pipeline(
@@ -429,31 +494,25 @@ void finn_run_tier2_pipeline(
     cudaStream_t stream
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
+    const int tokens = batch * kBoardSquares;
 
     // Resume directly from the Tier-1 ring-cached recurrent hidden state.
     finn_ring_gather_kernel<<<batch, 256, 0, stream>>>(
         arena.d_ring_cache, arena.d_slots, arena.d_hidden, arena.ring_slots, d_model
     );
 
-    const uint32_t extra_k = cfg.k_tier2 > cfg.k_tier1 ? (cfg.k_tier2 - cfg.k_tier1) : 1;
-    const uint32_t refine_steps = extra_k * cfg.n_loop_layers;
-    for (uint32_t i = 0; i < refine_steps; ++i) {
-        run_transformer_block(cfg, w, w.loop_core, arena, batch, stream);
+    for (uint32_t k = cfg.k_tier1; k < cfg.k_tier2; ++k) {
+        finn_add_loop_step_embed_kernel<<<tokens, 256, 0, stream>>>(
+            arena.d_hidden, w.loop_step_embed + static_cast<size_t>(k) * d_model, d_model
+        );
+        for (uint32_t l = 0; l < cfg.n_loop_layers; ++l) {
+            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, stream);
+        }
     }
 
     for (uint32_t i = 0; i < cfg.n_coda; ++i) {
-        run_transformer_block(cfg, w, w.coda, arena, batch, stream);
+        run_transformer_block(cfg, w, w.coda[i], arena, batch, stream);
     }
 
-    finn_output_heads_kernel<<<batch, 256, 0, stream>>>(
-        arena.d_hidden,
-        w.value_head_w,
-        w.policy_from_w,
-        w.policy_to_w,
-        arena.d_slots,
-        arena.d_evals,
-        arena.d_policy,
-        d_model,
-        2
-    );
+    run_output_heads(cfg, w, arena, batch, 2, stream);
 }

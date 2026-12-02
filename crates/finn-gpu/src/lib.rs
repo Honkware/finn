@@ -10,9 +10,11 @@ use std::sync::Mutex;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaBackend;
 pub use weights::{
-    FINN_FORMAT_VERSION, FINN_MAGIC, FINN_TENSOR_ALIGN, FinnModelSpec, FinnWeights, QuantMode,
-    TensorDesc, TensorDtype, TensorInput, crc32_ieee, encode_finn_weights, fnv1a_64,
-    load_finn_weights, parse_finn_weights, write_finn_weights,
+    FINN_FORMAT_VERSION, FINN_MAGIC, FINN_MAX_CODA, FINN_MAX_LOOP, FINN_MAX_PRELUDE,
+    FINN_TENSOR_ALIGN, FinnModelSpec, FinnWeights, QuantMode, TensorDesc, TensorDtype, TensorInput,
+    build_policy_move_table, compute_weight_slab_elems, crc32_ieee, encode_finn_weights,
+    f32_to_f16, fnv1a_64, load_finn_weights, pack_weights_f16_slab, parse_finn_weights,
+    write_finn_weights,
 };
 
 pub const INPUT_PLANES: usize = 112;
@@ -678,5 +680,289 @@ mod tests {
         assert!(backend
             .eval_tier2_refine(0, &[], &planes, 1, &mut evals, &mut policy)
             .is_err());
+    }
+
+    #[test]
+    fn policy_move_table_matches_canonical_lc0_order() {
+        let table = build_policy_move_table();
+        assert_eq!(table.len(), POLICY_SIZE);
+
+        let mut seen = std::collections::HashSet::with_capacity(POLICY_SIZE);
+        let mut queen_slides = 0usize;
+        let mut knight_hops = 0usize;
+        let mut underpromos = 0usize;
+
+        for (idx, &entry) in table.iter().enumerate() {
+            assert!(seen.insert(entry), "duplicate packed move at index {idx}");
+            let from = (entry & 63) as i32;
+            let to = ((entry >> 6) & 63) as i32;
+            let promo = (entry >> 12) & 3;
+            assert_ne!(from, to, "self-move at index {idx}");
+
+            let df = (to & 7) - (from & 7);
+            let dr = (to >> 3) - (from >> 3);
+            if idx < 1792 {
+                assert_eq!(promo, 0, "base move {idx} must have promo=0");
+                if df == 0 || dr == 0 || df.abs() == dr.abs() {
+                    queen_slides += 1;
+                } else {
+                    assert!(
+                        (df.abs() == 1 && dr.abs() == 2) || (df.abs() == 2 && dr.abs() == 1),
+                        "invalid base delta ({df},{dr}) at index {idx}"
+                    );
+                    knight_hops += 1;
+                }
+            } else {
+                assert_eq!(from >> 3, 6, "underpromo must originate on rank 7");
+                assert_eq!(to >> 3, 7, "underpromo must land on rank 8");
+                assert!(df.abs() <= 1, "underpromo file delta out of range");
+                assert!((1..=3).contains(&promo), "invalid promo code {promo}");
+                underpromos += 1;
+            }
+        }
+
+        assert_eq!(queen_slides, 1456);
+        assert_eq!(knight_hops, 336);
+        assert_eq!(underpromos, 66);
+
+        // Boundary spot checks matching crates/finn-core/src/encode.rs.
+        assert_eq!(table[0], 8 << 6);
+        assert_eq!(table[1791], 63 | (53 << 6));
+        assert_eq!(table[1792], 48 | (56 << 6) | (1 << 12));
+        assert_eq!(table[1857], 55 | (63 << 6) | (3 << 12));
+    }
+
+    #[test]
+    fn f32_to_f16_handles_special_and_normal_values() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(1e10), 0x7bff);
+        assert_eq!(f32_to_f16(-1e10), 0xfbff);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        let nan_bits = f32_to_f16(f32::NAN);
+        assert_eq!(nan_bits & 0x7c00, 0x7c00);
+        assert_ne!(nan_bits & 0x03ff, 0);
+        assert_eq!(f32_to_f16(2.0f32.powi(-15)), 0x0200);
+    }
+
+    #[test]
+    fn pack_weights_f16_slab_binds_distinct_layers_and_dequantizes_int8() {
+        let spec = FinnModelSpec {
+            d_model: 16,
+            n_heads: 4,
+            d_ff: 32,
+            n_prelude: 1,
+            n_loop_layers: 2,
+            k_tier1: 1,
+            k_tier2: 2,
+            n_coda: 1,
+            smolgen_hidden: 8,
+            smolgen_gen_sz: 4,
+            quant_mode: QuantMode::Int8,
+            flags: 0,
+        };
+        let d = spec.d_model as usize;
+        let ff = spec.d_ff as usize;
+        let sh = spec.smolgen_hidden as usize;
+        let sg = spec.smolgen_gen_sz as usize;
+
+        let input_embed_f16: Vec<u8> = (0..INPUT_PLANES * d)
+            .flat_map(|i| f32_to_f16(if i == 0 { 1.5 } else { 0.0 }).to_le_bytes())
+            .collect();
+        let pos_embed_f32: Vec<u8> = (0..BOARD_SQUARES * d)
+            .flat_map(|i| (if i == 3 { -0.5f32 } else { 0.0f32 }).to_le_bytes())
+            .collect();
+        let loop_step_f16: Vec<u8> = (0..2 * d)
+            .flat_map(|i| f32_to_f16(if i >= d { 0.25 } else { 0.5 }).to_le_bytes())
+            .collect();
+        let smol_gen_f16: Vec<u8> = (0..sg * BOARD_SQUARES * BOARD_SQUARES)
+            .flat_map(|i| f32_to_f16(if i == 7 { 2.0 } else { 0.0 }).to_le_bytes())
+            .collect();
+        let wdl_head_f16: Vec<u8> = (0..5 * d)
+            .flat_map(|i| f32_to_f16(if i == 0 { 0.75 } else { 0.0 }).to_le_bytes())
+            .collect();
+        let policy_head_f16: Vec<u8> = (0..64 * d)
+            .flat_map(|i| f32_to_f16(if i == 1 { -1.25 } else { 0.0 }).to_le_bytes())
+            .collect();
+
+        // prelude.0.qkv_w quantized per-channel INT8: channel 0 = 10 * 0.125 = 1.25, channel 1 = -8 * 0.25 = -2.0.
+        let mut pre_qkv_i8 = vec![0u8; 3 * d * d];
+        pre_qkv_i8[0] = 10i8 as u8;
+        pre_qkv_i8[d] = (-8i8) as u8;
+        let mut pre_qkv_scales = vec![0.0f32; 3 * d];
+        pre_qkv_scales[0] = 0.125;
+        pre_qkv_scales[1] = 0.25;
+        let pre_qkv_scale_bytes: Vec<u8> =
+            pre_qkv_scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        // Distinct loop.0 and loop.1 weights to confirm per-layer binding.
+        let loop0_qkv_f16: Vec<u8> = (0..3 * d * d)
+            .flat_map(|_| f32_to_f16(0.5).to_le_bytes())
+            .collect();
+        let loop1_qkv_f16: Vec<u8> = (0..3 * d * d)
+            .flat_map(|_| f32_to_f16(-0.5).to_le_bytes())
+            .collect();
+
+        // Store loop.0.smol_compress as [32, d] so packer transposes to [d, 32].
+        let mut loop0_comp_vals = vec![0u16; 32 * d];
+        loop0_comp_vals[5 * d + 2] = f32_to_f16(3.0);
+        let loop0_comp_f16: Vec<u8> = loop0_comp_vals
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        // coda.0.ffn_down quantized per-channel INT8.
+        let mut coda_down_i8 = vec![0u8; d * ff];
+        coda_down_i8[0] = 4i8 as u8;
+        let coda_down_scales: Vec<u8> = (0..d)
+            .flat_map(|c| (if c == 0 { 0.5f32 } else { 0.0f32 }).to_le_bytes())
+            .collect();
+
+        let inputs = [
+            TensorInput {
+                name: "input_embed",
+                dtype: TensorDtype::F16,
+                shape: &[INPUT_PLANES as u32, d as u32],
+                data: &input_embed_f16,
+            },
+            TensorInput {
+                name: "pos_embed",
+                dtype: TensorDtype::F32,
+                shape: &[BOARD_SQUARES as u32, d as u32],
+                data: &pos_embed_f32,
+            },
+            TensorInput {
+                name: "loop_step_embed",
+                dtype: TensorDtype::F16,
+                shape: &[2, d as u32],
+                data: &loop_step_f16,
+            },
+            TensorInput {
+                name: "smol_weight_gen",
+                dtype: TensorDtype::F16,
+                shape: &[sg as u32, (BOARD_SQUARES * BOARD_SQUARES) as u32],
+                data: &smol_gen_f16,
+            },
+            TensorInput {
+                name: "wdl_head",
+                dtype: TensorDtype::F16,
+                shape: &[5, d as u32],
+                data: &wdl_head_f16,
+            },
+            TensorInput {
+                name: "policy_head",
+                dtype: TensorDtype::F16,
+                shape: &[64, d as u32],
+                data: &policy_head_f16,
+            },
+            TensorInput {
+                name: "prelude.0.qkv_w",
+                dtype: TensorDtype::I8,
+                shape: &[(3 * d) as u32, d as u32],
+                data: &pre_qkv_i8,
+            },
+            TensorInput {
+                name: "prelude.0.qkv_w.scale",
+                dtype: TensorDtype::F32,
+                shape: &[(3 * d) as u32],
+                data: &pre_qkv_scale_bytes,
+            },
+            TensorInput {
+                name: "loop.0.qkv_w",
+                dtype: TensorDtype::F16,
+                shape: &[(3 * d) as u32, d as u32],
+                data: &loop0_qkv_f16,
+            },
+            TensorInput {
+                name: "loop.0.smol_compress",
+                dtype: TensorDtype::F16,
+                shape: &[32, d as u32],
+                data: &loop0_comp_f16,
+            },
+            TensorInput {
+                name: "loop.1.qkv_w",
+                dtype: TensorDtype::F16,
+                shape: &[(3 * d) as u32, d as u32],
+                data: &loop1_qkv_f16,
+            },
+            TensorInput {
+                name: "coda.0.ffn_down",
+                dtype: TensorDtype::I8,
+                shape: &[d as u32, ff as u32],
+                data: &coda_down_i8,
+            },
+            TensorInput {
+                name: "coda.0.ffn_down.scale",
+                dtype: TensorDtype::F32,
+                shape: &[d as u32],
+                data: &coda_down_scales,
+            },
+        ];
+
+        let encoded = encode_finn_weights(&spec, &inputs).expect("encode archive");
+        let parsed = parse_finn_weights(encoded).expect("parse archive");
+        let slab = pack_weights_f16_slab(&parsed);
+
+        let expected_len = compute_weight_slab_elems(&spec);
+        assert_eq!(slab.len(), expected_len);
+
+        let shared_len = (INPUT_PLANES * d)
+            + (BOARD_SQUARES * d)
+            + (2 * d)
+            + (sg * BOARD_SQUARES * BOARD_SQUARES)
+            + d
+            + (5 * d)
+            + 5
+            + (64 * d)
+            + (64 * d)
+            + (3 * 64);
+        let per_layer = d
+            + (3 * d * d)
+            + (d * d)
+            + (d * 32)
+            + (sh * BOARD_SQUARES * 32)
+            + (spec.n_heads as usize * sg * sh)
+            + d
+            + (ff * d)
+            + (ff * d)
+            + (d * ff);
+
+        // Shared offsets.
+        assert_eq!(slab[0], f32_to_f16(1.5));
+        assert_eq!(slab[INPUT_PLANES * d + 3], f32_to_f16(-0.5));
+        let step_off = (INPUT_PLANES + BOARD_SQUARES) * d;
+        assert_eq!(slab[step_off], f32_to_f16(0.5));
+        assert_eq!(slab[step_off + d], f32_to_f16(0.25));
+        let gen_off = step_off + 2 * d;
+        assert_eq!(slab[gen_off + 7], f32_to_f16(2.0));
+        let final_ln_off = gen_off + sg * BOARD_SQUARES * BOARD_SQUARES;
+        assert_eq!(slab[final_ln_off], f32_to_f16(1.0));
+        let val_off = final_ln_off + d;
+        assert_eq!(slab[val_off], f32_to_f16(0.75));
+        let pol_from_off = val_off + 5 * d + 5;
+        assert_eq!(slab[pol_from_off + 1], f32_to_f16(-1.25));
+
+        // Prelude layer 0: default ln1_gamma=1.0, INT8 per-channel dequant on qkv_w.
+        let pre0 = shared_len;
+        assert_eq!(slab[pre0], f32_to_f16(1.0));
+        assert_eq!(slab[pre0 + d], f32_to_f16(1.25));
+        assert_eq!(slab[pre0 + d + d], f32_to_f16(-2.0));
+
+        // Loop layers 0 and 1 have distinct qkv_w values, and loop.0 smol_compress transposed [32, d] -> [d, 32].
+        let loop0 = shared_len + per_layer;
+        let loop1 = shared_len + 2 * per_layer;
+        assert_eq!(slab[loop0 + d], f32_to_f16(0.5));
+        assert_eq!(slab[loop1 + d], f32_to_f16(-0.5));
+        let loop0_comp_off = loop0 + d + 3 * d * d + d * d;
+        assert_eq!(slab[loop0_comp_off + 2 * 32 + 5], f32_to_f16(3.0));
+
+        // Coda layer 0: INT8 ffn_down element 0 = 4 * 0.5 = 2.0.
+        let coda0 = shared_len + 3 * per_layer;
+        let coda0_down_off = coda0 + per_layer - d * ff;
+        assert_eq!(slab[coda0_down_off], f32_to_f16(2.0));
     }
 }
