@@ -474,7 +474,8 @@ def convert_lichess_parquet_to_shards(
                     if 4 <= len(first_mv) <= 5:
                         pol_idx = uci_to_policy_index(first_mv, black_to_move=is_black)
                         if pol_idx is not None and 0 <= pol_idx < POLICY_SIZE:
-                            tf_planes.append(encode_fen_planes(fen))
+                            planes_arr, _ = encode_fen_planes(fen)
+                            tf_planes.append(planes_arr)
                             tf_wdl.append(cp_to_wdl_triplet(stm_cp))
                             tf_pol.append(pol_idx)
                             tf_mlh.append(est_mlh)
