@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
-from train.co_train import encode_fen_planes, uci_to_policy_index
-from train.data_ingest import cp_to_wdl_triplet
+from train.co_train import encode_fen_planes, encode_history_fens_planes, uci_to_policy_index
+from train.data_ingest import cp_to_wdl_triplet, pack_sparse_policy
 from train.models.looped_smolgen import POLICY_SIZE
 
 
@@ -23,6 +23,7 @@ def convert_selfplay_jsonl_to_npz(
     policy_temp: float = 1.0,
     ab_blend: float = 0.35,
     sample_weight: float = 1.5,
+    sparse_top_k: int = 0,
 ) -> dict[str, float]:
     """Build soft-policy (planes, wdl, policy, mlh, weight) shard from Finn search records."""
     planes_list: list[np.ndarray] = []
@@ -91,7 +92,11 @@ def convert_selfplay_jsonl_to_npz(
                 target_wdl = target_wdl / max(float(target_wdl.sum()), 1e-6)
 
                 mlh_val = float(np.clip(rec.get("mlh", 30.0), 1.0, 120.0))
-                planes_arr, _ = encode_fen_planes(fen)
+                hist_fens = rec.get("history_fens")
+                if isinstance(hist_fens, list) and hist_fens:
+                    planes_arr, _ = encode_history_fens_planes([str(h) for h in hist_fens])
+                else:
+                    planes_arr, _ = encode_fen_planes(fen)
                 planes_list.append(planes_arr)
                 wdl_list.append(target_wdl.astype(np.float32))
                 pol_list.append(pol)
@@ -102,14 +107,20 @@ def convert_selfplay_jsonl_to_npz(
         return {"records": 0.0}
 
     output_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        output_npz,
-        planes=np.stack(planes_list, axis=0),
-        wdl=np.stack(wdl_list, axis=0),
-        policy=np.stack(pol_list, axis=0),
-        mlh=np.asarray(mlh_list, dtype=np.float32),
-        weight=np.asarray(weights_list, dtype=np.float32),
-    )
+    pol_dense = np.stack(pol_list, axis=0)
+    payload: dict[str, np.ndarray] = {
+        "planes": np.stack(planes_list, axis=0),
+        "wdl": np.stack(wdl_list, axis=0),
+        "mlh": np.asarray(mlh_list, dtype=np.float32),
+        "weight": np.asarray(weights_list, dtype=np.float32),
+    }
+    if sparse_top_k > 0:
+        pol_idx, pol_prob = pack_sparse_policy(pol_dense, top_k=sparse_top_k)
+        payload["policy_idx"] = pol_idx
+        payload["policy_prob"] = pol_prob
+    else:
+        payload["policy"] = pol_dense
+    np.savez(output_npz, **payload)
     return {
         "records": float(len(planes_list)),
         "mean_mlh": float(np.mean(mlh_list)),
@@ -124,6 +135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--policy-temp", type=float, default=1.0)
     parser.add_argument("--ab-blend", type=float, default=0.35)
     parser.add_argument("--weight", type=float, default=1.5)
+    parser.add_argument("--sparse-top-k", type=int, default=32)
     args = parser.parse_args(argv)
     stats = convert_selfplay_jsonl_to_npz(
         args.input,
@@ -132,6 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_temp=args.policy_temp,
         ab_blend=args.ab_blend,
         sample_weight=args.weight,
+        sparse_top_k=args.sparse_top_k,
     )
     print(f"selfplay_gen summary: {stats}")
     return 0

@@ -812,7 +812,15 @@ impl HybridEngine {
         let ponder_move = final_info.pv.get(1).copied();
 
         if let Some(log) = &self.selfplay_log {
-            self.write_selfplay_record(log, root_id, root_pos, best_move, best_choice, final_ab);
+            self.write_selfplay_record(
+                log,
+                root_id,
+                root_pos,
+                &root_history,
+                best_move,
+                best_choice,
+                final_ab,
+            );
         }
 
         SearchResult {
@@ -822,11 +830,13 @@ impl HybridEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_selfplay_record(
         &self,
         log: &DisagreeLogHandle,
         root_id: NodeId,
         root_pos: &Position,
+        root_history: &[Position],
         best_move: Move,
         choice: Option<finn_mcgs::RootChoice>,
         final_ab: RootAbState,
@@ -854,13 +864,28 @@ impl HybridEngine {
         if visits_str.is_empty() {
             visits_str.push_str(&format!("[\"{}\",1]", best_move.to_uci()));
         }
+        let hist_slice = if root_history.len() > 8 {
+            &root_history[root_history.len() - 8..]
+        } else {
+            root_history
+        };
+        let mut hist_str = String::with_capacity(hist_slice.len() * 64);
+        for (i, pos) in hist_slice.iter().enumerate() {
+            if i > 0 {
+                hist_str.push(',');
+            }
+            hist_str.push('"');
+            hist_str.push_str(&pos.to_fen());
+            hist_str.push('"');
+        }
         let q = choice.map(|c| c.q).unwrap_or_else(|| root_node.avg_q());
         let wdl = root_node.avg_wdl();
         let mlh = root_node.mlh();
         let mlh_out = if mlh > 0.5 && mlh.is_finite() { mlh } else { 30.0 };
         let line = format!(
-            "{{\"fen\":\"{}\",\"best\":\"{}\",\"q\":{:.5},\"wdl\":[{:.5},{:.5},{:.5}],\"ab_cp\":{},\"mlh\":{:.2},\"visits\":[{}]}}\n",
+            "{{\"fen\":\"{}\",\"history_fens\":[{}],\"best\":\"{}\",\"q\":{:.5},\"wdl\":[{:.5},{:.5},{:.5}],\"ab_cp\":{},\"mlh\":{:.2},\"visits\":[{}]}}\n",
             root_pos.to_fen(),
+            hist_str,
             best_move.to_uci(),
             q,
             wdl[0],

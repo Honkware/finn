@@ -132,6 +132,50 @@ def encode_fen_planes(fen: str) -> tuple[np.ndarray, bool]:
     return planes, black_to_move
 
 
+def encode_history_fens_planes(history_fens: Sequence[str]) -> tuple[np.ndarray, bool]:
+    """Encode up to 8 chronological FENs into Finn's perspective-flipped [112, 64] uint8 planes."""
+    if not history_fens:
+        raise ValueError("history_fens must be non-empty")
+    current_fen = history_fens[-1]
+    planes, black_to_move = encode_fen_planes(current_fen)
+    if len(history_fens) == 1:
+        return planes, black_to_move
+
+    max_plies = min(8, len(history_fens))
+    # Build position repetition keys (board + side + castling + ep) matching Zobrist identity.
+    keys = [" ".join(f.strip().split()[:4]) for f in history_fens]
+    for t in range(max_plies):
+        hist_idx = len(history_fens) - 1 - t
+        base_plane = t * 13
+        if t > 0:
+            parts = history_fens[hist_idx].strip().split()
+            if len(parts) < 2:
+                continue
+            ranks = parts[0].split("/")
+            if len(ranks) != 8:
+                continue
+            for fen_rank_idx, rank_str in enumerate(ranks):
+                rank = 7 - fen_rank_idx
+                file_idx = 0
+                for ch in rank_str:
+                    if ch.isdigit():
+                        file_idx += int(ch)
+                        continue
+                    piece_idx = _PIECE_TO_INDEX.get(ch.lower())
+                    if piece_idx is None:
+                        continue
+                    is_white = ch.isupper()
+                    is_us = (not is_white) if black_to_move else is_white
+                    raw_sq = rank * 8 + file_idx
+                    sq = _flip_rank(raw_sq) if black_to_move else raw_sq
+                    planes[base_plane + (0 if is_us else 6) + piece_idx, sq] = 1
+                    file_idx += 1
+        if keys[hist_idx] in keys[:hist_idx]:
+            planes[base_plane + 12, :] = 1
+    return planes, black_to_move
+
+
+
 def uci_to_policy_index(uci: str, black_to_move: bool) -> int | None:
     """Map a UCI move string (e.g. 'e2e4', 'a7a8n') to its canonical 0..1857 policy index."""
     move = uci.strip().lower()

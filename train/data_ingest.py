@@ -283,6 +283,41 @@ def decode_v6_chunk_bytes(
     }
 
 
+def pack_sparse_policy(
+    dense_policy: np.ndarray, top_k: int = 32
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compress dense [N, 1858] soft policy into normalized Top-K (int16 idx, float16 prob)."""
+    n = int(dense_policy.shape[0])
+    k = max(1, min(int(top_k), POLICY_SIZE))
+    if n == 0:
+        return (
+            np.zeros((0, k), dtype=np.int16),
+            np.zeros((0, k), dtype=np.float16),
+        )
+    part_idx = np.argpartition(dense_policy, -k, axis=-1)[:, -k:]
+    part_vals = np.take_along_axis(dense_policy, part_idx, axis=-1)
+    order = np.argsort(-part_vals, axis=-1)
+    top_idx = np.take_along_axis(part_idx, order, axis=-1)
+    top_vals = np.take_along_axis(part_vals, order, axis=-1).astype(np.float32, copy=False)
+    top_vals = np.where(top_vals > 0.0, top_vals, 0.0)
+    sums = top_vals.sum(axis=-1, keepdims=True)
+    top_vals = np.where(sums > 1e-6, top_vals / np.maximum(sums, 1e-6), 0.0)
+    top_idx = np.where(top_vals > 0.0, top_idx, 0)
+    return top_idx.astype(np.int16), top_vals.astype(np.float16)
+
+
+def _decode_v6_gz_worker(
+    args: tuple[bytes, float, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]:
+    gz_bytes, result_blend, stride, sparse_top_k = args
+    raw = gzip.decompress(gz_bytes)
+    dec = decode_v6_chunk_bytes(raw, result_blend=result_blend, stride=stride)
+    if sparse_top_k > 0:
+        pol_idx, pol_prob = pack_sparse_policy(dec["policy"], top_k=sparse_top_k)
+        return dec["planes"], dec["wdl"], pol_idx, pol_prob, dec["mlh"]
+    return dec["planes"], dec["wdl"], dec["policy"], None, dec["mlh"]
+
+
 def convert_lc0_v6_sources_to_npz(
     sources: Sequence[Path],
     out_dir: Path,
@@ -291,81 +326,143 @@ def convert_lc0_v6_sources_to_npz(
     shard_size: int = 50_000,
     stride: int = 2,
     result_blend: float = 0.5,
+    sparse_top_k: int = 0,
+    workers: int = 1,
 ) -> dict[str, int]:
     """Stream Lc0 V6 .tar or .gz files into compact .npz shards for train_transformer.py."""
     out_dir.mkdir(parents=True, exist_ok=True)
     buf_planes: list[np.ndarray] = []
     buf_wdl: list[np.ndarray] = []
     buf_pol: list[np.ndarray] = []
+    buf_pol_prob: list[np.ndarray] = []
     buf_mlh: list[np.ndarray] = []
     buf_count = 0
     total_written = 0
     shards_written = 0
 
-    def flush_shard() -> None:
+    def flush_shard(force: bool = False) -> None:
         nonlocal buf_count, total_written, shards_written
-        if buf_count == 0:
+        if buf_count == 0 or (not force and buf_count < shard_size):
             return
-        planes = np.concatenate(buf_planes, axis=0)[:shard_size]
-        wdl = np.concatenate(buf_wdl, axis=0)[:shard_size]
-        pol = np.concatenate(buf_pol, axis=0)[:shard_size]
-        mlh = np.concatenate(buf_mlh, axis=0)[:shard_size]
-        shard_path = out_dir / f"lc0_v6_shard_{shards_written:04d}.npz"
-        np.savez(
-            shard_path,
-            planes=planes,
-            wdl=wdl,
-            policy=pol,
-            mlh=mlh,
-            weight=np.ones(len(mlh), dtype=np.float32),
-        )
-        total_written += len(mlh)
-        shards_written += 1
+        planes_all = np.concatenate(buf_planes, axis=0)
+        wdl_all = np.concatenate(buf_wdl, axis=0)
+        pol_all = np.concatenate(buf_pol, axis=0)
+        mlh_all = np.concatenate(buf_mlh, axis=0)
+        prob_all = np.concatenate(buf_pol_prob, axis=0) if sparse_top_k > 0 else None
+
         buf_planes.clear()
         buf_wdl.clear()
         buf_pol.clear()
+        buf_pol_prob.clear()
         buf_mlh.clear()
-        buf_count = 0
 
-    def consume_gz_bytes(gz_bytes: bytes) -> None:
+        offset = 0
+        total_buf = int(mlh_all.shape[0])
+        while offset < total_buf:
+            rem = total_buf - offset
+            if not force and rem < shard_size:
+                break
+            take = min(shard_size, rem)
+            end = offset + take
+            shard_path = out_dir / f"lc0_v6_shard_{shards_written:04d}.npz"
+            payload: dict[str, np.ndarray] = {
+                "planes": planes_all[offset:end],
+                "wdl": wdl_all[offset:end],
+                "mlh": mlh_all[offset:end],
+                "weight": np.ones(take, dtype=np.float32),
+            }
+            if sparse_top_k > 0 and prob_all is not None:
+                payload["policy_idx"] = pol_all[offset:end]
+                payload["policy_prob"] = prob_all[offset:end]
+            else:
+                payload["policy"] = pol_all[offset:end]
+            np.savez(shard_path, **payload)
+            total_written += take
+            shards_written += 1
+            offset = end
+
+        if offset < total_buf:
+            buf_planes.append(planes_all[offset:])
+            buf_wdl.append(wdl_all[offset:])
+            buf_pol.append(pol_all[offset:])
+            if sparse_top_k > 0 and prob_all is not None:
+                buf_pol_prob.append(prob_all[offset:])
+            buf_mlh.append(mlh_all[offset:])
+            buf_count = total_buf - offset
+        else:
+            buf_count = 0
+
+    def append_decoded(
+        planes: np.ndarray,
+        wdl: np.ndarray,
+        pol: np.ndarray,
+        pol_prob: np.ndarray | None,
+        mlh: np.ndarray,
+    ) -> None:
         nonlocal buf_count
-        raw = gzip.decompress(gz_bytes)
-        decoded = decode_v6_chunk_bytes(raw, result_blend=result_blend, stride=stride)
-        n = int(decoded["mlh"].shape[0])
+        n = int(mlh.shape[0])
         if n == 0:
             return
         rem = max_positions - (total_written + buf_count)
         if rem <= 0:
             return
         if n > rem:
-            for k in ("planes", "wdl", "policy", "mlh"):
-                decoded[k] = decoded[k][:rem]
+            planes = planes[:rem]
+            wdl = wdl[:rem]
+            pol = pol[:rem]
+            if pol_prob is not None:
+                pol_prob = pol_prob[:rem]
+            mlh = mlh[:rem]
             n = rem
-        buf_planes.append(decoded["planes"])
-        buf_wdl.append(decoded["wdl"])
-        buf_pol.append(decoded["policy"])
-        buf_mlh.append(decoded["mlh"])
+        buf_planes.append(planes)
+        buf_wdl.append(wdl)
+        buf_pol.append(pol)
+        if pol_prob is not None:
+            buf_pol_prob.append(pol_prob)
+        buf_mlh.append(mlh)
         buf_count += n
         if buf_count >= shard_size:
-            flush_shard()
+            flush_shard(force=False)
 
-    for src in sources:
-        if total_written + buf_count >= max_positions:
-            break
-        if src.suffix == ".tar" or src.name.endswith(".tar"):
-            with tarfile.open(src, "r") as tf:
-                for member in tf:
+    def _iter_gz_payloads() -> Any:
+        for src in sources:
+            if src.suffix == ".tar" or src.name.endswith(".tar"):
+                with tarfile.open(src, "r") as tf:
+                    for member in tf:
+                        if not member.isfile() or not member.name.endswith(".gz"):
+                            continue
+                        fh = tf.extractfile(member)
+                        if fh is not None:
+                            yield fh.read()
+            elif src.suffix == ".gz":
+                yield src.read_bytes()
+
+    if workers > 1:
+        batch_cap = max(32, workers * 16)
+        pending: list[tuple[bytes, float, int, int]] = []
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            for gz_bytes in _iter_gz_payloads():
+                if total_written + buf_count >= max_positions:
+                    break
+                pending.append((gz_bytes, result_blend, stride, sparse_top_k))
+                if len(pending) >= batch_cap:
+                    for res in pool.map(_decode_v6_gz_worker, pending, chunksize=4):
+                        append_decoded(*res)
+                        if total_written + buf_count >= max_positions:
+                            break
+                    pending.clear()
+            if pending and total_written + buf_count < max_positions:
+                for res in pool.map(_decode_v6_gz_worker, pending, chunksize=4):
+                    append_decoded(*res)
                     if total_written + buf_count >= max_positions:
                         break
-                    if not member.isfile() or not member.name.endswith(".gz"):
-                        continue
-                    fh = tf.extractfile(member)
-                    if fh is not None:
-                        consume_gz_bytes(fh.read())
-        elif src.suffix == ".gz":
-            consume_gz_bytes(src.read_bytes())
+    else:
+        for gz_bytes in _iter_gz_payloads():
+            if total_written + buf_count >= max_positions:
+                break
+            append_decoded(*_decode_v6_gz_worker((gz_bytes, result_blend, stride, sparse_top_k)))
 
-    flush_shard()
+    flush_shard(force=True)
     return {"positions": total_written, "shards": shards_written}
 
 
@@ -880,6 +977,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_v6.add_argument("--max-positions", type=int, default=200_000)
     p_v6.add_argument("--shard-size", type=int, default=50_000)
     p_v6.add_argument("--stride", type=int, default=2)
+    p_v6.add_argument("--sparse-top-k", type=int, default=32)
+    p_v6.add_argument("--workers", type=int, default=1)
 
     p_li = sub.add_parser("lichess", help="Convert Lichess Stockfish Parquet into NNUE/Transformer shards")
     p_li.add_argument("--input", type=Path, nargs="+", required=True)
@@ -897,6 +996,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_positions=args.max_positions,
             shard_size=args.shard_size,
             stride=args.stride,
+            sparse_top_k=args.sparse_top_k,
+            workers=args.workers,
         )
     else:
         summary = convert_lichess_parquet_to_shards(

@@ -42,6 +42,7 @@ class TrainingBatch:
     policy: torch.Tensor
     mlh: torch.Tensor
     weight: torch.Tensor
+    policy_prob: torch.Tensor | None = None
 
     def to(self, device: torch.device | str) -> TrainingBatch:
         return TrainingBatch(
@@ -50,6 +51,11 @@ class TrainingBatch:
             policy=self.policy.to(device, non_blocking=True),
             mlh=self.mlh.to(device, non_blocking=True),
             weight=self.weight.to(device, non_blocking=True),
+            policy_prob=(
+                self.policy_prob.to(device, non_blocking=True)
+                if self.policy_prob is not None
+                else None
+            ),
         )
 
 
@@ -73,7 +79,11 @@ def compute_multitask_loss(
     logvar = out_t2.uncertainty_logvar.float()
     het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred - q_target).pow(2) + logvar)
 
-    if batch.policy.ndim == 1:
+    if batch.policy_prob is not None:
+        log_probs = F.log_softmax(out_t2.policy_logits.float(), dim=-1)
+        gathered = log_probs.gather(-1, batch.policy.long())
+        policy_per = -(batch.policy_prob.float() * gathered).sum(dim=-1)
+    elif batch.policy.ndim == 1:
         policy_per = F.cross_entropy(out_t2.policy_logits.float(), batch.policy.long(), reduction="none")
     else:
         policy_target = batch.policy.float()
@@ -122,8 +132,41 @@ def compute_multitask_loss(
     return total, metrics
 
 
+def _pack_dense_policy_top_k(dense: np.ndarray, top_k: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    n = int(dense.shape[0])
+    k = max(1, min(int(top_k), POLICY_SIZE))
+    part_idx = np.argpartition(dense, -k, axis=-1)[:, -k:]
+    part_vals = np.take_along_axis(dense, part_idx, axis=-1)
+    order = np.argsort(-part_vals, axis=-1)
+    top_idx = np.take_along_axis(part_idx, order, axis=-1)
+    top_vals = np.take_along_axis(part_vals, order, axis=-1).astype(np.float32, copy=False)
+    top_vals = np.where(top_vals > 0.0, top_vals, 0.0)
+    sums = top_vals.sum(axis=-1, keepdims=True)
+    top_vals = np.where(sums > 1e-6, top_vals / np.maximum(sums, 1e-6), 0.0)
+    top_idx = np.where(top_vals > 0.0, top_idx, 0)
+    return top_idx.astype(np.int16), top_vals.astype(np.float16)
+
+
+def _pad_sparse_width(
+    idx: np.ndarray, prob: np.ndarray, target_k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    cur_k = int(idx.shape[1])
+    if cur_k == target_k:
+        return idx, prob
+    if cur_k > target_k:
+        sub_idx = idx[:, :target_k]
+        sub_prob = prob[:, :target_k].astype(np.float32)
+        sums = sub_prob.sum(axis=-1, keepdims=True)
+        sub_prob = np.where(sums > 1e-6, sub_prob / np.maximum(sums, 1e-6), 0.0)
+        return sub_idx, sub_prob.astype(np.float16)
+    pad = target_k - cur_k
+    out_idx = np.pad(idx, ((0, 0), (0, pad)), mode="constant", constant_values=0)
+    out_prob = np.pad(prob, ((0, 0), (0, pad)), mode="constant", constant_values=0.0)
+    return out_idx, out_prob
+
+
 class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Loads one or more .npz shards containing planes, wdl, policy, mlh, and optional weights."""
+    """Loads one or more .npz shards supporting 1D hard, 2D dense soft, and sparse Top-K soft policies."""
 
     def __init__(self, path: Path | Sequence[Path]) -> None:
         if isinstance(path, Path):
@@ -135,7 +178,7 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
 
         planes_list: list[np.ndarray] = []
         wdl_list: list[np.ndarray] = []
-        policy_list: list[np.ndarray] = []
+        pol_entries: list[tuple[str, np.ndarray, np.ndarray | None]] = []
         mlh_list: list[np.ndarray] = []
         weight_list: list[np.ndarray] = []
 
@@ -143,12 +186,20 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
             with np.load(shard) as data:
                 planes_arr = np.asarray(data["planes"], dtype=np.uint8)
                 wdl_arr = np.asarray(data["wdl"], dtype=np.float32)
-                pol_raw = data["policy"]
-                policy_arr = (
-                    np.asarray(pol_raw, dtype=np.int64)
-                    if pol_raw.ndim == 1
-                    else np.asarray(pol_raw, dtype=np.float32)
-                )
+                if "policy_idx" in data and "policy_prob" in data:
+                    pol_entries.append(
+                        (
+                            "sparse",
+                            np.asarray(data["policy_idx"], dtype=np.int16),
+                            np.asarray(data["policy_prob"], dtype=np.float16),
+                        )
+                    )
+                else:
+                    pol_raw = data["policy"]
+                    if pol_raw.ndim == 1:
+                        pol_entries.append(("hard", np.asarray(pol_raw, dtype=np.int64), None))
+                    else:
+                        pol_entries.append(("dense", np.asarray(pol_raw, dtype=np.float32), None))
                 mlh_arr = np.asarray(data["mlh"], dtype=np.float32)
                 if "weight" in data:
                     w_arr = np.asarray(data["weight"], dtype=np.float32)
@@ -157,19 +208,41 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
 
                 planes_list.append(planes_arr)
                 wdl_list.append(wdl_arr)
-                policy_list.append(policy_arr)
                 mlh_list.append(mlh_arr)
                 weight_list.append(w_arr)
 
-        if any(p.ndim == 1 for p in policy_list) and any(p.ndim == 2 for p in policy_list):
-            policy_list = [
-                np.argmax(p, axis=-1).astype(np.int64) if p.ndim == 2 else p
-                for p in policy_list
-            ]
+        kinds = {k for k, _, _ in pol_entries}
+        self.policy_prob: torch.Tensor | None = None
+        if kinds == {"hard"}:
+            self.policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
+        elif kinds == {"dense"}:
+            self.policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
+        else:
+            # Unify any mixture of sparse, dense soft, and 1D hard shards into Top-K sparse soft
+            # policy so soft MCTS/Lc0/self-play distributions are never collapsed to 1-hot argmax.
+            sparse_widths = [int(a.shape[1]) for k, a, _ in pol_entries if k == "sparse"]
+            target_k = max(sparse_widths) if sparse_widths else 32
+            idx_list: list[np.ndarray] = []
+            prob_list: list[np.ndarray] = []
+            for kind, arr, prob_arr in pol_entries:
+                if kind == "sparse":
+                    assert prob_arr is not None
+                    p_idx, p_prob = _pad_sparse_width(arr, prob_arr, target_k)
+                elif kind == "dense":
+                    p_idx, p_prob = _pack_dense_policy_top_k(arr, top_k=target_k)
+                else:
+                    n_rows = int(arr.shape[0])
+                    p_idx = np.zeros((n_rows, target_k), dtype=np.int16)
+                    p_prob = np.zeros((n_rows, target_k), dtype=np.float16)
+                    p_idx[:, 0] = arr.astype(np.int16)
+                    p_prob[:, 0] = np.float16(1.0)
+                idx_list.append(p_idx)
+                prob_list.append(p_prob)
+            self.policy = torch.from_numpy(np.concatenate(idx_list, axis=0))
+            self.policy_prob = torch.from_numpy(np.concatenate(prob_list, axis=0))
 
         self.planes = torch.from_numpy(np.concatenate(planes_list, axis=0))
         self.wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
-        self.policy = torch.from_numpy(np.concatenate(policy_list, axis=0))
         self.mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
         self.weight = torch.from_numpy(np.concatenate(weight_list, axis=0))
 
@@ -245,6 +318,7 @@ def train_stage1(
     max_ram_shards: int = 0,
     log_every: int = 0,
     compile_model: bool = False,
+    zero_history_init: bool = False,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT."""
@@ -262,6 +336,9 @@ def train_stage1(
         ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
         state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
         model.load_state_dict(state)
+    if zero_history_init:
+        with torch.no_grad():
+            model.input_proj.weight[:, 13:104].zero_()
 
     optimizer = MuonAdamW.from_model(
         model,
@@ -361,12 +438,18 @@ def train_stage1(
             end = min(n_samples, cursor + batch_size)
             idx = perm[cursor:end]
             cursor = end
+            pol_prob_batch = (
+                dataset.policy_prob[idx].to(device, non_blocking=True)
+                if dataset.policy_prob is not None
+                else None
+            )
             batch = TrainingBatch(
                 planes=dataset.planes[idx].to(device, non_blocking=True).float(),
                 wdl=dataset.wdl[idx].to(device, non_blocking=True),
                 policy=dataset.policy[idx].to(device, non_blocking=True),
                 mlh=dataset.mlh[idx].to(device, non_blocking=True),
                 weight=dataset.weight[idx].to(device, non_blocking=True),
+                policy_prob=pol_prob_batch,
             )
 
         optimizer.zero_grad(set_to_none=True)
@@ -386,7 +469,13 @@ def train_stage1(
 
         with torch.no_grad():
             pred_top1 = out_t2.policy_logits.argmax(dim=-1)
-            tgt_top1 = batch.policy if batch.policy.ndim == 1 else batch.policy.argmax(dim=-1)
+            if batch.policy_prob is not None:
+                best_k = batch.policy_prob.argmax(dim=-1, keepdim=True)
+                tgt_top1 = batch.policy.gather(-1, best_k).squeeze(-1).long()
+            elif batch.policy.ndim == 1:
+                tgt_top1 = batch.policy.long()
+            else:
+                tgt_top1 = batch.policy.argmax(dim=-1)
             last_top1 = float((pred_top1 == tgt_top1).float().mean().item())
 
         if step == 0:
@@ -448,6 +537,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA")
+    parser.add_argument(
+        "--zero-history-init",
+        action="store_true",
+        help="Zero input_proj history channels [13:104] after loading resume checkpoint",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
@@ -476,6 +570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
         compile_model=args.compile,
+        zero_history_init=args.zero_history_init,
         seed=args.seed,
     )
     print(
