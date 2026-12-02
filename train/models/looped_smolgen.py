@@ -27,6 +27,8 @@ DTYPE_SIZES: dict[int, int] = {DTYPE_F32: 4, DTYPE_F16: 2, DTYPE_I8: 1}
 BOARD_SQUARES = 64
 BASE_POLICY_MOVES = 1792
 POLICY_SIZE = 1858
+SMOLGEN_COMPRESS_DIM = 32
+POLICY_DIM = 64
 
 
 @dataclass(slots=True, frozen=True)
@@ -67,8 +69,24 @@ class LoopedSmolgenConfig:
             k_tier1=2,
             k_tier2=4,
             n_coda=2,
-            smolgen_hidden=64,
+            smolgen_hidden=256,
             smolgen_gen_sz=256,
+        )
+
+    @classmethod
+    def medium(cls) -> LoopedSmolgenConfig:
+        """~26M unique parameters: fast high-kn/s backbone for rapid Colab training and SPRT."""
+        return cls(
+            d_model=384,
+            n_heads=12,
+            d_ff=1024,
+            n_prelude=1,
+            n_loop_layers=4,
+            k_tier1=2,
+            k_tier2=4,
+            n_coda=1,
+            smolgen_hidden=128,
+            smolgen_gen_sz=128,
         )
 
     @classmethod
@@ -83,7 +101,7 @@ class LoopedSmolgenConfig:
             k_tier1=1,
             k_tier2=2,
             n_coda=1,
-            smolgen_hidden=16,
+            smolgen_hidden=32,
             smolgen_gen_sz=32,
         )
 
@@ -148,7 +166,7 @@ def build_policy_index_tables() -> tuple[list[int], list[int], list[int], list[i
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
@@ -183,7 +201,7 @@ class QatLinear(nn.Linear):
 
 
 class SmolgenAttention(nn.Module):
-    """Multi-head self-attention with dynamic board-level Smolgen logit bias."""
+    """Multi-head self-attention with dynamic board-level Smolgen logit bias matching CUDA kernels."""
 
     def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
         super().__init__()
@@ -198,25 +216,25 @@ class SmolgenAttention(nn.Module):
         self.out_proj = QatLinear(cfg.d_model, cfg.d_model, bias=False, qat_enabled=qat_enabled)
 
         self.smolgen_compress = QatLinear(
-            cfg.d_model, cfg.smolgen_hidden, bias=False, qat_enabled=qat_enabled
+            cfg.d_model, SMOLGEN_COMPRESS_DIM, bias=False, qat_enabled=qat_enabled
         )
         self.smolgen_fc1 = QatLinear(
-            BOARD_SQUARES * cfg.smolgen_hidden,
-            cfg.smolgen_gen_sz,
-            bias=True,
+            BOARD_SQUARES * SMOLGEN_COMPRESS_DIM,
+            cfg.smolgen_hidden,
+            bias=False,
             qat_enabled=qat_enabled,
         )
-        self.smolgen_norm = nn.LayerNorm(cfg.smolgen_gen_sz)
+        self.smolgen_norm = nn.LayerNorm(cfg.smolgen_hidden, eps=1e-5, elementwise_affine=False)
         self.smolgen_fc2 = QatLinear(
-            cfg.smolgen_gen_sz,
+            cfg.smolgen_hidden,
             cfg.n_heads * cfg.smolgen_gen_sz,
-            bias=True,
+            bias=False,
             qat_enabled=qat_enabled,
         )
 
     def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
         bsz = x.shape[0]
-        comp = self.smolgen_compress(x).reshape(bsz, BOARD_SQUARES * self.smolgen_hidden)
+        comp = self.smolgen_compress(x).reshape(bsz, BOARD_SQUARES * SMOLGEN_COMPRESS_DIM)
         mid = F.silu(self.smolgen_norm(self.smolgen_fc1(comp)))
         head_gen = F.silu(self.smolgen_fc2(mid)).view(bsz, self.n_heads, self.smolgen_gen_sz)
         bias = torch.matmul(head_gen, smolgen_weight_gen).view(
@@ -262,15 +280,15 @@ class TransformerBlock(nn.Module):
 
 
 class PolicyHead(nn.Module):
-    """Factorized bilinear from/to policy head gathered into 1858 canonical Lc0 moves."""
+    """Factorized bilinear 64-dim from/to policy head gathered into 1858 canonical Lc0 moves."""
 
     def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
         super().__init__()
-        d_policy = max(32, cfg.d_model // 6)
+        d_policy = POLICY_DIM
         self.scale = d_policy**-0.5
         self.from_proj = QatLinear(cfg.d_model, d_policy, bias=False, qat_enabled=qat_enabled)
         self.to_proj = QatLinear(cfg.d_model, d_policy, bias=False, qat_enabled=qat_enabled)
-        self.underpromo_proj = QatLinear(d_policy, 3, bias=True, qat_enabled=qat_enabled)
+        self.underpromo_proj = QatLinear(d_policy, 3, bias=False, qat_enabled=qat_enabled)
 
         from_sq, to_sq, promo_file, promo_kind = build_policy_index_tables()
         self.register_buffer("from_idx", torch.tensor(from_sq, dtype=torch.long), persistent=False)
@@ -303,7 +321,9 @@ class LoopedSmolgenNet(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        self.input_proj = QatLinear(cfg.input_planes, cfg.d_model, bias=True, qat_enabled=qat_enabled)
+        self.input_proj = QatLinear(
+            cfg.input_planes, cfg.d_model, bias=False, qat_enabled=qat_enabled
+        )
         self.pos_embed = nn.Parameter(torch.empty(1, BOARD_SQUARES, cfg.d_model))
         self.smolgen_weight_gen = nn.Parameter(
             torch.empty(cfg.smolgen_gen_sz, BOARD_SQUARES * BOARD_SQUARES)
@@ -321,21 +341,9 @@ class LoopedSmolgenNet(nn.Module):
         )
         self.final_norm = RMSNorm(cfg.d_model)
 
-        self.wdl_head = nn.Sequential(
-            QatLinear(cfg.d_model, cfg.d_model // 2, bias=True, qat_enabled=qat_enabled),
-            nn.SiLU(),
-            QatLinear(cfg.d_model // 2, 3, bias=True, qat_enabled=qat_enabled),
-        )
-        self.uncertainty_head = nn.Sequential(
-            QatLinear(cfg.d_model, max(16, cfg.d_model // 4), bias=True, qat_enabled=qat_enabled),
-            nn.SiLU(),
-            QatLinear(max(16, cfg.d_model // 4), 1, bias=True, qat_enabled=qat_enabled),
-        )
-        self.mlh_head = nn.Sequential(
-            QatLinear(cfg.d_model, max(16, cfg.d_model // 4), bias=True, qat_enabled=qat_enabled),
-            nn.SiLU(),
-            QatLinear(max(16, cfg.d_model // 4), 1, bias=True, qat_enabled=qat_enabled),
-        )
+        # Unified 5-output head matching CUDA finn_output_heads_kernel:
+        # [w_logit, d_logit, l_logit, uncertainty_logvar, mlh_raw].
+        self.value_head = QatLinear(cfg.d_model, 5, bias=True, qat_enabled=qat_enabled)
         self.policy_head = PolicyHead(cfg, qat_enabled=qat_enabled)
 
         self._reset_parameters()
@@ -385,10 +393,11 @@ class LoopedSmolgenNet(nn.Module):
             x = block(x, self.smolgen_weight_gen)
         h = self.final_norm(x)
         pooled = h.mean(dim=1)
+        head_out = self.value_head(pooled)
         return ModelOutput(
-            wdl_logits=self.wdl_head(pooled),
-            uncertainty_logvar=self.uncertainty_head(pooled).squeeze(-1).clamp(-8.0, 4.0),
-            mlh=F.softplus(self.mlh_head(pooled).squeeze(-1)),
+            wdl_logits=head_out[:, :3],
+            uncertainty_logvar=head_out[:, 3].clamp(-8.0, 4.0),
+            mlh=F.softplus(head_out[:, 4]),
             policy_logits=self.policy_head(h),
         )
 
