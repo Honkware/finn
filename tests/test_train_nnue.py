@@ -205,3 +205,96 @@ def test_train_export_fnnue_v2_8buckets_and_rust_load(tmp_path: Path) -> None:
     assert "readyok" in proc.stdout
     assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
 
+
+def test_train_export_fnnue_v3_king_buckets_and_rust_load(tmp_path: Path) -> None:
+    import numpy as np
+    from train.train_nnue import (
+        FILE_LEN_V3,
+        KING_BUCKETS,
+        MAGIC_V3,
+        NUM_FEATURES_V3,
+        OUTPUT_BUCKETS,
+        ThreatNnue,
+        _build_padded_feature_matrix,
+        _remap_padded_v1_to_v3,
+        remap_v1_features_to_v3,
+    )
+
+    fens = [
+        STARTPOS_FEN,
+        "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+        "2kr3r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 b - - 2 9",
+        "4k3/8/8/8/3K4/8/4Q3/8 w - - 0 1",
+    ]
+    # Verify vectorized CSR remap matches scalar remap_v1_features_to_v3 bit-for-bit.
+    w_idx, w_off, b_idx, b_off, stms = [], [0], [], [0], []
+    for fen in fens:
+        wf, bf, stm = extract_fen_features(fen)
+        w_idx.extend(wf)
+        w_off.append(len(w_idx))
+        b_idx.extend(bf)
+        b_off.append(len(b_idx))
+        stms.append(stm)
+    stm_v1, ntm_v1 = _build_padded_feature_matrix(
+        np.asarray(w_idx, dtype=np.int16),
+        np.asarray(w_off, dtype=np.int64),
+        np.asarray(b_idx, dtype=np.int16),
+        np.asarray(b_off, dtype=np.int64),
+        np.asarray(stms, dtype=np.uint8),
+        pad_idx=NUM_FEATURES,
+    )
+    stm_v3 = _remap_padded_v1_to_v3(stm_v1)
+    for i, fen in enumerate(fens):
+        wf, bf, stm = extract_fen_features(fen)
+        expected = remap_v1_features_to_v3(wf if stm == 0 else bf)
+        got = [int(x) for x in stm_v3[i] if int(x) != NUM_FEATURES_V3]
+        assert got == expected
+
+    shard_path = tmp_path / "nnue_v3.jsonl"
+    rows = [
+        {"fen": fens[0], "wdl_target": 0.5, "weight": 1.0},
+        {"fen": fens[1], "wdl_target": 0.55, "weight": 1.0},
+        {"fen": fens[2], "wdl_target": 0.45, "weight": 1.0},
+        {"fen": fens[3], "wdl_target": 0.98, "weight": 1.5},
+    ]
+    shard_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    samples = load_jsonl_samples([shard_path], king_buckets=KING_BUCKETS)
+    cfg = NnueTrainConfig(steps=4, batch_size=4, lr=1e-2, seed=17, device="cpu")
+    model, losses = train_nnue(
+        samples,
+        cfg,
+        model=ThreatNnue(num_buckets=OUTPUT_BUCKETS, king_buckets=KING_BUCKETS),
+    )
+    assert losses[-1] < losses[0]
+
+    nnue_path = export_fnnue(model, tmp_path / "trained_k8b8.fnnue")
+    raw = nnue_path.read_bytes()
+    assert len(raw) == FILE_LEN_V3
+    magic, n_feat, l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:24])
+    assert (magic, n_feat, l1, qa, qb, scale, buckets) == (
+        MAGIC_V3,
+        NUM_FEATURES_V3,
+        L1_SIZE,
+        QA,
+        QB,
+        EVAL_SCALE,
+        OUTPUT_BUCKETS,
+    )
+    assert struct.unpack("<I", raw[-4:])[0] == (zlib.crc32(raw[:-4]) & 0xFFFF_FFFF)
+
+    finn_bin = REPO_ROOT / "target" / "release" / "finn"
+    subprocess.run(["cargo", "build", "--release", "--bin", "finn"], cwd=str(REPO_ROOT), check=True)
+    proc = subprocess.run(
+        [str(finn_bin)],
+        input=f"uci\nsetoption name NnueFile value {nnue_path}\nisready\nposition startpos\ngo movetime 40\nquit\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"finn exited {proc.returncode}: {proc.stderr}"
+    assert "engine rebuild failed" not in (proc.stdout + proc.stderr).lower()
+    assert "readyok" in proc.stdout
+    assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
+
+

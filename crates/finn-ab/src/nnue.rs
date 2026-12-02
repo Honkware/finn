@@ -6,9 +6,11 @@ use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
 
 pub const L1_SIZE: usize = 512;
 pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
+pub const KING_BUCKETS: usize = 8;
 pub const THREAT_SQ_BUCKETS: usize = 8;
 pub const THREAT_FEATURES: usize = 2 * 6 * THREAT_SQ_BUCKETS * 2;
 pub const NUM_FEATURES: usize = HALF_PS_FEATURES + THREAT_FEATURES;
+pub const NUM_FEATURES_V3: usize = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEATURES;
 
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
@@ -17,6 +19,7 @@ pub const OUTPUT_BUCKETS: usize = 8;
 
 pub const MAGIC: &[u8; 8] = b"FNNUE001";
 pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
+pub const MAGIC_V3: &[u8; 8] = b"FNNUE003";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
@@ -24,6 +27,9 @@ const FILE_LEN: usize = HEADER_LEN + PAYLOAD_LEN + 4;
 const PAYLOAD_LEN_V2: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + OUTPUT_BUCKETS * (2 * L1_SIZE + 4);
 const FILE_LEN_V2: usize = HEADER_LEN + PAYLOAD_LEN_V2 + 4;
+const PAYLOAD_LEN_V3: usize =
+    L1_SIZE * 2 + NUM_FEATURES_V3 * L1_SIZE * 2 + OUTPUT_BUCKETS * (2 * L1_SIZE + 4);
+const FILE_LEN_V3: usize = HEADER_LEN + PAYLOAD_LEN_V3 + 4;
 
 #[inline]
 pub const fn output_bucket(piece_count: u32) -> usize {
@@ -33,6 +39,50 @@ pub const fn output_bucket(piece_count: u32) -> usize {
     } else {
         raw as usize
     }
+}
+
+/// Maps a perspective's king square to a horizontally-mirrored bucket in `0..8` and mirror flag.
+#[inline]
+pub const fn king_bucket_and_mirror(persp: Color, king_sq: Square) -> (usize, bool) {
+    let osq = orient_square(persp, king_sq);
+    let file = osq & 7;
+    let rank = osq >> 3;
+    let mirror = file >= 4;
+    let mf = if mirror { 7 - file } else { file };
+    let bucket = match rank {
+        0 => {
+            if mf <= 1 {
+                0
+            } else if mf == 2 {
+                1
+            } else {
+                2
+            }
+        }
+        1 => {
+            if mf <= 1 {
+                3
+            } else {
+                4
+            }
+        }
+        2 | 3 => 5,
+        4 | 5 => 6,
+        _ => 7,
+    };
+    (bucket, mirror)
+}
+
+#[inline]
+pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (usize, bool) {
+    if king_buckets <= 1 {
+        return (0, false);
+    }
+    let kbb = pos.color_bb[persp.index()] & pos.piece_bb[Piece::King.index()];
+    if kbb == 0 {
+        return (0, false);
+    }
+    king_bucket_and_mirror(persp, Square(kbb.trailing_zeros() as u8))
 }
 
 #[repr(C, align(64))]
@@ -61,12 +111,13 @@ impl Default for AlignedOutWeights {
     }
 }
 
-/// Compact Threat-Input SCReLU NNUE weights (HalfPS + pairwise attack/defense features,
-/// 8 material-phase output buckets with backward-compatible FNNUE001 loading).
+/// Threat-Input SCReLU NNUE weights supporting FNNUE001 (1-bucket), FNNUE002 (8 output buckets),
+/// and FNNUE003 (8 horizontally-mirrored king buckets x 8 material output buckets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnueWeights {
+    pub king_buckets: usize,
     pub ft_biases: AlignedL1,
-    pub ft_weights: Box<[AlignedL1; NUM_FEATURES]>,
+    pub ft_weights: Box<[AlignedL1]>,
     pub out_weights: Box<[AlignedOutWeights; OUTPUT_BUCKETS]>,
     pub out_biases: [i32; OUTPUT_BUCKETS],
 }
@@ -105,6 +156,27 @@ pub const fn half_ps_feature(persp: Color, piece_color: Color, piece: Piece, sq:
 }
 
 #[inline]
+pub const fn half_k_ps_feature(
+    persp: Color,
+    king_bucket: usize,
+    mirror: bool,
+    piece_color: Color,
+    piece: Piece,
+    sq: Square,
+) -> usize {
+    let rel_color = if (piece_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    let mut osq = orient_square(persp, sq);
+    if mirror {
+        osq ^= 7;
+    }
+    king_bucket * HALF_PS_FEATURES + rel_color * 384 + piece.index() * 64 + osq
+}
+
+#[inline]
 pub const fn threat_sq_bucket(persp: Color, sq: Square) -> usize {
     let osq = orient_square(persp, sq);
     let rank_band = osq >> 4;
@@ -122,22 +194,36 @@ pub const fn threat_feature(
     sq: Square,
     defended: bool,
 ) -> usize {
+    threat_feature_with_offset(HALF_PS_FEATURES, persp, victim_color, victim_piece, sq, defended)
+}
+
+#[inline]
+pub const fn threat_feature_with_offset(
+    threat_base: usize,
+    persp: Color,
+    victim_color: Color,
+    victim_piece: Piece,
+    sq: Square,
+    defended: bool,
+) -> usize {
     let rel_owner = if (victim_color as u8) == (persp as u8) {
         0
     } else {
         1
     };
     let bucket = threat_sq_bucket(persp, sq);
-    HALF_PS_FEATURES
+    threat_base
         + (rel_owner * 6 + victim_piece.index()) * (THREAT_SQ_BUCKETS * 2)
         + bucket * 2
         + (defended as usize)
 }
 
 impl Accumulator {
-    pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
-        self.sides[0] = weights.ft_biases.vals;
-        self.sides[1] = weights.ft_biases.vals;
+    pub fn refresh_side(&mut self, persp: Color, pos: &Position, weights: &NnueWeights) {
+        let pi = persp.index();
+        self.sides[pi] = weights.ft_biases.vals;
+        let (kb, mirror) = side_king_state(pos, persp, weights.king_buckets);
+        let threat_base = weights.threat_offset();
 
         for c in [Color::White, Color::Black] {
             let ci = c.index();
@@ -148,34 +234,33 @@ impl Accumulator {
                 let mut bb = cp_bb;
                 while bb != 0 {
                     let sq = Square(bb.trailing_zeros() as u8);
-                    let wf = half_ps_feature(Color::White, c, piece, sq);
-                    let bf = half_ps_feature(Color::Black, c, piece, sq);
-                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    let f = half_k_ps_feature(persp, kb, mirror, c, piece, sq);
+                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
                     bb &= bb - 1;
                 }
 
                 let mut hanging = cp_bb & opp_atk & !own_atk;
                 while hanging != 0 {
                     let sq = Square(hanging.trailing_zeros() as u8);
-                    let wf = threat_feature(Color::White, c, piece, sq, false);
-                    let bf = threat_feature(Color::Black, c, piece, sq, false);
-                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
+                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
                     hanging &= hanging - 1;
                 }
 
                 let mut defended = cp_bb & opp_atk & own_atk;
                 while defended != 0 {
                     let sq = Square(defended.trailing_zeros() as u8);
-                    let wf = threat_feature(Color::White, c, piece, sq, true);
-                    let bf = threat_feature(Color::Black, c, piece, sq, true);
-                    add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                    add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                    let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
+                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
                     defended &= defended - 1;
                 }
             }
         }
+    }
+
+    pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
+        self.refresh_side(Color::White, pos, weights);
+        self.refresh_side(Color::Black, pos, weights);
     }
 
     /// Incrementally updates both perspective accumulators across a legal move transition.
@@ -192,48 +277,78 @@ impl Accumulator {
         let to = mv.to();
         let kind = mv.kind();
 
+        let (w_kb_prev, w_mir_prev) = side_king_state(prev, Color::White, weights.king_buckets);
+        let (w_kb_next, w_mir_next) = side_king_state(next, Color::White, weights.king_buckets);
+        let (b_kb_prev, b_mir_prev) = side_king_state(prev, Color::Black, weights.king_buckets);
+        let (b_kb_next, b_mir_next) = side_king_state(next, Color::Black, weights.king_buckets);
+
+        let refresh_w = (w_kb_prev, w_mir_prev) != (w_kb_next, w_mir_next);
+        let refresh_b = (b_kb_prev, b_mir_prev) != (b_kb_next, b_mir_next);
+        if refresh_w {
+            self.refresh_side(Color::White, next, weights);
+        }
+        if refresh_b {
+            self.refresh_side(Color::Black, next, weights);
+        }
+        if refresh_w && refresh_b {
+            return;
+        }
+
         let (_, mover) = prev
             .piece_on(from)
             .expect("update_for_move missing source piece");
         let placed = mv.promotion_piece().unwrap_or(mover);
+        let threat_base = weights.threat_offset();
 
-        // Update HalfPS for the moving piece (fused sub+add).
-        let w_sub = half_ps_feature(Color::White, us, mover, from);
-        let w_add = half_ps_feature(Color::White, us, placed, to);
-        sub_add_l1(
-            &mut self.sides[0],
-            &weights.ft_weights[w_sub].vals,
-            &weights.ft_weights[w_add].vals,
-        );
-        let b_sub = half_ps_feature(Color::Black, us, mover, from);
-        let b_add = half_ps_feature(Color::Black, us, placed, to);
-        sub_add_l1(
-            &mut self.sides[1],
-            &weights.ft_weights[b_sub].vals,
-            &weights.ft_weights[b_add].vals,
-        );
+        // Update HalfK/HalfPS for the moving piece (fused sub+add).
+        if !refresh_w {
+            let w_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
+            let w_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
+            sub_add_l1(
+                &mut self.sides[0],
+                &weights.ft_weights[w_sub].vals,
+                &weights.ft_weights[w_add].vals,
+            );
+        }
+        if !refresh_b {
+            let b_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
+            let b_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
+            sub_add_l1(
+                &mut self.sides[1],
+                &weights.ft_weights[b_sub].vals,
+                &weights.ft_weights[b_add].vals,
+            );
+        }
 
-        // Remove captured piece HalfPS feature if capture or en passant.
+        // Remove captured piece feature if capture or en passant.
         if kind == MoveKind::EnPassant {
             let cap_sq = if us == Color::White {
                 Square(to.0 - 8)
             } else {
                 Square(to.0 + 8)
             };
-            let wc = half_ps_feature(Color::White, them, Piece::Pawn, cap_sq);
-            let bc = half_ps_feature(Color::Black, them, Piece::Pawn, cap_sq);
-            sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
-            sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+            if !refresh_w {
+                let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, Piece::Pawn, cap_sq);
+                sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+            }
+            if !refresh_b {
+                let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, Piece::Pawn, cap_sq);
+                sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+            }
         } else if mv.is_capture()
             && let Some((_, cap_piece)) = prev.piece_on(to)
         {
-            let wc = half_ps_feature(Color::White, them, cap_piece, to);
-            let bc = half_ps_feature(Color::Black, them, cap_piece, to);
-            sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
-            sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+            if !refresh_w {
+                let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, to);
+                sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+            }
+            if !refresh_b {
+                let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, to);
+                sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+            }
         }
 
-        // Shift castling rook HalfPS feature.
+        // Shift castling rook feature.
         if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
             let (r_from, r_to) = match (us, kind) {
                 (Color::White, MoveKind::CastleKing) => (Square(7), Square(5)),
@@ -241,20 +356,24 @@ impl Accumulator {
                 (Color::Black, MoveKind::CastleKing) => (Square(63), Square(61)),
                 _ => (Square(56), Square(59)),
             };
-            let wr_sub = half_ps_feature(Color::White, us, Piece::Rook, r_from);
-            let wr_add = half_ps_feature(Color::White, us, Piece::Rook, r_to);
-            sub_add_l1(
-                &mut self.sides[0],
-                &weights.ft_weights[wr_sub].vals,
-                &weights.ft_weights[wr_add].vals,
-            );
-            let br_sub = half_ps_feature(Color::Black, us, Piece::Rook, r_from);
-            let br_add = half_ps_feature(Color::Black, us, Piece::Rook, r_to);
-            sub_add_l1(
-                &mut self.sides[1],
-                &weights.ft_weights[br_sub].vals,
-                &weights.ft_weights[br_add].vals,
-            );
+            if !refresh_w {
+                let wr_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_from);
+                let wr_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
+                sub_add_l1(
+                    &mut self.sides[0],
+                    &weights.ft_weights[wr_sub].vals,
+                    &weights.ft_weights[wr_add].vals,
+                );
+            }
+            if !refresh_b {
+                let br_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_from);
+                let br_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
+                sub_add_l1(
+                    &mut self.sides[1],
+                    &weights.ft_weights[br_sub].vals,
+                    &weights.ft_weights[br_add].vals,
+                );
+            }
         }
 
         // Diff threat bitboards per (color, piece) so discovered and blocked attacks stay exact.
@@ -281,19 +400,27 @@ impl Accumulator {
                     let mut removed = old_p & !new_p;
                     while removed != 0 {
                         let sq = Square(removed.trailing_zeros() as u8);
-                        let wf = threat_feature(Color::White, c, piece, sq, false);
-                        let bf = threat_feature(Color::Black, c, piece, sq, false);
-                        sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                        sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                            sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                            sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        }
                         removed &= removed - 1;
                     }
                     let mut added = new_p & !old_p;
                     while added != 0 {
                         let sq = Square(added.trailing_zeros() as u8);
-                        let wf = threat_feature(Color::White, c, piece, sq, false);
-                        let bf = threat_feature(Color::Black, c, piece, sq, false);
-                        add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                        add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                            add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                            add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        }
                         added &= added - 1;
                     }
                 }
@@ -309,19 +436,27 @@ impl Accumulator {
                     let mut removed = old_p & !new_p;
                     while removed != 0 {
                         let sq = Square(removed.trailing_zeros() as u8);
-                        let wf = threat_feature(Color::White, c, piece, sq, true);
-                        let bf = threat_feature(Color::Black, c, piece, sq, true);
-                        sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                        sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                            sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                            sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        }
                         removed &= removed - 1;
                     }
                     let mut added = new_p & !old_p;
                     while added != 0 {
                         let sq = Square(added.trailing_zeros() as u8);
-                        let wf = threat_feature(Color::White, c, piece, sq, true);
-                        let bf = threat_feature(Color::Black, c, piece, sq, true);
-                        add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
-                        add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                            add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                            add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                        }
                         added &= added - 1;
                     }
                 }
@@ -331,6 +466,11 @@ impl Accumulator {
 }
 
 impl NnueWeights {
+    #[inline]
+    pub const fn threat_offset(&self) -> usize {
+        self.king_buckets * HALF_PS_FEATURES
+    }
+
     #[inline]
     pub fn evaluate_bucket(&self, acc: &Accumulator, stm: Color, piece_count: u32) -> i32 {
         let bucket = output_bucket(piece_count);
@@ -361,8 +501,9 @@ impl NnueWeights {
     /// use thresholded SCReLU neurons.
     pub fn bootstrap() -> Self {
         let mut weights = NnueWeights {
+            king_buckets: 1,
             ft_biases: AlignedL1::default(),
-            ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
+            ft_weights: vec![AlignedL1::default(); NUM_FEATURES].into_boxed_slice(),
             out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
             out_biases: [0; OUTPUT_BUCKETS],
         };
@@ -653,6 +794,9 @@ fn scale_eval_i64(sum: i64, out_bias: i32) -> i32 {
 /// Exact scalar integer reference evaluation (never uses SIMD).
 pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
     let mut sides = [weights.ft_biases.vals; 2];
+    let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
+    let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
+    let threat_base = weights.threat_offset();
     for c in [Color::White, Color::Black] {
         let ci = c.index();
         let opp_atk = pos.threats[c.flip().index()];
@@ -662,8 +806,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
             let mut bb = cp_bb;
             while bb != 0 {
                 let sq = Square(bb.trailing_zeros() as u8);
-                let wf = half_ps_feature(Color::White, c, piece, sq);
-                let bf = half_ps_feature(Color::Black, c, piece, sq);
+                let wf = half_k_ps_feature(Color::White, w_kb, w_mir, c, piece, sq);
+                let bf = half_k_ps_feature(Color::Black, b_kb, b_mir, c, piece, sq);
                 add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
                 add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
                 bb &= bb - 1;
@@ -671,8 +815,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
             let mut hanging = cp_bb & opp_atk & !own_atk;
             while hanging != 0 {
                 let sq = Square(hanging.trailing_zeros() as u8);
-                let wf = threat_feature(Color::White, c, piece, sq, false);
-                let bf = threat_feature(Color::Black, c, piece, sq, false);
+                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
                 add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
                 add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
                 hanging &= hanging - 1;
@@ -680,8 +824,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
             let mut defended = cp_bb & opp_atk & own_atk;
             while defended != 0 {
                 let sq = Square(defended.trailing_zeros() as u8);
-                let wf = threat_feature(Color::White, c, piece, sq, true);
-                let bf = threat_feature(Color::Black, c, piece, sq, true);
+                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
                 add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
                 add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
                 defended &= defended - 1;
@@ -703,6 +847,9 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
 /// Naive FP32 reference oracle for SIMD/quantization parity tests.
 pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     let mut sides = [[0.0f32; L1_SIZE]; 2];
+    let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
+    let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
+    let threat_base = weights.threat_offset();
     for i in 0..L1_SIZE {
         let b = weights.ft_biases.vals[i] as f32;
         sides[0][i] = b;
@@ -717,8 +864,8 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
             let mut bb = cp_bb;
             while bb != 0 {
                 let sq = Square(bb.trailing_zeros() as u8);
-                let wf = half_ps_feature(Color::White, c, piece, sq);
-                let bf = half_ps_feature(Color::Black, c, piece, sq);
+                let wf = half_k_ps_feature(Color::White, w_kb, w_mir, c, piece, sq);
+                let bf = half_k_ps_feature(Color::Black, b_kb, b_mir, c, piece, sq);
                 for i in 0..L1_SIZE {
                     sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
                     sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
@@ -728,8 +875,8 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
             let mut hanging = cp_bb & opp_atk & !own_atk;
             while hanging != 0 {
                 let sq = Square(hanging.trailing_zeros() as u8);
-                let wf = threat_feature(Color::White, c, piece, sq, false);
-                let bf = threat_feature(Color::Black, c, piece, sq, false);
+                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
                 for i in 0..L1_SIZE {
                     sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
                     sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
@@ -739,8 +886,8 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
             let mut defended = cp_bb & opp_atk & own_atk;
             while defended != 0 {
                 let sq = Square(defended.trailing_zeros() as u8);
-                let wf = threat_feature(Color::White, c, piece, sq, true);
-                let bf = threat_feature(Color::Black, c, piece, sq, true);
+                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
                 for i in 0..L1_SIZE {
                     sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
                     sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
@@ -1161,9 +1308,13 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(FILE_LEN_V2);
-    buf.extend_from_slice(MAGIC_V2);
-    buf.extend_from_slice(&(NUM_FEATURES as u32).to_le_bytes());
+    let is_v3 = weights.king_buckets == KING_BUCKETS;
+    let expected_len = if is_v3 { FILE_LEN_V3 } else { FILE_LEN_V2 };
+    let magic = if is_v3 { MAGIC_V3 } else { MAGIC_V2 };
+    let num_features = if is_v3 { NUM_FEATURES_V3 } else { NUM_FEATURES };
+    let mut buf = Vec::with_capacity(expected_len);
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&(num_features as u32).to_le_bytes());
     buf.extend_from_slice(&(L1_SIZE as u32).to_le_bytes());
     buf.extend_from_slice(&(QA as u16).to_le_bytes());
     buf.extend_from_slice(&(QB as u16).to_le_bytes());
@@ -1191,7 +1342,7 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
 
     let crc = crc32_ieee(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
-    debug_assert_eq!(buf.len(), FILE_LEN_V2);
+    debug_assert_eq!(buf.len(), expected_len);
 
     let mut file = File::create(path)?;
     file.write_all(&buf)?;
@@ -1209,10 +1360,12 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let is_v2 = if &buf[0..8] == MAGIC_V2 {
-        true
+    let (format_ver, expected_len, expected_features, king_buckets) = if &buf[0..8] == MAGIC_V3 {
+        (3u8, FILE_LEN_V3, NUM_FEATURES_V3, KING_BUCKETS)
+    } else if &buf[0..8] == MAGIC_V2 {
+        (2u8, FILE_LEN_V2, NUM_FEATURES, 1usize)
     } else if &buf[0..8] == MAGIC {
-        false
+        (1u8, FILE_LEN, NUM_FEATURES, 1usize)
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1220,7 +1373,6 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     };
 
-    let expected_len = if is_v2 { FILE_LEN_V2 } else { FILE_LEN };
     if buf.len() != expected_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1245,12 +1397,12 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
     let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
     let file_buckets = u16::from_le_bytes(buf[22..24].try_into().unwrap()) as usize;
-    if num_features != NUM_FEATURES
+    if num_features != expected_features
         || l1_size != L1_SIZE
         || qa != QA
         || qb != QB
         || scale != EVAL_SCALE
-        || (is_v2 && file_buckets != OUTPUT_BUCKETS)
+        || (format_ver >= 2 && file_buckets != OUTPUT_BUCKETS)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1259,8 +1411,9 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     }
 
     let mut weights = NnueWeights {
+        king_buckets,
         ft_biases: AlignedL1::default(),
-        ft_weights: Box::new([AlignedL1::default(); NUM_FEATURES]),
+        ft_weights: vec![AlignedL1::default(); expected_features].into_boxed_slice(),
         out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
         out_biases: [0; OUTPUT_BUCKETS],
     };
@@ -1276,7 +1429,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
             off += 2;
         }
     }
-    if is_v2 {
+    if format_ver >= 2 {
         for bucket in weights.out_weights.iter_mut() {
             for side in &mut bucket.vals {
                 for v in side.iter_mut() {
@@ -1378,3 +1531,70 @@ const KING_PST: [i16; 64] = [
    -34,-38,-42,-44,-44,-42,-38,-34,
    -36,-40,-44,-46,-46,-44,-40,-36,
 ];
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+    use finn_core::MoveList;
+
+    #[test]
+    fn fnnue_v3_incremental_matches_refresh_and_scalar_across_king_buckets() {
+        let mut weights = NnueWeights {
+            king_buckets: KING_BUCKETS,
+            ft_biases: AlignedL1::default(),
+            ft_weights: vec![AlignedL1::default(); NUM_FEATURES_V3].into_boxed_slice(),
+            out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+            out_biases: [0; OUTPUT_BUCKETS],
+        };
+        for (i, v) in weights.ft_biases.vals.iter_mut().enumerate() {
+            *v = ((i * 7) % 61) as i16 - 30;
+        }
+        for (f, row) in weights.ft_weights.iter_mut().enumerate() {
+            for (k, v) in row.vals.iter_mut().enumerate() {
+                *v = (((f * 13 + k * 5) % 41) as i16) - 20;
+            }
+        }
+        for (b, bucket) in weights.out_weights.iter_mut().enumerate() {
+            for (s, side) in bucket.vals.iter_mut().enumerate() {
+                for (k, v) in side.iter_mut().enumerate() {
+                    *v = (((b * 17 + s * 11 + k * 3) % 31) as i8) - 15;
+                }
+            }
+            weights.out_biases[b] = (b as i32) * 37 - 100;
+        }
+
+        // Test castling, mirror-crossing king moves (e1->d1, e1->g1), captures, and en passant.
+        let fens = [
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "4k3/8/8/8/3K4/8/8/8 w - - 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).expect("valid test FEN");
+            let mut base_acc = Accumulator::default();
+            base_acc.refresh(&pos, &weights);
+            let mut moves = MoveList::new();
+            pos.generate_legal_moves(&mut moves);
+            for &mv in moves.as_slice() {
+                let mut next = pos;
+                next.make_move(mv);
+                let mut inc_acc = base_acc;
+                inc_acc.update_for_move(&pos, mv, &next, &weights);
+                let mut ref_acc = Accumulator::default();
+                ref_acc.refresh(&next, &weights);
+                assert_eq!(inc_acc, ref_acc, "V3 incremental mismatch on {fen} move {}", mv.to_uci());
+                let simd_eval = weights.evaluate_bucket(&inc_acc, next.side, next.occupancy().count_ones());
+                let scalar_eval = eval_scalar_i32(&next, &weights);
+                assert_eq!(simd_eval, scalar_eval);
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("finn_test_v3_roundtrip.fnnue");
+        write_nnue_file(&tmp, &weights).expect("write V3");
+        let loaded = load_nnue_file(&tmp).expect("load V3");
+        std::fs::remove_file(&tmp).expect("remove V3 temp file");
+        assert_eq!(loaded.king_buckets, KING_BUCKETS);
+        assert_eq!(loaded, weights);
+    }
+}
+
