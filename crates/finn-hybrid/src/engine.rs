@@ -257,6 +257,22 @@ pub struct HybridEngine {
     mcgs: McgsSearch,
     last_root_mlh: Option<f32>,
     disagree_log: Option<DisagreeLogHandle>,
+    selfplay_log: Option<DisagreeLogHandle>,
+}
+
+fn open_append_log(path: PathBuf) -> Option<DisagreeLogHandle> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return None;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(BufWriter::new(f))))
 }
 
 impl HybridEngine {
@@ -277,20 +293,11 @@ impl HybridEngine {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })
-            .and_then(|path| {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                    && fs::create_dir_all(parent).is_err()
-                {
-                    return None;
-                }
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .ok()
-                    .map(|f| Arc::new(Mutex::new(BufWriter::new(f))))
-            });
+            .and_then(open_append_log);
+        let selfplay_log = std::env::var_os("FINN_SELFPLAY_LOG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .and_then(open_append_log);
         Self {
             config,
             backend: Arc::new(backend),
@@ -301,6 +308,7 @@ impl HybridEngine {
             mcgs,
             last_root_mlh: None,
             disagree_log,
+            selfplay_log,
         }
     }
 
@@ -794,18 +802,80 @@ impl HybridEngine {
         );
         on_info(&final_info);
 
-        let best_move = self
+        let best_choice = self
             .mcgs
-            .select_best_move_with_history(root_id, root_pos, &root_history)
+            .select_best_move_with_history(root_id, root_pos, &root_history);
+        let best_move = best_choice
             .map(|c| c.mv)
             .or_else(|| final_info.pv.first().copied())
             .unwrap_or(root_moves.as_slice()[0]);
         let ponder_move = final_info.pv.get(1).copied();
 
+        if let Some(log) = &self.selfplay_log {
+            self.write_selfplay_record(log, root_id, root_pos, best_move, best_choice, final_ab);
+        }
+
         SearchResult {
             best_move,
             ponder_move,
             info: final_info,
+        }
+    }
+
+    fn write_selfplay_record(
+        &self,
+        log: &DisagreeLogHandle,
+        root_id: NodeId,
+        root_pos: &Position,
+        best_move: Move,
+        choice: Option<finn_mcgs::RootChoice>,
+        final_ab: RootAbState,
+    ) {
+        let arena = self.mcgs.arena();
+        let root_node = arena.node(root_id);
+        let edges = arena.edges(root_node);
+        let mut visits_str = String::with_capacity(256);
+        let mut first = true;
+        for edge in edges {
+            let v = edge.visits.load(Ordering::Relaxed);
+            if v == 0 {
+                continue;
+            }
+            let cid = edge.child_id();
+            if !cid.is_none() && arena.node(cid).bound_kind() == BoundKind::ProvedWin {
+                continue;
+            }
+            if !first {
+                visits_str.push(',');
+            }
+            first = false;
+            visits_str.push_str(&format!("[\"{}\",{}]", edge.mv.to_uci(), v));
+        }
+        if visits_str.is_empty() {
+            visits_str.push_str(&format!("[\"{}\",1]", best_move.to_uci()));
+        }
+        let q = choice.map(|c| c.q).unwrap_or_else(|| root_node.avg_q());
+        let wdl = root_node.avg_wdl();
+        let mlh = root_node.mlh();
+        let mlh_out = if mlh > 0.5 && mlh.is_finite() { mlh } else { 30.0 };
+        let line = format!(
+            "{{\"fen\":\"{}\",\"best\":\"{}\",\"q\":{:.5},\"wdl\":[{:.5},{:.5},{:.5}],\"ab_cp\":{},\"mlh\":{:.2},\"visits\":[{}]}}\n",
+            root_pos.to_fen(),
+            best_move.to_uci(),
+            q,
+            wdl[0],
+            wdl[1],
+            wdl[2],
+            final_ab.score_cp,
+            mlh_out,
+            visits_str
+        );
+        if let Ok(mut writer) = log.lock() {
+            if let Err(err) = writer.write_all(line.as_bytes()) {
+                eprintln!("finn selfplay_log write failed: {err}");
+            } else if let Err(err) = writer.flush() {
+                eprintln!("finn selfplay_log flush failed: {err}");
+            }
         }
     }
 
