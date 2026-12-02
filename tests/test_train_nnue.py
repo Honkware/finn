@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from colab.common import detect_gpu_env
+from train.train_nnue import (
+    BLACK,
+    EVAL_SCALE,
+    FILE_LEN,
+    HALF_PS_FEATURES,
+    L1_SIZE,
+    MAGIC,
+    NUM_FEATURES,
+    QA,
+    QB,
+    QUEEN,
+    ROOK,
+    WHITE,
+    NnueTrainConfig,
+    export_fnnue,
+    extract_fen_features,
+    load_jsonl_samples,
+    threat_feature,
+    train_nnue,
+)
+
+STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+
+def test_fen_threat_feature_extractor_handles_startpos_and_tactics() -> None:
+    white_feats, black_feats, stm = extract_fen_features(STARTPOS_FEN)
+    assert stm == WHITE
+    assert len(white_feats) == 32
+    assert len(black_feats) == 32
+    assert all(0 <= idx < HALF_PS_FEATURES for idx in white_feats)
+    assert all(0 <= idx < HALF_PS_FEATURES for idx in black_feats)
+
+    # White rook on d2 (sq=11, defended by White king on e1) attacks undefended Black queen on d4 (sq=27).
+    tactic_fen = "4k3/8/8/8/3q4/8/3R4/4K3 w - - 0 1"
+    w_tac, b_tac, tac_stm = extract_fen_features(tactic_fen)
+    assert tac_stm == WHITE
+    assert len(w_tac) == len(b_tac)
+
+    d4_sq = 3 * 8 + 3
+    d2_sq = 1 * 8 + 3
+    w_hanging_q = threat_feature(WHITE, BLACK, QUEEN, d4_sq, defended=False)
+    b_hanging_q = threat_feature(BLACK, BLACK, QUEEN, d4_sq, defended=False)
+    w_defended_r = threat_feature(WHITE, WHITE, ROOK, d2_sq, defended=True)
+    b_defended_r = threat_feature(BLACK, WHITE, ROOK, d2_sq, defended=True)
+
+    assert w_hanging_q in w_tac
+    assert b_hanging_q in b_tac
+    assert w_defended_r in w_tac
+    assert b_defended_r in b_tac
+    assert all(0 <= idx < NUM_FEATURES for idx in w_tac)
+    assert all(0 <= idx < NUM_FEATURES for idx in b_tac)
+
+
+def test_nnue_training_reduces_loss_and_exports_fnnue_loaded_by_rust_finn(tmp_path: Path) -> None:
+    shard_path = tmp_path / "mini.jsonl"
+    rows = [
+        {"fen": STARTPOS_FEN, "wdl_target": 0.5, "weight": 1.0},
+        {"fen": "4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1", "wdl_target": 0.98, "weight": 1.5},
+        {"fen": "4k3/4q3/8/8/8/8/8/4K3 b - - 0 1", "wdl_target": 0.98, "weight": 1.5},
+        {"fen": "4k3/8/8/8/3q4/8/3R4/4K3 w - - 0 1", "wdl_target": 0.92, "weight": 2.0},
+        {"fen": "4k3/8/8/8/3Q4/8/3r4/4K3 b - - 0 1", "wdl_target": 0.92, "weight": 2.0},
+        {"fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", "wdl_target": 0.55, "weight": 1.0},
+    ]
+    shard_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    samples = load_jsonl_samples([shard_path])
+    assert len(samples) == len(rows)
+
+    cfg = NnueTrainConfig(steps=5, batch_size=6, lr=1e-2, seed=7, device="cpu")
+    model, losses = train_nnue(samples, cfg)
+    assert len(losses) == 5
+    assert losses[-1] < losses[0]
+
+    nnue_path = export_fnnue(model, tmp_path / "trained.fnnue")
+    raw = nnue_path.read_bytes()
+    assert len(raw) == FILE_LEN
+    magic, n_feat, l1, qa, qb, scale, reserved = struct.unpack("<8sIIHHHH", raw[:24])
+    assert (magic, n_feat, l1, qa, qb, scale, reserved) == (
+        MAGIC,
+        NUM_FEATURES,
+        L1_SIZE,
+        QA,
+        QB,
+        EVAL_SCALE,
+        0,
+    )
+    stored_crc = struct.unpack("<I", raw[-4:])[0]
+    assert stored_crc == (zlib.crc32(raw[:-4]) & 0xFFFF_FFFF)
+
+    finn_bin = REPO_ROOT / "target" / "release" / "finn"
+    if not finn_bin.is_file():
+        subprocess.run(
+            ["cargo", "build", "--release", "--bin", "finn"],
+            cwd=str(REPO_ROOT),
+            check=True,
+        )
+
+    uci_script = (
+        f"uci\n"
+        f"setoption name NnueFile value {nnue_path}\n"
+        f"isready\n"
+        f"position startpos\n"
+        f"go movetime 50\n"
+        f"quit\n"
+    )
+    proc = subprocess.run(
+        [str(finn_bin)],
+        input=uci_script,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"finn exited {proc.returncode}: {proc.stderr}"
+    combined = proc.stdout + "\n" + proc.stderr
+    assert "engine rebuild failed" not in combined.lower()
+    assert "readyok" in proc.stdout
+
+    bestmoves = [ln.strip() for ln in proc.stdout.splitlines() if ln.startswith("bestmove ")]
+    assert bestmoves, f"missing bestmove in UCI output:\n{proc.stdout}"
+    move_tok = bestmoves[-1].split()[1]
+    assert move_tok not in ("(none)", "0000")
+    assert 4 <= len(move_tok) <= 5
+
+
+def test_colab_scripts_cli_help_and_env_detect() -> None:
+    env = detect_gpu_env()
+    assert env.cpu_cores >= 1
+    assert env.gpu_count == len(env.gpus)
+    assert env.total_vram_mib >= 0
+    env_dict = env.to_dict()
+    assert env_dict["gpu_count"] == env.gpu_count
+    assert env_dict["cpu_cores"] == env.cpu_cores
+
+    for script_rel in ("colab/phase1b_cuda_verify.py", "colab/phase2_sprt_gauntlet.py"):
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / script_rel), "--help"],
+            cwd=str(REPO_ROOT),
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{script_rel} --help failed: {proc.stderr}"
+        assert "usage:" in proc.stdout.lower()
