@@ -607,9 +607,13 @@ impl McgsSearch {
                         Err(actual) => BoundKind::from_u8(actual).is_proved(),
                     };
                     if !proved_by_peer {
-                        let cur_q = node.q_minimax_bp.load(Ordering::Relaxed);
+                        let target_q = if node.visits.load(Ordering::Relaxed) == 0 {
+                            (final_lo as i32 + final_hi as i32) / 2
+                        } else {
+                            node.q_minimax_bp.load(Ordering::Relaxed)
+                        };
                         node.q_minimax_bp.store(
-                            cur_q.clamp(final_lo as i32, final_hi as i32),
+                            target_q.clamp(final_lo as i32, final_hi as i32),
                             Ordering::Release,
                         );
                     }
@@ -921,6 +925,8 @@ impl McgsSearch {
             prior: f32,
             bound_kind: BoundKind,
             bound_ply: i16,
+            clamped_down: bool,
+            ab_verified: bool,
         }
         let mut candidates = Vec::with_capacity(edges.len());
 
@@ -1006,8 +1012,8 @@ impl McgsSearch {
                 -1.0
             };
 
-            let (q, bound_kind, bound_ply, clamped_down) = if immediate_draw {
-                (0.0f32, BoundKind::ProvedDraw, 0i16, raw_q > 1e-4)
+            let (q, bound_kind, bound_ply, clamped_down, ab_verified) = if immediate_draw {
+                (0.0f32, BoundKind::ProvedDraw, 0i16, raw_q > 1e-4, false)
             } else {
                 let q = if visits > 0 {
                     self.edge_effective_q(edge, child_opt)
@@ -1019,9 +1025,11 @@ impl McgsSearch {
                         let ck = child.bound_kind();
                         let ply = child.bound_ply.load(Ordering::Acquire);
                         let down = ck == BoundKind::HardClamp && q < raw_q - 1e-4;
-                        (q, ck, ply, down)
+                        let verified = ck == BoundKind::HardClamp
+                            && child.ab_eval_cp.load(Ordering::Relaxed) != UNPROBED_CP;
+                        (q, ck, ply, down, verified)
                     }
-                    None => (q, BoundKind::None, 0, false),
+                    None => (q, BoundKind::None, 0, false, false),
                 }
             };
 
@@ -1040,6 +1048,8 @@ impl McgsSearch {
                 prior,
                 bound_kind,
                 bound_ply,
+                clamped_down,
+                ab_verified,
             });
         }
 
@@ -1050,6 +1060,19 @@ impl McgsSearch {
             return best_loss;
         }
 
+        let best_ab = candidates
+            .iter()
+            .filter(|c| c.ab_verified)
+            .max_by(|a, b| {
+                if (a.q - b.q).abs() > 1e-5 {
+                    a.q.total_cmp(&b.q)
+                } else if a.visits != b.visits {
+                    a.visits.cmp(&b.visits)
+                } else {
+                    a.prior.total_cmp(&b.prior)
+                }
+            });
+
         // Moves actively hard-clamped downward do not inflate the maturity threshold
         // for un-clamped alternatives.
         let ref_max_visits = if max_visits_non_clamped > 0 {
@@ -1059,9 +1082,11 @@ impl McgsSearch {
         };
 
         if ref_max_visits == 0 {
-            let best = candidates
-                .iter()
-                .max_by(|a, b| a.prior.total_cmp(&b.prior))?;
+            let best = best_ab.or_else(|| {
+                candidates
+                    .iter()
+                    .max_by(|a, b| a.prior.total_cmp(&b.prior))
+            })?;
             return Some(RootChoice {
                 mv: best.mv,
                 child: best.child,
@@ -1092,6 +1117,21 @@ impl McgsSearch {
             };
             if replace {
                 chosen = Some(cand);
+            }
+        }
+
+        // Allow an AB-verified move with fewer visits to rescue a clamped blunder or clear
+        // tactical deficit (> 0.12 Q, ~42 cp) while letting mature MCGS decide quiet lines.
+        if let Some(ab_cand) = best_ab {
+            let rescue = match chosen {
+                None => true,
+                Some(prev) => {
+                    (prev.clamped_down && ab_cand.q > prev.q + 1e-4)
+                        || ab_cand.q > prev.q + 0.12
+                }
+            };
+            if rescue {
+                chosen = Some(ab_cand);
             }
         }
 
@@ -1176,6 +1216,26 @@ impl McgsSearch {
 
     /// Cycle-safe principal variation extraction through the DAG.
     pub fn extract_pv(&self, root: NodeId, max_len: usize) -> Vec<Move> {
+        self.extract_pv_inner(root, None, max_len)
+    }
+
+    /// Cycle-safe principal variation extraction using repetition-aware selection at root.
+    pub fn extract_pv_with_history(
+        &self,
+        root: NodeId,
+        root_pos: &Position,
+        game_history: &[Position],
+        max_len: usize,
+    ) -> Vec<Move> {
+        self.extract_pv_inner(root, Some((root_pos, game_history)), max_len)
+    }
+
+    fn extract_pv_inner(
+        &self,
+        root: NodeId,
+        hist_ctx: Option<(&Position, &[Position])>,
+        max_len: usize,
+    ) -> Vec<Move> {
         let mut pv = Vec::with_capacity(max_len);
         if max_len == 0 {
             return pv;
@@ -1185,7 +1245,12 @@ impl McgsSearch {
 
         let mut curr = root;
         for ply in 0..max_len {
-            let Some(choice) = self.select_best_move(curr) else {
+            let choice = if ply == 0 {
+                self.select_best_move_inner(curr, hist_ctx)
+            } else {
+                self.select_best_move(curr)
+            };
+            let Some(choice) = choice else {
                 break;
             };
             if ply > 0 && choice.visits == 0 && !choice.bound_kind.is_proved() {

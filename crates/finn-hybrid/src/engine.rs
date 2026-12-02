@@ -7,7 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use finn_ab::{MATE_THRESHOLD, NnueWeights, TacticalProbe, TacticalSearcher, TranspositionTable};
+use finn_ab::{
+    MATE_THRESHOLD, NnueWeights, ProbeBound, TacticalProbe, TacticalSearcher, TranspositionTable,
+};
 use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
     move_to_policy_idx,
@@ -536,11 +538,7 @@ impl HybridEngine {
                         }
                         last_best_move = Some(choice.mv);
                         if cpu_threads > 0 {
-                            let probe_depth = self
-                                .config
-                                .ab_probe_depth
-                                .saturating_add(2)
-                                .min(WATCHDOG_MAX_DEPTH);
+                            let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
                             enqueue_single_root_move_probe(
                                 &self.mcgs,
                                 root_id,
@@ -567,11 +565,7 @@ impl HybridEngine {
                             .load(Ordering::Relaxed)
                             .saturating_sub(initial_root_visits);
                         if delta_root_visits >= watchdog_next_visits {
-                            let probe_depth = self
-                                .config
-                                .ab_probe_depth
-                                .saturating_add(2)
-                                .min(WATCHDOG_MAX_DEPTH);
+                            let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
                             enqueue_root_watchdog_probes(
                                 &self.mcgs,
                                 root_id,
@@ -588,7 +582,14 @@ impl HybridEngine {
 
                     let stability = self.mcgs.root_stability(root_id);
                     let root_done = stability.is_proved;
-                    let hard_time_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
+                    let hard_time_hit = limits.max_time_ms.is_some_and(|ms| {
+                        let reserve = if cpu_threads > 0 {
+                            (ms / 10).min(20)
+                        } else {
+                            0
+                        };
+                        elapsed_ms >= ms.saturating_sub(reserve)
+                    });
                     let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
                     let ext_hit = stop.load(Ordering::Relaxed);
 
@@ -657,7 +658,13 @@ impl HybridEngine {
                     if last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
                         || approx_d > last_reported_depth
                     {
-                        let info = self.build_search_info(root_id, &stats, start);
+                        let info = self.build_search_info(
+                            root_id,
+                            root_pos,
+                            &root_history,
+                            &stats,
+                            start,
+                        );
                         last_reported_depth = info.depth;
                         on_info(&info);
                         last_info_at = Instant::now();
@@ -684,7 +691,14 @@ impl HybridEngine {
             && !self.mcgs.arena().node(root_id).bound_kind().is_proved()
             && !stop.load(Ordering::Relaxed)
         {
-            self.verify_final_root_candidates(root_id, root_pos, root_ab_best, &stats);
+            self.verify_final_root_candidates(
+                root_id,
+                root_pos,
+                &root_history,
+                root_ab_best,
+                limits,
+                &stats,
+            );
         }
 
         let root_mlh = self.mcgs.arena().node(root_id).mlh();
@@ -698,7 +712,7 @@ impl HybridEngine {
             eprintln!("finn disagree_log flush failed: {err}");
         }
 
-        let final_info = self.build_search_info(root_id, &stats, start);
+        let final_info = self.build_search_info(root_id, root_pos, &root_history, &stats, start);
         on_info(&final_info);
 
         let best_move = self
@@ -902,13 +916,16 @@ impl HybridEngine {
         (false, probe.best_move)
     }
 
-    /// Verifies top root candidates and `root_ab_best` via shallow Threat-NNUE alpha-beta before
-    /// final move commit so surging unprobed moves can never hang material or miss tactical refutations.
+    /// Iteratively verifies `root_ab_best` and the currently selected root move via shallow
+    /// Threat-NNUE alpha-beta before final move commit, guaranteeing no unverified blunder can
+    /// sneak past already-clamped high-visit candidates.
     fn verify_final_root_candidates(
         &self,
         root_id: NodeId,
         root_pos: &Position,
+        root_history: &[Position],
         root_ab_best: Move,
+        limits: SearchLimits,
         stats: &AtomicStats,
     ) {
         let arena = self.mcgs.arena();
@@ -918,36 +935,26 @@ impl HybridEngine {
             return;
         }
 
-        let mut ranked: Vec<(usize, u32, u16)> = edges
-            .iter()
-            .enumerate()
-            .map(|(idx, e)| {
-                (
-                    idx,
-                    e.visits.load(Ordering::Relaxed),
-                    e.prior_q15.load(Ordering::Relaxed),
-                )
-            })
-            .collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        let verify_start = Instant::now();
+        let verify_budget_ms = match limits.max_time_ms {
+            Some(ms) if ms < 80 => 12u64,
+            _ => 25u64,
+        };
+        let verify_depth = self.config.ab_probe_depth.min(5);
+        let stop_flag = AtomicBool::new(false);
+        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let mut verified_this_pass: Vec<Move> = Vec::with_capacity(32);
 
-        let mut to_check: Vec<(usize, Move)> = Vec::with_capacity(5);
-        for &(idx, _, _) in ranked.iter().take(4) {
-            to_check.push((idx, edges[idx].mv));
-        }
-        if root_ab_best != Move::NONE
-            && !to_check.iter().any(|&(_, mv)| mv == root_ab_best)
-            && let Some(idx) = edges.iter().position(|e| e.mv == root_ab_best)
-        {
-            to_check.push((idx, root_ab_best));
-        }
+        let mut verify_single = |edge_idx: usize, mv: Move, depth: u8, node_cap: u64| -> Option<i32> {
+            if verified_this_pass.contains(&mv) {
+                return None;
+            }
+            verified_this_pass.push(mv);
 
-        let mut unprobed_moves: Vec<(usize, Move, NodeId)> = Vec::with_capacity(to_check.len());
-        for (edge_idx, mv) in to_check {
             let edge = &edges[edge_idx];
             let mut child_pos = *root_pos;
             child_pos.make_move(mv);
-            let cid = {
+            let child_id = {
                 let linked = edge.child_id();
                 if !linked.is_none() {
                     linked
@@ -962,42 +969,39 @@ impl HybridEngine {
                         Err(actual) => NodeId(actual),
                     }
                 } else {
-                    continue;
+                    return None;
                 }
             };
-            let cnode = arena.node(cid);
+            let cnode = arena.node(child_id);
             if cnode.bound_kind().is_proved() {
-                continue;
+                return None;
             }
-            if cnode.ab_eval_cp.load(Ordering::Relaxed) == UNPROBED_CP {
-                unprobed_moves.push((edge_idx, mv, cid));
+            let existing_cp = cnode.ab_eval_cp.load(Ordering::Relaxed);
+            if existing_cp != UNPROBED_CP && cnode.bound_kind() == BoundKind::HardClamp {
+                return Some(-(existing_cp as i32));
             }
-        }
-        if unprobed_moves.is_empty() {
-            return;
-        }
 
-        let candidates: Vec<Move> = unprobed_moves.iter().map(|&(_, mv, _)| mv).collect();
-        let stop_flag = AtomicBool::new(false);
-        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
-        let verified = searcher.verify_root_candidates(
-            root_pos,
-            &candidates,
-            self.config.ab_probe_depth.min(6),
-            6_000,
-            &stop_flag,
-        );
-        stats
-            .ab_probes
-            .fetch_add(verified.len() as u64, Ordering::Relaxed);
+            let verified = searcher.verify_root_candidates(
+                root_pos,
+                &[mv],
+                depth,
+                node_cap,
+                &stop_flag,
+            );
+            stats
+                .ab_probes
+                .fetch_add(verified.len() as u64, Ordering::Relaxed);
 
-        for (mv, root_probe) in verified {
-            let Some(&(edge_idx, _, child_id)) = unprobed_moves.iter().find(|&&(_, m, _)| m == mv)
-            else {
-                continue;
+            let (_, root_probe) = verified.into_iter().next()?;
+            if root_probe.depth == 0 && !root_probe.is_mate {
+                return None;
+            }
+
+            let child_bound = match root_probe.bound {
+                ProbeBound::Exact => ProbeBound::Exact,
+                ProbeBound::Lower => ProbeBound::Upper,
+                ProbeBound::Upper => ProbeBound::Lower,
             };
-            let mut child_pos = *root_pos;
-            child_pos.make_move(mv);
             let child_probe = TacticalProbe {
                 score_cp: -root_probe.score_cp,
                 depth: root_probe.depth,
@@ -1009,7 +1013,7 @@ impl HybridEngine {
                 } else {
                     0
                 },
-                bound: root_probe.bound,
+                bound: child_bound,
             };
             let path = [PathStep {
                 parent: root_id,
@@ -1022,8 +1026,6 @@ impl HybridEngine {
                 apply_mate_clamp(&self.mcgs, child_id, &child_pos, &path, &child_probe);
                 stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
             } else {
-                // Clamp every verified root candidate tightly so tactical losses cannot hide behind
-                // optimistic neural priors or early unverified visits.
                 let (lo_bp, hi_bp) = clamp_bounds_from_probe(&child_probe);
                 let refutation =
                     (child_probe.best_move != Move::NONE).then_some(child_probe.best_move);
@@ -1040,19 +1042,101 @@ impl HybridEngine {
                 self.mcgs.propagate_path_bounds(&path);
                 stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
             }
+            Some(root_probe.score_cp)
+        };
+
+        // Anchor the initial AB best move first so tactical rescue always has a verified baseline.
+        let mut root_baseline_cp = {
+            let root_ab = root_node.ab_eval_cp.load(Ordering::Relaxed);
+            if root_ab != UNPROBED_CP {
+                root_ab as i32
+            } else {
+                0
+            }
+        };
+        if root_ab_best != Move::NONE
+            && let Some(idx) = edges.iter().position(|e| e.mv == root_ab_best)
+            && let Some(cp) = verify_single(idx, root_ab_best, verify_depth, 4_000)
+        {
+            root_baseline_cp = cp;
+        }
+
+        // Iteratively verify whatever move select_best_move_with_history would actually commit.
+        // Moves that drop material in quiescence use fast shallow verification so even dozens of
+        // hanging-piece candidates cannot exhaust the verification budget.
+        let mut qs_checker = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        for _ in 0..64 {
+            let Some(choice) =
+                self.mcgs
+                    .select_best_move_with_history(root_id, root_pos, root_history)
+            else {
+                break;
+            };
+            if choice.bound_kind.is_proved() {
+                break;
+            }
+            if !choice.child.is_none() {
+                let cnode = arena.node(choice.child);
+                let ab_cp = cnode.ab_eval_cp.load(Ordering::Relaxed);
+                if ab_cp != UNPROBED_CP {
+                    if cnode.bound_kind() == BoundKind::HardClamp {
+                        break;
+                    }
+                    let ab_parent_q = TacticalSearcher::cp_to_wdl_q(-(ab_cp as i32));
+                    if (choice.q - ab_parent_q).abs() <= 0.12 {
+                        break;
+                    }
+                }
+            }
+            let Some(edge_idx) = edges.iter().position(|e| e.mv == choice.mv) else {
+                break;
+            };
+
+            let mut child_pos = *root_pos;
+            child_pos.make_move(choice.mv);
+            let qs = qs_checker.quiescence_filter(&child_pos, 192);
+            let qs_root_cp = -qs.qs_cp;
+            let over_budget = verify_start.elapsed().as_millis() as u64 >= verify_budget_ms;
+            let tactical_drop = qs_root_cp <= root_baseline_cp - 220;
+
+            let (d, cap) = if tactical_drop {
+                if over_budget {
+                    (1, 192)
+                } else {
+                    (verify_depth.min(3), 1_000)
+                }
+            } else if over_budget {
+                break;
+            } else {
+                (verify_depth, 4_000)
+            };
+
+            if let Some(cp) = verify_single(edge_idx, choice.mv, d, cap) {
+                if cp > root_baseline_cp {
+                    root_baseline_cp = cp;
+                }
+            } else {
+                break;
+            }
         }
     }
 
     fn build_search_info(
         &self,
         root_id: NodeId,
+        root_pos: &Position,
+        root_history: &[Position],
         stats: &AtomicStats,
         start: Instant,
     ) -> SearchInfo {
         let elapsed_ms = start.elapsed().as_millis() as u64;
         let snapshot = stats.snapshot(elapsed_ms);
-        let pv = self.mcgs.extract_pv(root_id, 32);
-        let choice = self.mcgs.select_best_move(root_id);
+        let pv = self
+            .mcgs
+            .extract_pv_with_history(root_id, root_pos, root_history, 32);
+        let choice = self
+            .mcgs
+            .select_best_move_with_history(root_id, root_pos, root_history);
         let root_node = self.mcgs.arena().node(root_id);
 
         let (bound_kind, bound_ply) = match choice {
@@ -1459,15 +1543,22 @@ fn cpu_ab_worker(
         );
         stats.ab_probes.fetch_add(1, Ordering::Relaxed);
 
-        if is_stopped(local_stop, external_stop) && probe.depth == 0 && !probe.is_mate {
-            break;
+        if probe.depth == 0 && !probe.is_mate {
+            if is_stopped(local_stop, external_stop) {
+                break;
+            }
+            continue;
         }
 
         let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
         let disagree = (job.gpu_q - ab_q).abs() >= config.disagree_tau;
         if disagree {
             stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
-            if !probe.is_mate && !is_stopped(local_stop, external_stop) {
+            if !probe.is_mate
+                && probe.score_cp.abs() < 400
+                && probe.nodes <= node_budget / 2
+                && !is_stopped(local_stop, external_stop)
+            {
                 let deeper_depth = job.depth.saturating_add(2).min(WATCHDOG_MAX_DEPTH);
                 let deeper = searcher.probe_tactical_with_priors(
                     &job.pos,

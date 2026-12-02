@@ -350,3 +350,58 @@ fn hybrid_root_watchdog_clamps_tactical_trap() {
 
     std::fs::remove_file(&log_path).expect("cleanup temp disagree log");
 }
+
+#[test]
+fn hybrid_never_hangs_attacked_queen_under_noisy_priors() {
+    let cfg = HybridConfig {
+        cpu_threads: 1,
+        gpu_threads: 2,
+        arena_mb: 16,
+        hash_mb: 8,
+        cache_mb: 4,
+        max_batch_size: 32,
+        ..HybridConfig::default()
+    };
+    let mut engine = make_engine(cfg);
+    let nnue = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(finn_ab::TranspositionTable::new(4));
+    let mut verifier = finn_ab::TacticalSearcher::new(nnue, tt);
+
+    let fens = [
+        "rnb1kbnr/ppp1pppp/8/4q3/8/2N5/PPPPQPPP/R1B1KBNR b KQkq - 3 4",
+        "rnbqkbnr/pp2pppp/2p5/8/2pP4/4P3/PP3PPP/RNBQKBNR w KQkq - 0 4",
+    ];
+    for fen in fens {
+        engine.clear();
+        let pos = Position::from_fen(fen).expect("valid regression FEN");
+        let res = engine.search(
+            &pos,
+            &[pos],
+            SearchLimits {
+                max_time_ms: Some(180),
+                ..SearchLimits::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        let mut after = pos;
+        after.make_move(res.best_move);
+        let opp_probe = verifier.probe_tactical(
+            &after,
+            4,
+            10_000,
+            &AtomicBool::new(false),
+        );
+        assert!(
+            opp_probe.score_cp < 250,
+            "on FEN {fen}, Finn played blunder {} allowing opponent +{} cp (reply {})",
+            res.best_move.to_uci(),
+            opp_probe.score_cp,
+            opp_probe.best_move.to_uci(),
+        );
+        if let Some(&pv0) = res.info.pv.first() {
+            assert_eq!(pv0, res.best_move, "pv[0] must match best_move");
+        }
+    }
+}
+
