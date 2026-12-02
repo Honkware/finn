@@ -1,0 +1,23 @@
+[package]
+name = "finn-uci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "finn"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["finn-hybrid/cuda", "finn-gpu/cuda"]
+
+[dependencies]
+finn-core = { path = "../finn-core" }
+finn-ab = { path = "../finn-ab" }
+finn-gpu = { path = "../finn-gpu" }
+finn-mcgs = { path = "../finn-mcgs" }
+finn-hybrid = { path = "../finn-hybrid" }
+
+[lints]
+workspace = true

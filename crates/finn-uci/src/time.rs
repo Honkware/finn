@@ -1,0 +1,126 @@
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GoClock {
+    pub wtime_ms: Option<u64>,
+    pub btime_ms: Option<u64>,
+    pub winc_ms: u64,
+    pub binc_ms: u64,
+    pub movestogo: Option<u32>,
+    pub movetime_ms: Option<u64>,
+    pub infinite: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBudget {
+    pub soft_ms: u64,
+    pub hard_ms: u64,
+}
+
+const OVERHEAD_MS: u64 = 25;
+
+// Allocates a move budget using remaining clock, increment, and estimated moves
+// to go while retaining a strict overhead reserve to prevent time forfeits.
+pub fn allocate_time(
+    clock: GoClock,
+    is_white: bool,
+    fullmove: u16,
+    mlh_estimate: Option<f32>,
+) -> Option<TimeBudget> {
+    if clock.infinite {
+        return None;
+    }
+    if let Some(mt) = clock.movetime_ms {
+        let clamped = mt.saturating_sub(OVERHEAD_MS).max(1);
+        return Some(TimeBudget {
+            soft_ms: clamped,
+            hard_ms: clamped,
+        });
+    }
+
+    let remaining = if is_white {
+        clock.wtime_ms
+    } else {
+        clock.btime_ms
+    }?;
+    let inc = if is_white {
+        clock.winc_ms
+    } else {
+        clock.binc_ms
+    };
+
+    if remaining <= OVERHEAD_MS {
+        return Some(TimeBudget {
+            soft_ms: 1,
+            hard_ms: 1,
+        });
+    }
+    let usable = remaining - OVERHEAD_MS;
+
+    let horizon = if let Some(mtg) = clock.movestogo {
+        f64::from(mtg.max(1))
+    } else if let Some(mlh) = mlh_estimate {
+        f64::from(mlh.clamp(10.0, 60.0))
+    } else {
+        let phase_moves = 40_u16.saturating_sub(fullmove.min(24));
+        f64::from(phase_moves.max(18))
+    };
+
+    let base = (usable as f64 / horizon) + (inc as f64 * 0.75);
+    let max_hard = (usable as f64 * 0.45).max(1.0);
+    let soft = base.clamp(1.0, max_hard * 0.75) as u64;
+    let hard = (base * 2.2).clamp(soft as f64, max_hard) as u64;
+
+    Some(TimeBudget {
+        soft_ms: soft.max(1),
+        hard_ms: hard.max(soft).max(1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movetime_keeps_safety_overhead() {
+        let clock = GoClock {
+            movetime_ms: Some(500),
+            ..Default::default()
+        };
+        let b = allocate_time(clock, true, 1, None).expect("budget");
+        assert_eq!(b.hard_ms, 475);
+        assert_eq!(b.soft_ms, 475);
+    }
+
+    #[test]
+    fn infinite_returns_none() {
+        let clock = GoClock {
+            infinite: true,
+            wtime_ms: Some(60_000),
+            ..Default::default()
+        };
+        assert!(allocate_time(clock, true, 1, None).is_none());
+    }
+
+    #[test]
+    fn clock_allocation_never_exceeds_usable_reserve() {
+        let clock = GoClock {
+            wtime_ms: Some(1_000),
+            winc_ms: 100,
+            ..Default::default()
+        };
+        let b = allocate_time(clock, true, 20, Some(22.0)).expect("budget");
+        assert!(b.soft_ms >= 1);
+        assert!(b.hard_ms >= b.soft_ms);
+        assert!(b.hard_ms <= 975);
+    }
+
+    #[test]
+    fn emergency_low_clock_returns_1ms_without_underflow() {
+        let clock = GoClock {
+            btime_ms: Some(10),
+            ..Default::default()
+        };
+        let b = allocate_time(clock, false, 40, None).expect("budget");
+        assert_eq!(b.soft_ms, 1);
+        assert_eq!(b.hard_ms, 1);
+    }
+}
