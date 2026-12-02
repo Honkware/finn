@@ -79,27 +79,58 @@ __global__ void finn_rmsnorm_kernel(
     const int token = blockIdx.x;
     const __half* row = x + static_cast<size_t>(token) * d_model;
     __half* dst = out + static_cast<size_t>(token) * d_model;
-
-    __shared__ float s_sum;
-    if (threadIdx.x == 0) {
-        s_sum = 0.0f;
-    }
-    __syncthreads();
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
 
     float local = 0.0f;
-    for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
-        const float v = __half2float(row[d]);
-        local += v * v;
+    if ((d_model & 1) == 0) {
+        const int half2_n = d_model >> 1;
+        const __half2* row2 = reinterpret_cast<const __half2*>(row);
+        for (int i = tid; i < half2_n; i += blockDim.x) {
+            const float2 fv = __half22float2(row2[i]);
+            local += fv.x * fv.x + fv.y * fv.y;
+        }
+    } else {
+        for (int d = tid; d < d_model; d += blockDim.x) {
+            const float v = __half2float(row[d]);
+            local += v * v;
+        }
     }
+
     local = warp_sum(local);
-    if ((threadIdx.x & 31) == 0) {
-        atomicAdd(&s_sum, local);
+    __shared__ float s_warp[8];
+    if (lane == 0) {
+        s_warp[warp] = local;
     }
     __syncthreads();
 
-    const float inv_rms = rsqrtf(s_sum / static_cast<float>(d_model) + 1e-5f);
-    for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
-        dst[d] = __float2half(__half2float(row[d]) * inv_rms * __half2float(gamma[d]));
+    __shared__ float s_inv_rms;
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            total += s_warp[w];
+        }
+        s_inv_rms = rsqrtf(total / static_cast<float>(d_model) + 1e-5f);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_inv_rms;
+    if ((d_model & 1) == 0) {
+        const int half2_n = d_model >> 1;
+        const __half2* row2 = reinterpret_cast<const __half2*>(row);
+        const __half2* gam2 = reinterpret_cast<const __half2*>(gamma);
+        __half2* dst2 = reinterpret_cast<__half2*>(dst);
+        for (int i = tid; i < half2_n; i += blockDim.x) {
+            const float2 xv = __half22float2(row2[i]);
+            const float2 gv = __half22float2(gam2[i]);
+            dst2[i] = __floats2half2_rn(xv.x * inv_rms * gv.x, xv.y * inv_rms * gv.y);
+        }
+    } else {
+        for (int d = tid; d < d_model; d += blockDim.x) {
+            dst[d] = __float2half(__half2float(row[d]) * inv_rms * __half2float(gamma[d]));
+        }
     }
 }
 
@@ -144,11 +175,19 @@ __global__ void finn_swiglu_mul_kernel(
     const __half* __restrict__ up,
     size_t n_elems
 ) {
-    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n_elems) {
-        const float g = __half2float(gate[idx]);
-        const float u = __half2float(up[idx]);
-        gate[idx] = __float2half(silu_f(g) * u);
+    const size_t pair_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t base = pair_idx * 2;
+    if (base + 1 < n_elems) {
+        const __half2 g2 = reinterpret_cast<const __half2*>(gate)[pair_idx];
+        const __half2 u2 = reinterpret_cast<const __half2*>(up)[pair_idx];
+        const float2 gf = __half22float2(g2);
+        const float2 uf = __half22float2(u2);
+        reinterpret_cast<__half2*>(gate)[pair_idx] =
+            __floats2half2_rn(silu_f(gf.x) * uf.x, silu_f(gf.y) * uf.y);
+    } else if (base < n_elems) {
+        const float g = __half2float(gate[base]);
+        const float u = __half2float(up[base]);
+        gate[base] = __float2half(silu_f(g) * u);
     }
 }
 
@@ -401,7 +440,8 @@ void run_transformer_block(
         arena.cublas, arena.d_norm, layer.ffn_up, arena.d_ffn_up, tokens, d_model, d_ff, false
     );
     const size_t ffn_elems = static_cast<size_t>(tokens) * d_ff;
-    const int swiglu_blocks = static_cast<int>((ffn_elems + 255) / 256);
+    const size_t ffn_pairs = (ffn_elems + 1) / 2;
+    const int swiglu_blocks = static_cast<int>((ffn_pairs + 255) / 256);
     finn_swiglu_mul_kernel<<<swiglu_blocks, 256, 0, stream>>>(
         arena.d_ffn_buf, arena.d_ffn_up, ffn_elems
     );

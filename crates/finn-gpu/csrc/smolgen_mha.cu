@@ -1,6 +1,7 @@
 #include "finn_kernels.h"
 
 #include <math.h>
+#include <mma.h>
 #include <vector>
 
 namespace {
@@ -182,6 +183,119 @@ __global__ void finn_mha_64x64_kernel(
     }
 }
 
+// Fused FP16 WMMA Tensor Core 64x64 multi-head attention for d_head in {16, 32, 48, 64}.
+// Grid: (n_heads, batch), Block: (32, 4). Each warp computes a 16-row query tile with
+// 16x16x16 FP16->FP32 Tensor Core MMA for both Q@K^T and P@V in a single kernel launch.
+__global__ void finn_mha_64x64_wmma_kernel(
+    const __half* __restrict__ qkv,
+    const float* __restrict__ smolgen_bias,
+    __half* __restrict__ out,
+    int n_heads,
+    int d_head
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    extern __shared__ float smem_f[];
+
+    // Shared layout: s_scores[4 * 16 * 64] (16 KB), s_k[64 * d_head], s_v[64 * d_head],
+    // and s_qp[64 * 64] (reused as Q[64, d_head] then P[64, 64]).
+    float* s_scores = smem_f;
+    __half* s_k = reinterpret_cast<__half*>(s_scores + 4 * 16 * kBoardSquares);
+    __half* s_v = s_k + kBoardSquares * d_head;
+    __half* s_qp = s_v + kBoardSquares * d_head;
+
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int nthreads = blockDim.x * blockDim.y;
+
+    const int d_model = n_heads * d_head;
+    const int qkv_stride = 3 * d_model;
+    const size_t batch_qkv_base = static_cast<size_t>(b) * kBoardSquares * qkv_stride;
+
+    const int qkv_head_elems = kBoardSquares * d_head;
+    for (int idx = tid; idx < qkv_head_elems; idx += nthreads) {
+        const int sq = idx / d_head;
+        const int d = idx % d_head;
+        const size_t row_base = batch_qkv_base + static_cast<size_t>(sq) * qkv_stride;
+        s_qp[idx] = qkv[row_base + head * d_head + d];
+        s_k[idx] = qkv[row_base + d_model + head * d_head + d];
+        s_v[idx] = qkv[row_base + 2 * d_model + head * d_head + d];
+    }
+    __syncthreads();
+
+    const int q_base = warp * 16;
+    float* s_scores_w = s_scores + warp * (16 * kBoardSquares);
+
+    // Step 1: S[q_base..q_base+16, 0..64] = Q[q_base..q_base+16, :] @ K^T[:, 0..64].
+    for (int k_base = 0; k_base < kBoardSquares; k_base += 16) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        for (int dt = 0; dt < d_head; dt += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
+            wmma::load_matrix_sync(a_frag, s_qp + q_base * d_head + dt, d_head);
+            wmma::load_matrix_sync(b_frag, s_k + k_base * d_head + dt, d_head);
+            wmma::mma_sync(acc, a_frag, b_frag, acc);
+        }
+        wmma::store_matrix_sync(s_scores_w + k_base, acc, kBoardSquares, wmma::mem_row_major);
+    }
+    // Wait until all warps finish reading Q from s_qp before overwriting s_qp with P.
+    __syncthreads();
+
+    // Step 2: Scale + Smolgen bias + row-wise softmax into FP16 P[64, 64] inside s_qp.
+    const float scale = rsqrtf(static_cast<float>(d_head));
+    const float* bias_bh =
+        smolgen_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
+    __half* s_p_w = s_qp + q_base * kBoardSquares;
+    const int k0 = lane;
+    const int k1 = lane + 32;
+
+    for (int r = 0; r < 16; ++r) {
+        const int q = q_base + r;
+        const float s0 = s_scores_w[r * kBoardSquares + k0] * scale + bias_bh[q * kBoardSquares + k0];
+        const float s1 = s_scores_w[r * kBoardSquares + k1] * scale + bias_bh[q * kBoardSquares + k1];
+        const float row_max = warp_reduce_max(fmaxf(s0, s1));
+        const float p0 = __expf(s0 - row_max);
+        const float p1 = __expf(s1 - row_max);
+        const float inv_sum = 1.0f / warp_reduce_sum(p0 + p1);
+        s_p_w[r * kBoardSquares + k0] = __float2half(p0 * inv_sum);
+        s_p_w[r * kBoardSquares + k1] = __float2half(p1 * inv_sum);
+    }
+    __syncwarp();
+
+    // Step 3: O[q_base..q_base+16, 0..d_head] = P[q_base..q_base+16, 0..64] @ V[0..64, 0..d_head].
+    for (int dt = 0; dt < d_head; dt += 16) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+        for (int kt = 0; kt < kBoardSquares; kt += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> v_frag;
+            wmma::load_matrix_sync(p_frag, s_p_w + kt, kBoardSquares);
+            wmma::load_matrix_sync(v_frag, s_v + kt * d_head + dt, d_head);
+            wmma::mma_sync(acc, p_frag, v_frag, acc);
+        }
+        wmma::store_matrix_sync(s_scores_w + dt, acc, d_head, wmma::mem_row_major);
+    }
+    __syncwarp();
+
+    for (int idx = lane; idx < 16 * d_head; idx += 32) {
+        const int r = idx / d_head;
+        const int d = idx % d_head;
+        out[(static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model + head * d_head + d] =
+            __float2half(s_scores_w[idx]);
+    }
+#else
+    (void)qkv;
+    (void)smolgen_bias;
+    (void)out;
+    (void)n_heads;
+    (void)d_head;
+#endif
+}
+
 }  // namespace
 
 cublasStatus_t finn_launch_smolgen_bias(
@@ -332,6 +446,20 @@ void finn_launch_mha_64x64(
 ) {
     dim3 grid(n_heads, batch);
     dim3 block(32, 4);
+    if ((d_head % 16) == 0 && d_head >= 16 && d_head <= 64) {
+        const size_t smem_bytes =
+            static_cast<size_t>(4 * 16 * kBoardSquares) * sizeof(float)
+            + static_cast<size_t>(2 * kBoardSquares * d_head + kBoardSquares * kBoardSquares)
+                * sizeof(__half);
+        finn_mha_64x64_wmma_kernel<<<grid, block, smem_bytes, stream>>>(
+            qkv,
+            smolgen_bias,
+            out,
+            n_heads,
+            d_head
+        );
+        return;
+    }
     const size_t smem_bytes = static_cast<size_t>(2 * kBoardSquares * d_head) * sizeof(__half);
     finn_mha_64x64_kernel<<<grid, block, smem_bytes, stream>>>(
         qkv,
