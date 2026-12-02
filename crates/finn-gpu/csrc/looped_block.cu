@@ -160,8 +160,12 @@ __global__ void finn_ring_store_kernel(
     int d_model
 ) {
     const int b = blockIdx.x;
+    const uint32_t raw_slot = slots[b];
+    if (raw_slot == 0xffffffffu) {
+        return;
+    }
     const int elems = kBoardSquares * d_model;
-    const uint32_t slot = slots[b] % ring_slots;
+    const uint32_t slot = raw_slot % ring_slots;
     const __half* src = hidden + static_cast<size_t>(b) * elems;
     __half* dst = ring_cache + static_cast<size_t>(slot) * elems;
 

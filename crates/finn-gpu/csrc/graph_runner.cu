@@ -411,7 +411,8 @@ int finn_cuda_eval_tier1(
         }
         const uint32_t base_slot = ctx.slot_cursor.fetch_add(static_cast<uint32_t>(chunk));
         for (int i = 0; i < bucket; ++i) {
-            ctx.h_slots[buf][i] = base_slot + static_cast<uint32_t>(i < chunk ? i : 0);
+            ctx.h_slots[buf][i] =
+                i < chunk ? (base_slot + static_cast<uint32_t>(i)) : 0xffffffffu;
         }
 
         err = cudaMemcpyAsync(
