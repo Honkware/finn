@@ -1305,7 +1305,7 @@ impl TacticalSearcher {
             && let Some(entry) = self.tt.probe(pos.hash)
         {
             tt_move = entry.best_move;
-            if !is_pv {
+            if !is_pv && (entry.depth > 0 || qs_ply > 0) {
                 let tt_score = score_from_tt(entry.score, ply);
                 match entry.bound {
                     ProbeBound::Exact => return tt_score,

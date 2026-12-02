@@ -137,10 +137,16 @@ impl TranspositionTable {
                 mv_to_store = Move((old_data & 0xFFFF) as u16);
             }
 
-            let replace = old_age != age
-                || bound == ProbeBound::Exact && old_bound != ProbeBound::Exact as u8
-                || depth.saturating_add(2) >= old_depth
-                || (same_key && depth >= old_depth);
+            let replace = if depth == 0 {
+                old_age != age || old_depth == 0
+            } else {
+                old_age != age
+                    || (bound == ProbeBound::Exact
+                        && old_bound != ProbeBound::Exact as u8
+                        && depth.saturating_add(3) >= old_depth)
+                    || depth.saturating_add(2) >= old_depth
+                    || (same_key && depth >= old_depth)
+            };
             if !replace {
                 return;
             }

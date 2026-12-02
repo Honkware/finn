@@ -269,9 +269,19 @@ def train_stage1(
     )
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
-    train_model: torch.nn.Module = model
+    class _DualTierRunner(torch.nn.Module):
+        def __init__(self, net: LoopedSmolgenNet) -> None:
+            super().__init__()
+            self.net = net
+
+        def forward(self, planes: torch.Tensor) -> tuple[ModelOutput, ModelOutput]:
+            t1, loop_state = self.net.forward_tier1(planes)
+            t2 = self.net.forward_tier2(loop_state)
+            return t1, t2
+
+    runner: torch.nn.Module = _DualTierRunner(model)
     if compile_model and device.type == "cuda":
-        train_model = torch.compile(model)
+        runner = torch.compile(runner)
 
     dataset: NpzShardDataset | None = None
     n_samples = 0
@@ -287,11 +297,14 @@ def train_stage1(
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
     last_top1 = 0.0
-    train_model.train()
+    model.train()
 
     for step in range(steps):
         if qat_start_step is not None and step == qat_start_step:
             model.set_qat(True)
+            if compile_model and device.type == "cuda":
+                torch._dynamo.reset()
+                runner = torch.compile(_DualTierRunner(model))
 
         mult = cosine_lr_multiplier(step, steps, warmup_steps)
         for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
@@ -322,8 +335,7 @@ def train_stage1(
             else nullcontext()
         )
         with autocast_ctx:
-            out_t1, loop_state = train_model.forward_tier1(batch.planes)
-            out_t2 = train_model.forward_tier2(loop_state)
+            out_t1, out_t2 = runner(batch.planes)
             loss, metrics = compute_multitask_loss(out_t1, out_t2, batch, cfg=loss_cfg)
 
         loss.backward()

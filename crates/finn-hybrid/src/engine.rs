@@ -27,7 +27,8 @@ use crate::trigger::{
 };
 
 const AB_QUEUE_CAPACITY: usize = 256;
-const QS_PREFILTER_MAX_NODES: u64 = 256;
+const QS_PREFILTER_MAX_NODES: u64 = 64;
+const QS_PREFILTER_MAX_PLY: usize = 3;
 const COORDINATOR_POLL_MS: u64 = 2;
 const INFO_INTERVAL_MS: u64 = 50;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
@@ -132,7 +133,7 @@ struct PendingLeaf {
     path: Vec<PathStep>,
     pos: Position,
     qs_spike: bool,
-    qs_cp: i32,
+    qs_cp: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -1469,13 +1470,19 @@ fn gpu_feeder_worker(
                         continue;
                     }
 
-                    // 3. Fast quiescence tactical pre-filter.
-                    let qs = qs_searcher.quiescence_filter(&pos, QS_PREFILTER_MAX_NODES);
-                    let qs_spike =
-                        qs.delta_cp.abs() >= config.qs_spike_cp || qs.qs_cp.abs() >= MATE_THRESHOLD;
-                    if qs_spike {
-                        stats.qs_spikes.fetch_add(1, Ordering::Relaxed);
-                    }
+                    // 3. Fast quiescence tactical pre-filter on shallow or checking leaves.
+                    let (qs_spike, qs_cp) = if path.len() <= QS_PREFILTER_MAX_PLY || pos.in_check()
+                    {
+                        let qs = qs_searcher.quiescence_filter(&pos, QS_PREFILTER_MAX_NODES);
+                        let spike = qs.delta_cp.abs() >= config.qs_spike_cp
+                            || qs.qs_cp.abs() >= MATE_THRESHOLD;
+                        if spike {
+                            stats.qs_spikes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (spike, Some(qs.qs_cp))
+                    } else {
+                        (false, None)
+                    };
 
                     let slot_idx = pending.len();
                     let dst_slice =
@@ -1490,7 +1497,7 @@ fn gpu_feeder_worker(
                         path,
                         pos,
                         qs_spike,
-                        qs_cp: qs.qs_cp,
+                        qs_cp,
                     });
                 }
             }
@@ -1550,7 +1557,7 @@ fn gpu_feeder_worker(
             let ref_cp = if ab_cp != UNPROBED_CP {
                 Some(ab_cp as i32)
             } else {
-                Some(item.qs_cp)
+                item.qs_cp
             };
 
             let decision = evaluate_triggers(config, &eval, flags, item.qs_spike, ref_cp);
