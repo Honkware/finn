@@ -1,0 +1,280 @@
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::position::{CASTLE_BK, CASTLE_BQ, CASTLE_WK, CASTLE_WQ, Position};
+use crate::types::{Color, Move, Piece, Square};
+
+pub const INPUT_PLANES: usize = 112;
+pub const POLICY_SIZE: usize = 1858;
+
+struct PolicyTables {
+    // 0..1792 for queen-like slides (1456) and knight hops (336); u16::MAX if invalid.
+    base_idx: [[u16; 64]; 64],
+    // 1792..1858 for rank-7 -> rank-8 underpromotions [from_file][df + 1][N/B/R].
+    underpromo_idx: [[[u16; 3]; 3]; 8],
+    // Inverse map from 0..1858 to canonical White-perspective (from, to, underpromo).
+    inverse: [(Square, Square, Option<Piece>); POLICY_SIZE],
+}
+
+static POLICY: OnceLock<PolicyTables> = OnceLock::new();
+
+fn policy_tables() -> &'static PolicyTables {
+    POLICY.get_or_init(|| {
+        let mut base_idx = [[u16::MAX; 64]; 64];
+        let mut underpromo_idx = [[[u16::MAX; 3]; 3]; 8];
+        let mut inverse = [(Square(0), Square(0), None); POLICY_SIZE];
+        let mut next = 0u16;
+
+        let queen_dirs: [(i32, i32); 8] = [
+            (0, 1), (1, 1), (1, 0), (1, -1),
+            (0, -1), (-1, -1), (-1, 0), (-1, 1),
+        ];
+        let knight_dirs: [(i32, i32); 8] = [
+            (1, 2), (2, 1), (2, -1), (1, -2),
+            (-1, -2), (-2, -1), (-2, 1), (-1, 2),
+        ];
+
+        for (from_i, row) in base_idx.iter_mut().enumerate() {
+            let f0 = (from_i & 7) as i32;
+            let r0 = (from_i >> 3) as i32;
+            let from = Square(from_i as u8);
+            for &(df, dr) in &queen_dirs {
+                let mut f = f0 + df;
+                let mut r = r0 + dr;
+                while (0..8).contains(&f) && (0..8).contains(&r) {
+                    let to_i = (r * 8 + f) as usize;
+                    row[to_i] = next;
+                    inverse[next as usize] = (from, Square(to_i as u8), None);
+                    next += 1;
+                    f += df;
+                    r += dr;
+                }
+            }
+            for &(df, dr) in &knight_dirs {
+                let f = f0 + df;
+                let r = r0 + dr;
+                if (0..8).contains(&f) && (0..8).contains(&r) {
+                    let to_i = (r * 8 + f) as usize;
+                    row[to_i] = next;
+                    inverse[next as usize] = (from, Square(to_i as u8), None);
+                    next += 1;
+                }
+            }
+        }
+        debug_assert_eq!(next, 1792);
+
+        let promos = [Piece::Knight, Piece::Bishop, Piece::Rook];
+        for file in 0..8i32 {
+            let from = Square::new(file as u8, 6);
+            for (di, &df) in [-1i32, 0, 1].iter().enumerate() {
+                let tf = file + df;
+                if !(0..8).contains(&tf) {
+                    continue;
+                }
+                let to = Square::new(tf as u8, 7);
+                for (pi, &piece) in promos.iter().enumerate() {
+                    underpromo_idx[file as usize][di][pi] = next;
+                    inverse[next as usize] = (from, to, Some(piece));
+                    next += 1;
+                }
+            }
+        }
+        debug_assert_eq!(next as usize, POLICY_SIZE);
+
+        PolicyTables {
+            base_idx,
+            underpromo_idx,
+            inverse,
+        }
+    })
+}
+
+/// Encodes up to 8 history plies into Lc0-compatible 112x64 perspective-flipped planes.
+pub fn encode_position_planes(history: &[Position], out: &mut [u8; INPUT_PLANES * 64]) {
+    out.fill(0);
+    let Some(current) = history.last() else {
+        return;
+    };
+
+    let us = current.side;
+    let them = us.flip();
+    let flip = us == Color::Black;
+
+    let max_plies = history.len().min(8);
+    for t in 0..max_plies {
+        let hist_idx = history.len() - 1 - t;
+        let pos = &history[hist_idx];
+        let base_plane = t * 13;
+
+        for (color_offset, color) in [(0usize, us), (6usize, them)] {
+            let color_bb = pos.color_bb[color.index()];
+            for piece in Piece::ALL {
+                let plane_start = (base_plane + color_offset + piece.index()) * 64;
+                let mut bb = color_bb & pos.piece_bb[piece.index()];
+                while bb != 0 {
+                    let raw_sq = Square(bb.trailing_zeros() as u8);
+                    let sq = if flip { raw_sq.flip_rank() } else { raw_sq };
+                    out[plane_start + sq.index()] = 1;
+                    bb &= bb - 1;
+                }
+            }
+        }
+
+        let repeated = history[..hist_idx].iter().any(|prev| prev.hash == pos.hash);
+        if repeated {
+            let rep_start = (base_plane + 12) * 64;
+            out[rep_start..rep_start + 64].fill(1);
+        }
+    }
+
+    let (us_q, us_k, them_q, them_k) = if us == Color::White {
+        (
+            (current.castling & CASTLE_WQ) != 0,
+            (current.castling & CASTLE_WK) != 0,
+            (current.castling & CASTLE_BQ) != 0,
+            (current.castling & CASTLE_BK) != 0,
+        )
+    } else {
+        (
+            (current.castling & CASTLE_BQ) != 0,
+            (current.castling & CASTLE_BK) != 0,
+            (current.castling & CASTLE_WQ) != 0,
+            (current.castling & CASTLE_WK) != 0,
+        )
+    };
+
+    if us_q {
+        out[104 * 64..105 * 64].fill(1);
+    }
+    if us_k {
+        out[105 * 64..106 * 64].fill(1);
+    }
+    if them_q {
+        out[106 * 64..107 * 64].fill(1);
+    }
+    if them_k {
+        out[107 * 64..108 * 64].fill(1);
+    }
+    if us == Color::Black {
+        out[108 * 64..109 * 64].fill(1);
+    }
+    out[109 * 64..110 * 64].fill(current.halfmove);
+    // Plane 110 stays zero; plane 111 is all-ones for board-boundary awareness.
+    out[111 * 64..112 * 64].fill(1);
+}
+
+/// Maps any legal move to its canonical perspective-flipped Lc0 policy index in `0..1858`.
+#[inline]
+pub fn move_to_policy_idx(mv: Move, side: Color) -> u16 {
+    let pt = policy_tables();
+    let (from, to) = if side == Color::Black {
+        (mv.from().flip_rank(), mv.to().flip_rank())
+    } else {
+        (mv.from(), mv.to())
+    };
+    if let Some(promo) = mv.promotion_piece() {
+        let promo_slot = match promo {
+            Piece::Knight => Some(0usize),
+            Piece::Bishop => Some(1usize),
+            Piece::Rook => Some(2usize),
+            _ => None,
+        };
+        if let Some(pi) = promo_slot {
+            let df = (to.file() as i32 - from.file() as i32 + 1) as usize;
+            return pt.underpromo_idx[from.file() as usize][df][pi];
+        }
+    }
+    pt.base_idx[from.index()][to.index()]
+}
+
+pub fn policy_idx_to_move_coords(idx: u16, side: Color) -> Option<(Square, Square, Option<Piece>)> {
+    if (idx as usize) >= POLICY_SIZE {
+        return None;
+    }
+    let (from, to, underpromo) = policy_tables().inverse[idx as usize];
+    if side == Color::Black {
+        Some((from.flip_rank(), to.flip_rank(), underpromo))
+    } else {
+        Some((from, to, underpromo))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TbOutcome {
+    Win,
+    Draw,
+    Loss,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TbResult {
+    pub outcome: TbOutcome,
+    pub dtz: i16,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyzygyTablebase {
+    path: Option<PathBuf>,
+    max_pieces: u8,
+}
+
+impl SyzygyTablebase {
+    pub fn empty() -> Self {
+        Self {
+            path: None,
+            max_pieces: 2,
+        }
+    }
+
+    /// Configures a Syzygy tablebase directory; probes 2-piece KvK built-in and exposes
+    /// Fathom FFI hook once external `.rtbw`/`.rtbz` probing is linked.
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let path_buf = path.as_ref().to_path_buf();
+        let has_tb_files = std::fs::read_dir(&path_buf)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                matches!(
+                    e.path().extension().and_then(|ext| ext.to_str()),
+                    Some("rtbw" | "rtbz")
+                )
+            });
+        // Built-in KvK is always valid; external .rtbw/.rtbz probing waits on Fathom FFI binding.
+        let _has_tb_files = has_tb_files;
+        Self {
+            path: Some(path_buf),
+            max_pieces: 2,
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn max_pieces(&self) -> u8 {
+        self.max_pieces
+    }
+
+    pub fn probe_wdl(&self, pos: &Position) -> Option<TbOutcome> {
+        self.probe_dtz(pos).map(|r| r.outcome)
+    }
+
+    pub fn probe_dtz(&self, pos: &Position) -> Option<TbResult> {
+        if pos.castling != 0 {
+            return None;
+        }
+        let pieces = pos.occupancy().count_ones();
+        if pieces == 2 {
+            return Some(TbResult {
+                outcome: TbOutcome::Draw,
+                dtz: 0,
+            });
+        }
+        if pieces > self.max_pieces as u32 {
+            return None;
+        }
+        None
+    }
+}

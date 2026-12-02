@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.profraw
+*.profdata
+*.finn
+*.fnnue
+*.pb.gz
+*.onnx
+*.pgn
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.agents/
