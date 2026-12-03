@@ -42,6 +42,32 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let shim_c = out_dir.join("finn_fathom_shim.c");
+    fs::write(
+        &shim_c,
+        concat!(
+            "#include <stdbool.h>\n",
+            "#include <stdint.h>\n",
+            "#include \"tbprobe.h\"\n",
+            "unsigned finn_tb_probe_wdl(\n",
+            "    uint64_t white, uint64_t black, uint64_t kings, uint64_t queens,\n",
+            "    uint64_t rooks, uint64_t bishops, uint64_t knights, uint64_t pawns,\n",
+            "    unsigned rule50, unsigned castling, unsigned ep, bool turn) {\n",
+            "    return tb_probe_wdl(white, black, kings, queens, rooks, bishops, knights, pawns,\n",
+            "                        rule50, castling, ep, turn);\n",
+            "}\n",
+            "unsigned finn_tb_probe_root(\n",
+            "    uint64_t white, uint64_t black, uint64_t kings, uint64_t queens,\n",
+            "    uint64_t rooks, uint64_t bishops, uint64_t knights, uint64_t pawns,\n",
+            "    unsigned rule50, unsigned castling, unsigned ep, bool turn, unsigned *results) {\n",
+            "    return tb_probe_root(white, black, kings, queens, rooks, bishops, knights, pawns,\n",
+            "                         rule50, castling, ep, turn, results);\n",
+            "}\n",
+        ),
+    )
+    .unwrap_or_else(|err| panic!("failed to write {}: {err}", shim_c.display()));
+    sources.push(shim_c);
+
     let cc = env::var("CC").unwrap_or_else(|_| String::from("cc"));
     let mut objects = Vec::with_capacity(sources.len());
 

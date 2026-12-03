@@ -213,10 +213,11 @@ mod fathom {
 
     pub static INIT_LOCK: Mutex<()> = Mutex::new(());
 
-    // SAFETY: Signatures match Fathom tbprobe.h C11 ABI linked statically via build.rs.
+    // SAFETY: Signatures match Fathom tbprobe.h C11 ABI wrapped by finn_fathom_shim.c in build.rs.
     unsafe extern "C" {
         pub static TB_LARGEST: c_uint;
         pub fn tb_init(path: *const c_char) -> bool;
+        #[link_name = "finn_tb_probe_wdl"]
         pub fn tb_probe_wdl(
             white: u64,
             black: u64,
@@ -231,6 +232,7 @@ mod fathom {
             ep: c_uint,
             turn: bool,
         ) -> c_uint;
+        #[link_name = "finn_tb_probe_root"]
         pub fn tb_probe_root(
             white: u64,
             black: u64,
