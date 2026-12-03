@@ -513,3 +513,52 @@ fn syzygy_interior_draw_cutoff() {
     assert!(!probe.is_mate);
     assert_ne!(probe.best_move, Move::NONE);
 }
+
+#[test]
+fn twofold_game_history_is_not_draw_but_threefold_is() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(4));
+    let mut searcher = TacticalSearcher::new(weights, tt);
+    let stop = AtomicBool::new(false);
+
+    // White is down a full queen and rook; 1. Kf2 returns to a previous position.
+    let root = Position::from_fen("6r1/5k1r/1p1p4/1P1P2P1/p1P2P1P/3R4/8/5K1q w - - 4 50").unwrap();
+    let mut after_ke2 = root;
+    after_ke2.make_move(Move::from_uci(&root, "f1e2").unwrap());
+    let repeat_hash = after_ke2.hash;
+
+    // 1 prior occurrence -> moving to repeat_hash is ONLY a 2-fold, NOT a draw!
+    let mut last_twofold = 0;
+    searcher.iterative_deepen_root(&root, &[repeat_hash], 1, 5, &stop, &[], |p| {
+        last_twofold = p.score_cp;
+    });
+    assert!(
+        last_twofold < -300,
+        "2-fold game history repeat must NOT evaluate as 0 draw, got {last_twofold}"
+    );
+
+    // 2 prior occurrences -> moving to repeat_hash is a true 3-fold draw claim!
+    let tt2 = Arc::new(TranspositionTable::new(4));
+    let mut searcher2 = TacticalSearcher::new(Arc::new(NnueWeights::bootstrap()), tt2);
+    let mut last_threefold = -9999;
+    searcher2.iterative_deepen_root(&root, &[repeat_hash, repeat_hash], 1, 5, &stop, &[], |p| {
+        last_threefold = p.score_cp;
+    });
+    assert_eq!(
+        last_threefold, 0,
+        "true 3-fold game history repeat must evaluate as exact 0 draw, got {last_threefold}"
+    );
+}
+
+#[test]
+fn game6_rf1_tactic_found_at_depth6() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let pos = Position::from_fen("2r1k3/p2p1bp1/1p4Q1/4q3/P3P2N/B5P1/7P/R5K1 w - - 1 31").unwrap();
+    let stop = AtomicBool::new(false);
+    let tt = Arc::new(TranspositionTable::new(8));
+    let mut s = TacticalSearcher::new(Arc::clone(&weights), tt);
+    let p6 = s.probe_tactical(&pos, 6, 2_000_000, &stop);
+    assert_eq!(p6.best_move.to_uci(), "a1f1", "d6 must find 31. Rf1, got {p6:?}");
+    assert!(p6.score_cp > 200, "d6 Rf1 must be clearly winning, got {p6:?}");
+}
+

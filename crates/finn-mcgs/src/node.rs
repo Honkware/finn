@@ -100,6 +100,7 @@ pub struct GraphNode {
     pub ab_eval_cp: AtomicI16,
     pub flags: AtomicU8,
     pub bound_kind: AtomicU8,
+    pub ab_depth: AtomicU8,
 }
 
 impl GraphNode {
@@ -123,6 +124,7 @@ impl GraphNode {
             ab_eval_cp: AtomicI16::new(UNPROBED_CP),
             flags: AtomicU8::new(0),
             bound_kind: AtomicU8::new(BoundKind::None as u8),
+            ab_depth: AtomicU8::new(0),
         }
     }
 
@@ -145,6 +147,7 @@ impl GraphNode {
         *self.ab_eval_cp.get_mut() = UNPROBED_CP;
         *self.flags.get_mut() = 0;
         *self.bound_kind.get_mut() = BoundKind::None as u8;
+        *self.ab_depth.get_mut() = 0;
     }
 
     #[inline]

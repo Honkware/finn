@@ -1127,6 +1127,7 @@ impl HybridEngine {
                 lo_bp,
                 hi_bp,
                 clamp_cp_i16(probe.score_cp),
+                probe.depth,
                 refutation,
                 0.35,
             );
@@ -1139,6 +1140,7 @@ impl HybridEngine {
                 -10_000,
                 10_000,
                 clamp_cp_i16(probe.score_cp),
+                probe.depth,
                 refutation,
                 0.22,
             );
@@ -1147,9 +1149,10 @@ impl HybridEngine {
         (false, probe.best_move, probe.score_cp, probe.depth)
     }
 
-    /// Iteratively verifies `root_ab_best` and the currently selected root move via shallow
+    /// Iteratively verifies `root_ab_best` and the currently selected root move via warm-TT
     /// Threat-NNUE alpha-beta before final move commit, guaranteeing no unverified blunder can
-    /// sneak past already-clamped high-visit candidates.
+    /// sneak past already-clamped high-visit candidates without letting shallow probes overwrite
+    /// or inflate moves above deeper root-AB bounds.
     #[allow(clippy::too_many_arguments)]
     fn verify_final_root_candidates(
         &self,
@@ -1171,9 +1174,9 @@ impl HybridEngine {
         let verify_start = Instant::now();
         let verify_budget_ms = match limits.max_time_ms {
             Some(ms) if ms < 80 => 12u64,
-            _ => 25u64,
+            _ => 30u64,
         };
-        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(4, 5);
+        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(6, 10);
         let stop_flag = AtomicBool::new(false);
         let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt))
             .with_syzygy(Arc::clone(&self.tb));
@@ -1211,7 +1214,11 @@ impl HybridEngine {
                 return None;
             }
             let existing_cp = cnode.ab_eval_cp.load(Ordering::Relaxed);
-            if existing_cp != UNPROBED_CP && cnode.bound_kind() == BoundKind::HardClamp {
+            let existing_depth = cnode.ab_depth.load(Ordering::Acquire);
+            if existing_cp != UNPROBED_CP
+                && existing_depth >= depth.saturating_sub(1)
+                && cnode.bound_kind() == BoundKind::HardClamp
+            {
                 return Some(-(existing_cp as i32));
             }
 
@@ -1238,7 +1245,7 @@ impl HybridEngine {
             };
             let child_probe = TacticalProbe {
                 score_cp: -root_probe.score_cp,
-                depth: root_probe.depth,
+                depth: root_probe.depth.saturating_sub(1).max(1),
                 nodes: root_probe.nodes,
                 best_move: root_probe.best_move,
                 is_mate: root_probe.is_mate,
@@ -1260,7 +1267,11 @@ impl HybridEngine {
                 apply_mate_clamp(&self.mcgs, child_id, &child_pos, &path, &child_probe);
                 stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
             } else {
-                let (lo_bp, hi_bp) = clamp_bounds_from_probe(&child_probe);
+                let (lo_bp, raw_hi_bp) = clamp_bounds_from_probe(&child_probe);
+                // Shallow post-search verification is strictly a downward blunder guard:
+                // keep child's upper bound open (+10_000 -> parent lower bound -10_000) when
+                // depth < 7 so a shallow horizon miss can never inflate a losing move upward.
+                let hi_bp = if child_probe.depth < 7 { 10_000 } else { raw_hi_bp };
                 let refutation =
                     (child_probe.best_move != Move::NONE).then_some(child_probe.best_move);
                 self.mcgs.apply_hard_clamp(
@@ -1270,6 +1281,7 @@ impl HybridEngine {
                     lo_bp,
                     hi_bp,
                     clamp_cp_i16(child_probe.score_cp),
+                    child_probe.depth,
                     refutation,
                     0.35,
                 );
@@ -1290,7 +1302,7 @@ impl HybridEngine {
         };
         if root_ab_best != Move::NONE
             && let Some(idx) = edges.iter().position(|e| e.mv == root_ab_best)
-            && let Some(cp) = verify_single(idx, root_ab_best, verify_depth, 2_000)
+            && let Some(cp) = verify_single(idx, root_ab_best, verify_depth, 24_000)
         {
             root_baseline_cp = cp;
         }
@@ -1313,7 +1325,8 @@ impl HybridEngine {
             if !choice.child.is_none() {
                 let cnode = arena.node(choice.child);
                 let ab_cp = cnode.ab_eval_cp.load(Ordering::Relaxed);
-                if ab_cp != UNPROBED_CP {
+                let ab_d = cnode.ab_depth.load(Ordering::Acquire);
+                if ab_cp != UNPROBED_CP && ab_d >= verify_depth.saturating_sub(1) {
                     if cnode.bound_kind() == BoundKind::HardClamp {
                         break;
                     }
@@ -1336,18 +1349,18 @@ impl HybridEngine {
 
             let (d, cap) = if tactical_drop {
                 if over_budget {
-                    (1, 192)
+                    (1, 256)
                 } else {
-                    (3, 800)
+                    (4, 2_000)
                 }
             } else if over_budget {
-                if over_budget_fast_checks >= 12 {
+                if over_budget_fast_checks >= 10 {
                     break;
                 }
                 over_budget_fast_checks += 1;
-                (2, 512)
+                (3, 1_500)
             } else {
-                (verify_depth, 2_000)
+                (verify_depth, 24_000)
             };
 
             if let Some(cp) = verify_single(edge_idx, choice.mv, d, cap) {
@@ -1601,7 +1614,7 @@ fn gpu_feeder_worker(
                             TbOutcome::Draw => (BoundKind::ProvedDraw, [0.0, 1.0, 0.0], 0i16),
                             TbOutcome::Loss => (BoundKind::ProvedLoss, [0.0, 0.0, 1.0], -10_000i16),
                         };
-                        mcgs.apply_hard_clamp(node, kind, 0, bp, bp, UNPROBED_CP, None, 0.0);
+                        mcgs.apply_hard_clamp(node, kind, 0, bp, bp, UNPROBED_CP, u8::MAX, None, 0.0);
                         mcgs.backup_path(&path, wdl, Some((kind, 0)));
                         stats.tb_hits.fetch_add(1, Ordering::Relaxed);
                         stats.nodes.fetch_add(1, Ordering::Relaxed);
@@ -1831,29 +1844,33 @@ fn cpu_ab_worker(
         }
 
         let ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
-        let disagree = (job.gpu_q - ab_q).abs() >= config.disagree_tau;
+        let mut disagree = (job.gpu_q - ab_q).abs() >= config.disagree_tau;
         if disagree {
             stats.disagree_triggers.fetch_add(1, Ordering::Relaxed);
+            // Always deepen tactical disagreements (especially large cp swings) before
+            // hard-clamping or recording Phase 4 training data so shallow horizon blunders
+            // never poison MCGS or the disagreement log.
             if !probe.is_mate
-                && probe.score_cp.abs() < 400
-                && probe.nodes <= node_budget / 2
+                && probe.depth < WATCHDOG_MAX_DEPTH
                 && !is_stopped(local_stop, external_stop)
             {
-                let deeper_depth = job.depth.saturating_add(2).min(WATCHDOG_MAX_DEPTH);
+                let deeper_depth = probe.depth.saturating_add(2).min(WATCHDOG_MAX_DEPTH);
                 let deeper = searcher.probe_tactical_with_priors(
                     &job.pos,
                     deeper_depth,
-                    node_budget.saturating_mul(2),
+                    node_budget.saturating_mul(3),
                     local_stop,
                     &priors_buf,
                 );
                 if deeper.depth > probe.depth || deeper.is_mate {
                     probe = deeper;
+                    let deeper_ab_q = TacticalSearcher::cp_to_wdl_q(probe.score_cp);
+                    disagree = (job.gpu_q - deeper_ab_q).abs() >= config.disagree_tau;
                 }
             }
         }
 
-        if (disagree || probe.is_mate)
+        if (probe.is_mate || (disagree && probe.depth >= 8))
             && let Some(log) = disagree_log
         {
             write_disagreement_record(log, mcgs, job.node_id, &job.pos, job.gpu_q, &probe);
@@ -1862,7 +1879,7 @@ fn cpu_ab_worker(
         if probe.is_mate {
             apply_mate_clamp(mcgs, job.node_id, &job.pos, &job.path, &probe);
             stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
-        } else if probe.score_cp.abs() >= 150 || disagree {
+        } else if (probe.score_cp.abs() >= 150 || disagree) && probe.depth >= 6 {
             let (lo_bp, hi_bp) = clamp_bounds_from_probe(&probe);
             let refutation = (probe.best_move != Move::NONE).then_some(probe.best_move);
             mcgs.apply_hard_clamp(
@@ -1872,6 +1889,7 @@ fn cpu_ab_worker(
                 lo_bp,
                 hi_bp,
                 clamp_cp_i16(probe.score_cp),
+                probe.depth,
                 refutation,
                 0.35,
             );
@@ -1885,6 +1903,7 @@ fn cpu_ab_worker(
                 -10_000,
                 10_000,
                 clamp_cp_i16(probe.score_cp),
+                probe.depth,
                 None,
                 0.0,
             );
@@ -2180,6 +2199,7 @@ fn apply_mate_clamp(
                                 -10_000,
                                 -10_000,
                                 clamp_cp_i16(-probe.score_cp),
+                                u8::MAX,
                                 None,
                                 0.0,
                             );
@@ -2196,6 +2216,7 @@ fn apply_mate_clamp(
             10_000,
             10_000,
             score_i16,
+            u8::MAX,
             refutation,
             0.95,
         );
@@ -2207,6 +2228,7 @@ fn apply_mate_clamp(
             -10_000,
             -10_000,
             score_i16,
+            u8::MAX,
             refutation,
             0.35,
         );
@@ -2452,6 +2474,7 @@ fn cpu_root_ab_worker(
                     lo_bp,
                     hi_bp,
                     clamp_cp_i16(probe.score_cp),
+                    probe.depth,
                     Some(probe.best_move),
                     boost,
                 );
@@ -2463,6 +2486,7 @@ fn cpu_root_ab_worker(
                     -10_000,
                     10_000,
                     clamp_cp_i16(probe.score_cp),
+                    probe.depth,
                     Some(probe.best_move),
                     boost,
                 );
@@ -2531,6 +2555,7 @@ fn cpu_root_ab_worker(
                         c_lo,
                         c_hi,
                         clamp_cp_i16(child_probe.score_cp),
+                        child_probe.depth,
                         None,
                         0.0,
                     );

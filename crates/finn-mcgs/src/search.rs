@@ -560,6 +560,8 @@ impl McgsSearch {
     }
 
     /// Atomically applies CPU alpha-beta / tablebase bounds and optionally boosts a refutation move.
+    /// Non-proved clamps are depth-monotone: a shallower probe never overwrites a deeper clamp,
+    /// while a strictly deeper probe replaces or clears stale shallower bounds cleanly.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_hard_clamp(
         &self,
@@ -569,15 +571,11 @@ impl McgsSearch {
         lo_bp: i16,
         hi_bp: i16,
         ab_eval_cp: i16,
+        ab_depth: u8,
         refutation_move: Option<Move>,
         boost_prior: f32,
     ) {
         let node = self.arena.node(node_id);
-
-        if ab_eval_cp != UNPROBED_CP {
-            node.ab_eval_cp.store(ab_eval_cp, Ordering::Relaxed);
-            node.flags.fetch_or(FLAG_CPU_PROBED, Ordering::Release);
-        }
 
         let (lo, hi) = match kind {
             BoundKind::ProvedWin => (10_000i16, 10_000i16),
@@ -595,8 +593,16 @@ impl McgsSearch {
         };
 
         let existing = node.bound_kind();
+        let prev_depth = node.ab_depth.load(Ordering::Acquire);
+        let mut applied = false;
+
         match kind {
             BoundKind::ProvedWin | BoundKind::ProvedLoss | BoundKind::ProvedDraw => {
+                if ab_eval_cp != UNPROBED_CP {
+                    node.ab_eval_cp.store(ab_eval_cp, Ordering::Relaxed);
+                    node.flags.fetch_or(FLAG_CPU_PROBED, Ordering::Release);
+                }
+                node.ab_depth.store(u8::MAX, Ordering::Release);
                 node.clamp_lo_bp.store(lo, Ordering::Release);
                 node.clamp_hi_bp.store(hi, Ordering::Release);
                 if existing == kind {
@@ -611,18 +617,28 @@ impl McgsSearch {
                 }
                 node.flags.fetch_or(FLAG_TERMINAL, Ordering::Release);
                 node.q_minimax_bp.store(lo as i32, Ordering::Release);
+                applied = true;
             }
             BoundKind::HardClamp => {
-                if !existing.is_proved() {
-                    let old_lo = node.clamp_lo_bp.load(Ordering::Acquire);
-                    let old_hi = node.clamp_hi_bp.load(Ordering::Acquire);
-                    let new_lo = old_lo.max(lo);
-                    let new_hi = old_hi.min(hi);
-                    let (final_lo, final_hi) = if new_lo <= new_hi {
-                        (new_lo, new_hi)
-                    } else {
+                if !existing.is_proved() && (existing != BoundKind::HardClamp || ab_depth >= prev_depth) {
+                    let (final_lo, final_hi) = if ab_depth > prev_depth || existing != BoundKind::HardClamp {
                         (lo, hi)
+                    } else {
+                        let old_lo = node.clamp_lo_bp.load(Ordering::Acquire);
+                        let old_hi = node.clamp_hi_bp.load(Ordering::Acquire);
+                        let new_lo = old_lo.max(lo);
+                        let new_hi = old_hi.min(hi);
+                        if new_lo <= new_hi {
+                            (new_lo, new_hi)
+                        } else {
+                            (lo, hi)
+                        }
                     };
+                    if ab_eval_cp != UNPROBED_CP {
+                        node.ab_eval_cp.store(ab_eval_cp, Ordering::Relaxed);
+                        node.flags.fetch_or(FLAG_CPU_PROBED, Ordering::Release);
+                    }
+                    node.ab_depth.store(ab_depth, Ordering::Release);
                     node.clamp_lo_bp.store(final_lo, Ordering::Release);
                     node.clamp_hi_bp.store(final_hi, Ordering::Release);
                     node.bound_ply.store(bound_ply, Ordering::Release);
@@ -646,12 +662,33 @@ impl McgsSearch {
                             Ordering::Release,
                         );
                     }
+                    applied = true;
                 }
             }
-            BoundKind::None => {}
+            BoundKind::None => {
+                if !existing.is_proved() && ab_depth >= prev_depth {
+                    if ab_eval_cp != UNPROBED_CP {
+                        node.ab_eval_cp.store(ab_eval_cp, Ordering::Relaxed);
+                        node.flags.fetch_or(FLAG_CPU_PROBED, Ordering::Release);
+                    }
+                    node.ab_depth.store(ab_depth, Ordering::Release);
+                    if existing == BoundKind::HardClamp && ab_depth > prev_depth {
+                        node.clamp_lo_bp.store(-10_000, Ordering::Release);
+                        node.clamp_hi_bp.store(10_000, Ordering::Release);
+                        let _ = node.bound_kind.compare_exchange(
+                            BoundKind::HardClamp as u8,
+                            BoundKind::None as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    applied = true;
+                }
+            }
         }
 
-        if let Some(rmv) = refutation_move
+        if applied
+            && let Some(rmv) = refutation_move
             && node.is_expanded()
         {
             let target_q15 = (boost_prior.clamp(0.0, 1.0) * PRIOR_Q15_SCALE)

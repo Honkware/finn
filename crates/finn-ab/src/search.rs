@@ -327,7 +327,7 @@ impl TacticalSearcher {
             let mut window = 40i32;
             let mut iter_score;
             loop {
-                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, stop);
+                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
                 if self.aborted {
                     break;
                 }
@@ -500,7 +500,7 @@ impl TacticalSearcher {
             let mut window = base_window;
             let mut iter_score;
             loop {
-                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, stop);
+                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
                 if self.aborted {
                     break;
                 }
@@ -750,11 +750,16 @@ impl TacticalSearcher {
             }
         }
         if floor == 0 {
-            if (ply & 1) == 1 && self.root_parent_hash == Some(hash) {
-                return true;
-            }
-            if !self.root_history_hashes.is_empty() && self.root_history_hashes.contains(&hash) {
-                return true;
+            let mut prior_hits = usize::from(
+                (ply & 1) == 1 && self.root_parent_hash == Some(hash),
+            );
+            for &h in &self.root_history_hashes {
+                if h == hash {
+                    prior_hits += 1;
+                    if prior_hits >= 2 {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -785,6 +790,7 @@ impl TacticalSearcher {
         mut alpha: i32,
         mut beta: i32,
         allow_null: bool,
+        cut_node: bool,
         stop: &AtomicBool,
     ) -> i32 {
         if self.check_abort(stop) {
@@ -998,6 +1004,7 @@ impl TacticalSearcher {
                 -beta,
                 -beta + 1,
                 false,
+                !cut_node,
                 stop,
             );
             pos.unmake_null_move(undo);
@@ -1012,6 +1019,7 @@ impl TacticalSearcher {
                         depth.saturating_sub(1 + r),
                         beta - 1,
                         beta,
+                        false,
                         false,
                         stop,
                     );
@@ -1063,6 +1071,7 @@ impl TacticalSearcher {
                         -pc_beta,
                         -pc_beta + 1,
                         true,
+                        !cut_node,
                         stop,
                     );
                 }
@@ -1084,8 +1093,13 @@ impl TacticalSearcher {
             }
         }
 
-        // Internal iterative reductions when no TT move guides ordering at depth >= 4.
-        if depth >= 4 && tt_move == Move::NONE && excluded == Move::NONE {
+        // Internal iterative reductions on interior PV/cut nodes when no TT move guides ordering.
+        if ply > 0
+            && depth >= 4
+            && tt_move == Move::NONE
+            && excluded == Move::NONE
+            && (is_pv || cut_node)
+        {
             depth -= 1;
         }
 
@@ -1199,6 +1213,7 @@ impl TacticalSearcher {
                         singular_beta - 1,
                         singular_beta,
                         true,
+                        cut_node,
                         stop,
                     );
                     self.excluded_moves[ply] = Move::NONE;
@@ -1282,9 +1297,18 @@ impl TacticalSearcher {
             let mut score;
 
             if moves_searched == 0 {
-                score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, stop);
+                score = -self.pvs(
+                    pos,
+                    ply + 1,
+                    new_depth,
+                    -beta,
+                    -alpha,
+                    true,
+                    !is_pv && !cut_node,
+                    stop,
+                );
             } else {
-                // History-, capture-history-, TT-capture-, and improving-modulated LMR.
+                // History-, capture-history-, cut-node-, TT-capture-, and improving-modulated LMR.
                 let mut reduction = 0u8;
                 if depth >= 3
                     && moves_searched >= 2
@@ -1299,7 +1323,12 @@ impl TacticalSearcher {
                         if is_pv {
                             qr -= 1;
                         }
-                        if !improving {
+                        if ply == 0 {
+                            qr -= 1;
+                        } else if !improving && ply >= 2 {
+                            qr += 1;
+                        }
+                        if cut_node {
                             qr += 1;
                         }
                         if tt_move != Move::NONE && tt_move.is_capture() {
@@ -1313,11 +1342,15 @@ impl TacticalSearcher {
                         if is_pv {
                             cr -= 1;
                         }
+                        if cut_node {
+                            cr += 1;
+                        }
                         cr - cap_h / 8_192
                     } else {
                         0
                     };
-                    let max_r = (new_depth as i32).saturating_sub(1);
+                    let min_rem = if ply == 0 && new_depth >= 2 { 2 } else { 1 };
+                    let max_r = (new_depth as i32).saturating_sub(min_rem);
                     reduction = r.clamp(0, max_r) as u8;
                 }
 
@@ -1328,6 +1361,7 @@ impl TacticalSearcher {
                     -alpha - 1,
                     -alpha,
                     true,
+                    true,
                     stop,
                 );
                 if reduction > 0 && score > alpha && !self.aborted {
@@ -1336,10 +1370,19 @@ impl TacticalSearcher {
                     let research_depth = (new_depth as i32 + i32::from(deeper)
                         - i32::from(shallower))
                     .clamp(1, 120) as u8;
-                    score = -self.pvs(pos, ply + 1, research_depth, -alpha - 1, -alpha, true, stop);
+                    score = -self.pvs(
+                        pos,
+                        ply + 1,
+                        research_depth,
+                        -alpha - 1,
+                        -alpha,
+                        true,
+                        !cut_node,
+                        stop,
+                    );
                 }
                 if score > alpha && score < beta && !self.aborted {
-                    score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, stop);
+                    score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, false, stop);
                 }
             }
 

@@ -291,6 +291,7 @@ fn asymmetric_hard_clamp_overrides_high_visit_blunder() {
         7_000,
         10_000,
         700,
+        6,
         None,
         0.0,
     );
@@ -299,6 +300,25 @@ fn asymmetric_hard_clamp_overrides_high_visit_blunder() {
         after_clamp.mv, safe_mv,
         "HardClamp must immediately override 10,000 high-Q visits"
     );
+
+    // A shallower probe (depth 4 < 6) must NEVER overwrite or loosen a deeper HardClamp.
+    search.apply_hard_clamp(
+        bad_child,
+        BoundKind::HardClamp,
+        0,
+        -10_000,
+        -5_000,
+        -600,
+        4,
+        None,
+        0.0,
+    );
+    let after_shallow = search.select_best_move(root).expect("choice after shallow clamp");
+    assert_eq!(
+        after_shallow.mv, safe_mv,
+        "Shallow depth-4 probe must not overwrite depth-6 HardClamp"
+    );
+    assert_eq!(search.arena().node(bad_child).ab_depth.load(Ordering::Acquire), 6);
 
     // Also test ProvedWin on bad_child (opponent forced mate) plus refutation prior boost.
     let mut bad_moves = MoveList::new();
@@ -313,6 +333,7 @@ fn asymmetric_hard_clamp_overrides_high_visit_blunder() {
         10_000,
         10_000,
         30_000,
+        u8::MAX,
         Some(refutation),
         0.95,
     );
@@ -506,6 +527,7 @@ fn multithread_lock_free_stress_on_kiwipete() {
                                     lo,
                                     hi,
                                     UNPROBED_CP,
+                                    6,
                                     None,
                                     0.0,
                                 );
