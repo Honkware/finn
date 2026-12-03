@@ -318,6 +318,17 @@ def _decode_v6_gz_worker(
     return dec["planes"], dec["wdl"], dec["policy"], None, dec["mlh"]
 
 
+BITPACK_BINARY_PLANES = 108
+
+
+def pack_planes_bitpacked(planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pack binary planes [N, 108, 64] into [N, 108, 8] uint8 bits plus [N, 4, 64] uint8 tail."""
+    arr = np.asarray(planes, dtype=np.uint8)
+    bits = np.packbits(arr[:, :BITPACK_BINARY_PLANES, :], axis=-1, bitorder="big")
+    tail = np.ascontiguousarray(arr[:, BITPACK_BINARY_PLANES:, :])
+    return bits, tail
+
+
 def convert_lc0_v6_sources_to_npz(
     sources: Sequence[Path],
     out_dir: Path,
@@ -328,6 +339,7 @@ def convert_lc0_v6_sources_to_npz(
     result_blend: float = 0.5,
     sparse_top_k: int = 0,
     workers: int = 1,
+    bitpack: bool = False,
 ) -> dict[str, int]:
     """Stream Lc0 V6 .tar or .gz files into compact .npz shards for train_transformer.py."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -366,11 +378,16 @@ def convert_lc0_v6_sources_to_npz(
             end = offset + take
             shard_path = out_dir / f"lc0_v6_shard_{shards_written:04d}.npz"
             payload: dict[str, np.ndarray] = {
-                "planes": planes_all[offset:end],
                 "wdl": wdl_all[offset:end],
                 "mlh": mlh_all[offset:end],
                 "weight": np.ones(take, dtype=np.float32),
             }
+            if bitpack:
+                p_bits, p_tail = pack_planes_bitpacked(planes_all[offset:end])
+                payload["planes_bits"] = p_bits
+                payload["planes_tail"] = p_tail
+            else:
+                payload["planes"] = planes_all[offset:end]
             if sparse_top_k > 0 and prob_all is not None:
                 payload["policy_idx"] = pol_all[offset:end]
                 payload["policy_prob"] = prob_all[offset:end]
@@ -980,6 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_v6.add_argument("--result-blend", type=float, default=0.5)
     p_v6.add_argument("--sparse-top-k", type=int, default=32)
     p_v6.add_argument("--workers", type=int, default=1)
+    p_v6.add_argument("--bitpack", action="store_true", help="Bitpack binary planes (6.4x smaller shards)")
 
     p_li = sub.add_parser("lichess", help="Convert Lichess Stockfish Parquet into NNUE/Transformer shards")
     p_li.add_argument("--input", type=Path, nargs="+", required=True)
@@ -1000,6 +1018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result_blend=args.result_blend,
             sparse_top_k=args.sparse_top_k,
             workers=args.workers,
+            bitpack=args.bitpack,
         )
     else:
         summary = convert_lichess_parquet_to_shards(

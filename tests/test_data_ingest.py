@@ -234,3 +234,47 @@ def test_streaming_shard_window_rotation(tmp_path: Path) -> None:
     assert np.isfinite(stats["final_loss"])
 
 
+def test_bitpacked_and_mixed_shard_roundtrip(tmp_path: Path) -> None:
+    import torch
+    from train.data_ingest import pack_planes_bitpacked
+    from train.train_transformer import NpzShardDataset
+
+    rng = np.random.default_rng(11)
+    p1 = rng.integers(0, 2, size=(6, 112, 64), dtype=np.uint8)
+    p1[:, 109, :] = 42  # non-binary rule50 plane must survive losslessly in planes_tail
+    p2 = rng.integers(0, 2, size=(4, 112, 64), dtype=np.uint8)
+    p2[:, 109, :] = 77
+
+    bits, tail = pack_planes_bitpacked(p1)
+    assert bits.shape == (6, 108, 8)
+    assert tail.shape == (6, 4, 64)
+
+    wdl1 = np.tile(np.array([[0.6, 0.3, 0.1]], dtype=np.float32), (6, 1))
+    wdl2 = np.tile(np.array([[0.2, 0.5, 0.3]], dtype=np.float32), (4, 1))
+    np.savez(
+        tmp_path / "a_bitpacked.npz",
+        planes_bits=bits,
+        planes_tail=tail,
+        wdl=wdl1,
+        policy=np.arange(6, dtype=np.int64),
+        mlh=np.full((6,), 30.0, dtype=np.float32),
+    )
+    np.savez(
+        tmp_path / "b_dense.npz",
+        planes=p2,
+        wdl=wdl2,
+        policy=np.arange(4, dtype=np.int64),
+        mlh=np.full((4,), 20.0, dtype=np.float32),
+    )
+
+    ds = NpzShardDataset(tmp_path)
+    assert len(ds) == 10
+    assert ds.planes_bits is not None and ds.planes_bits.shape == (10, 108, 8)
+    expected = np.concatenate([p1, p2], axis=0)
+    assert np.array_equal(ds.planes.numpy(), expected)
+    idx = torch.tensor([0, 5, 6, 9], dtype=torch.long)
+    fetched = ds.fetch_planes(idx, "cpu").numpy()
+    assert np.array_equal(fetched, expected[[0, 5, 6, 9]].astype(np.float32))
+
+
+

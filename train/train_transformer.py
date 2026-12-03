@@ -207,7 +207,9 @@ def _pad_sparse_width(
 
 
 class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Loads one or more .npz shards supporting 1D hard, 2D dense soft, and sparse Top-K soft policies."""
+    """Loads one or more .npz shards supporting uncompressed or bitpacked planes and hard/soft/sparse policies."""
+
+    _BIT_SHIFTS_CPU = torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8)
 
     def __init__(self, path: Path | Sequence[Path]) -> None:
         if isinstance(path, Path):
@@ -217,7 +219,7 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
         if not shard_paths:
             raise FileNotFoundError(f"no .npz shards found at {path}")
 
-        planes_list: list[np.ndarray] = []
+        raw_planes: list[tuple[str, np.ndarray, np.ndarray | None]] = []
         wdl_list: list[np.ndarray] = []
         pol_entries: list[tuple[str, np.ndarray, np.ndarray | None]] = []
         mlh_list: list[np.ndarray] = []
@@ -225,7 +227,15 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
 
         for shard in shard_paths:
             with np.load(shard) as data:
-                planes_arr = np.asarray(data["planes"], dtype=np.uint8)
+                if "planes_bits" in data and "planes_tail" in data:
+                    bits_arr = np.asarray(data["planes_bits"], dtype=np.uint8)
+                    tail_arr = np.asarray(data["planes_tail"], dtype=np.uint8)
+                    n_rows = int(bits_arr.shape[0])
+                    raw_planes.append(("bitpacked", bits_arr, tail_arr))
+                else:
+                    planes_arr = np.asarray(data["planes"], dtype=np.uint8)
+                    n_rows = int(planes_arr.shape[0])
+                    raw_planes.append(("dense", planes_arr, None))
                 wdl_arr = np.asarray(data["wdl"], dtype=np.float32)
                 if "policy_idx" in data and "policy_prob" in data:
                     pol_entries.append(
@@ -245,9 +255,8 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
                 if "weight" in data:
                     w_arr = np.asarray(data["weight"], dtype=np.float32)
                 else:
-                    w_arr = np.ones(planes_arr.shape[0], dtype=np.float32)
+                    w_arr = np.ones(n_rows, dtype=np.float32)
 
-                planes_list.append(planes_arr)
                 wdl_list.append(wdl_arr)
                 mlh_list.append(mlh_arr)
                 weight_list.append(w_arr)
@@ -282,19 +291,75 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
             self.policy = torch.from_numpy(np.concatenate(idx_list, axis=0))
             self.policy_prob = torch.from_numpy(np.concatenate(prob_list, axis=0))
 
-        self.planes = torch.from_numpy(np.concatenate(planes_list, axis=0))
+        plane_kinds = {k for k, _, _ in raw_planes}
+        self._planes_dense: torch.Tensor | None = None
+        self.planes_bits: torch.Tensor | None = None
+        self.planes_tail: torch.Tensor | None = None
+        self._bit_shifts_cache: dict[str, torch.Tensor] = {}
+
+        if plane_kinds == {"dense"}:
+            self._planes_dense = torch.from_numpy(
+                np.concatenate([a for _, a, _ in raw_planes], axis=0)
+            )
+            self._n_samples = int(self._planes_dense.shape[0])
+        else:
+            bits_list: list[np.ndarray] = []
+            tail_list: list[np.ndarray] = []
+            for kind, arr, tail_arr in raw_planes:
+                if kind == "bitpacked":
+                    assert tail_arr is not None
+                    bits_list.append(arr)
+                    tail_list.append(tail_arr)
+                else:
+                    bits_list.append(np.packbits(arr[:, :108, :], axis=-1, bitorder="big"))
+                    tail_list.append(np.ascontiguousarray(arr[:, 108:, :]))
+            self.planes_bits = torch.from_numpy(np.concatenate(bits_list, axis=0))
+            self.planes_tail = torch.from_numpy(np.concatenate(tail_list, axis=0))
+            self._n_samples = int(self.planes_bits.shape[0])
+
         self.wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
         self.mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
         self.weight = torch.from_numpy(np.concatenate(weight_list, axis=0))
 
+    @property
+    def planes(self) -> torch.Tensor:
+        if self._planes_dense is not None:
+            return self._planes_dense
+        assert self.planes_bits is not None and self.planes_tail is not None
+        unpacked = ((self.planes_bits.unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(
+            self._n_samples, 108, 64
+        )
+        return torch.cat((unpacked, self.planes_tail), dim=1)
+
+    def fetch_planes(self, idx: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+        if self._planes_dense is not None:
+            return self._planes_dense[idx].to(device, non_blocking=True).float()
+        assert self.planes_bits is not None and self.planes_tail is not None
+        bits = self.planes_bits[idx].to(device, non_blocking=True)
+        tail = self.planes_tail[idx].to(device, non_blocking=True)
+        dev_key = str(bits.device)
+        shifts = self._bit_shifts_cache.get(dev_key)
+        if shifts is None:
+            shifts = self._BIT_SHIFTS_CPU.to(bits.device)
+            self._bit_shifts_cache[dev_key] = shifts
+        bsz = int(bits.shape[0])
+        unpacked = ((bits.unsqueeze(-1) >> shifts) & 1).reshape(bsz, 108, 64).float()
+        return torch.cat((unpacked, tail.float()), dim=1)
+
     def __len__(self) -> int:
-        return int(self.planes.shape[0])
+        return self._n_samples
 
     def __getitem__(
         self, idx: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._planes_dense is not None:
+            p = self._planes_dense[idx]
+        else:
+            assert self.planes_bits is not None and self.planes_tail is not None
+            u = ((self.planes_bits[idx].unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(108, 64)
+            p = torch.cat((u, self.planes_tail[idx]), dim=0)
         return (
-            self.planes[idx],
+            p,
             self.wdl[idx],
             self.policy[idx],
             self.mlh[idx],
@@ -553,7 +618,7 @@ def train_stage1(
                 else None
             )
             batch = TrainingBatch(
-                planes=dataset.planes[idx].to(device, non_blocking=True).float(),
+                planes=dataset.fetch_planes(idx, device),
                 wdl=dataset.wdl[idx].to(device, non_blocking=True),
                 policy=dataset.policy[idx].to(device, non_blocking=True),
                 mlh=dataset.mlh[idx].to(device, non_blocking=True),
