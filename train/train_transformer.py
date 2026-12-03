@@ -64,14 +64,19 @@ def compute_multitask_loss(
     out_t2: ModelOutput,
     batch: TrainingBatch,
     cfg: LossConfig = LossConfig(),
+    *,
+    hard_mine_gamma: float = 0.0,
+    use_tier2: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute weighted WDL CE, heteroscedastic NLL, policy KL/CE, MLH Huber, and Tier-1->2 consistency."""
     sample_w = batch.weight.float().clamp_min(1e-6)
-    norm_w = sample_w / sample_w.mean().clamp_min(1e-6)
 
     target_wdl = batch.wdl.float()
     wdl_t2_per = -(target_wdl * F.log_softmax(out_t2.wdl_logits.float(), dim=-1)).sum(dim=-1)
-    wdl_t1_per = -(target_wdl * F.log_softmax(out_t1.wdl_logits.float(), dim=-1)).sum(dim=-1)
+    if use_tier2:
+        wdl_t1_per = -(target_wdl * F.log_softmax(out_t1.wdl_logits.float(), dim=-1)).sum(dim=-1)
+    else:
+        wdl_t1_per = wdl_t2_per
 
     probs_t2 = F.softmax(out_t2.wdl_logits.float(), dim=-1)
     q_pred = probs_t2[:, 0] - probs_t2[:, 2]
@@ -89,29 +94,38 @@ def compute_multitask_loss(
         policy_target = batch.policy.float()
         policy_per = -(policy_target * F.log_softmax(out_t2.policy_logits.float(), dim=-1)).sum(dim=-1)
 
+    if hard_mine_gamma > 0.0:
+        surprise = (wdl_t2_per + 0.5 * policy_per).detach()
+        scale = surprise.median().clamp_min(1e-3)
+        sample_w = sample_w * (surprise / scale).clamp(0.25, 4.0).pow(hard_mine_gamma)
+    norm_w = sample_w / sample_w.mean().clamp_min(1e-6)
+
     mlh_per = F.huber_loss(
         out_t2.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
     )
 
-    # Gate Tier-1->Tier-2 distillation by position confidence so easy boards align closely
-    # while hard tactical positions retain extra Tier-2 depth capacity.
-    easy_gate = torch.exp(-2.0 * (q_pred.detach() - q_target).abs())
-    t2_wdl_probs = probs_t2.detach()
-    t2_pol_probs = F.softmax(out_t2.policy_logits.float().detach(), dim=-1)
-    cons_wdl = F.kl_div(
-        F.log_softmax(out_t1.wdl_logits.float(), dim=-1), t2_wdl_probs, reduction="none"
-    ).sum(dim=-1)
-    cons_pol = F.kl_div(
-        F.log_softmax(out_t1.policy_logits.float(), dim=-1), t2_pol_probs, reduction="none"
-    ).sum(dim=-1)
-    cons_per = easy_gate * (cons_wdl + 0.5 * cons_pol)
-
     wdl_loss = (wdl_t2_per * norm_w).mean()
-    wdl_t1_loss = (wdl_t1_per * norm_w).mean()
+    wdl_t1_loss = (wdl_t1_per * norm_w).mean() if use_tier2 else wdl_loss
     het_loss = (het_nll_per * norm_w).mean()
     policy_loss = (policy_per * norm_w).mean()
     mlh_loss = (mlh_per * norm_w).mean()
-    consistency_loss = (cons_per * norm_w).mean()
+
+    if use_tier2:
+        # Gate Tier-1->Tier-2 distillation by position confidence so easy boards align closely
+        # while hard tactical positions retain extra Tier-2 depth capacity.
+        easy_gate = torch.exp(-2.0 * (q_pred.detach() - q_target).abs())
+        t2_wdl_probs = probs_t2.detach()
+        t2_pol_probs = F.softmax(out_t2.policy_logits.float().detach(), dim=-1)
+        cons_wdl = F.kl_div(
+            F.log_softmax(out_t1.wdl_logits.float(), dim=-1), t2_wdl_probs, reduction="none"
+        ).sum(dim=-1)
+        cons_pol = F.kl_div(
+            F.log_softmax(out_t1.policy_logits.float(), dim=-1), t2_pol_probs, reduction="none"
+        ).sum(dim=-1)
+        cons_per = easy_gate * (cons_wdl + 0.5 * cons_pol)
+        consistency_loss = (cons_per * norm_w).mean()
+    else:
+        consistency_loss = wdl_loss.new_zeros(())
 
     total = (
         cfg.wdl_weight * wdl_loss
@@ -296,6 +310,27 @@ def cosine_lr_multiplier(
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
+def wsd_lr_multiplier(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    decay_frac: float = 0.15,
+    min_ratio: float = 0.05,
+) -> float:
+    """Warmup-Stable-Decay multiplier for continual multi-wave training without cosine restarts."""
+    if total_steps <= 1:
+        return 1.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    decay_steps = max(1, int(round(total_steps * min(0.5, max(0.0, decay_frac)))))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return 1.0
+    progress = (step - decay_start) / max(1, total_steps - decay_start)
+    progress = min(1.0, max(0.0, progress))
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
+
+
 def train_stage1(
     cfg: LoopedSmolgenConfig,
     *,
@@ -308,6 +343,10 @@ def train_stage1(
     weight_decay: float = 0.01,
     grad_clip: float = 1.0,
     warmup_steps: int = 4,
+    lr_schedule: str = "cosine",
+    decay_frac: float = 0.15,
+    tier2_start_step: int = 0,
+    hard_mine_gamma: float = 0.0,
     qat_start_step: int | None = None,
     loss_cfg: LossConfig = LossConfig(),
     output_finn: Path | None = None,
@@ -365,6 +404,15 @@ def train_stage1(
     )
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
+    class _Tier1OnlyRunner(torch.nn.Module):
+        def __init__(self, net: LoopedSmolgenNet) -> None:
+            super().__init__()
+            self.net = net
+
+        def forward(self, planes: torch.Tensor) -> tuple[ModelOutput, ModelOutput]:
+            t1, _ = self.net.forward_tier1(planes)
+            return t1, t1
+
     class _DualTierRunner(torch.nn.Module):
         def __init__(self, net: LoopedSmolgenNet) -> None:
             super().__init__()
@@ -375,9 +423,14 @@ def train_stage1(
             t2 = self.net.forward_tier2(loop_state)
             return t1, t2
 
-    runner: torch.nn.Module = _DualTierRunner(model)
-    if compile_model and device.type == "cuda":
-        runner = torch.compile(runner)
+    def _build_runner(tier2_active: bool) -> torch.nn.Module:
+        mod: torch.nn.Module = _DualTierRunner(model) if tier2_active else _Tier1OnlyRunner(model)
+        if compile_model and device.type == "cuda":
+            return torch.compile(mod)
+        return mod
+
+    tier2_active = tier2_start_step <= 0
+    runner: torch.nn.Module = _build_runner(tier2_active)
 
     dataset: NpzShardDataset | None = None
     n_samples = 0
@@ -431,13 +484,22 @@ def train_stage1(
     model.train()
 
     for step in range(steps):
+        need_recompile = False
+        if not tier2_active and step >= tier2_start_step:
+            tier2_active = True
+            need_recompile = True
         if qat_start_step is not None and step == qat_start_step:
             model.set_qat(True)
+            need_recompile = True
+        if need_recompile:
             if compile_model and device.type == "cuda":
                 torch._dynamo.reset()
-                runner = torch.compile(_DualTierRunner(model))
+            runner = _build_runner(tier2_active)
 
-        mult = cosine_lr_multiplier(step, steps, warmup_steps)
+        if lr_schedule == "wsd":
+            mult = wsd_lr_multiplier(step, steps, warmup_steps, decay_frac=decay_frac)
+        else:
+            mult = cosine_lr_multiplier(step, steps, warmup_steps)
         for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
             group["lr"] = base_lr * mult
 
@@ -480,7 +542,14 @@ def train_stage1(
         )
         with autocast_ctx:
             out_t1, out_t2 = runner(batch.planes)
-            loss, metrics = compute_multitask_loss(out_t1, out_t2, batch, cfg=loss_cfg)
+            loss, metrics = compute_multitask_loss(
+                out_t1,
+                out_t2,
+                batch,
+                cfg=loss_cfg,
+                hard_mine_gamma=hard_mine_gamma,
+                use_tier2=tier2_active,
+            )
 
         loss.backward()
         if symmetric_stm and model.input_proj.weight.grad is not None:
@@ -518,8 +587,9 @@ def train_stage1(
             first_loss = metrics["total"]
         last_metrics = metrics
         if log_every > 0 and ((step + 1) % log_every == 0 or step == 0 or step + 1 == steps):
+            tier_tag = "L2" if tier2_active else "L1"
             print(
-                f"step {step + 1}/{steps} total={metrics['total']:.4f} wdl={metrics['wdl']:.4f} "
+                f"step {step + 1}/{steps} [{tier_tag}] total={metrics['total']:.4f} wdl={metrics['wdl']:.4f} "
                 f"pol={metrics['policy']:.4f} top1={last_top1 * 100.0:.1f}% mlh={metrics['mlh']:.3f}",
                 flush=True,
             )
@@ -572,6 +642,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-3, help="Muon LR for 2D hidden weights")
     parser.add_argument("--adamw-lr", type=float, default=3e-4, help="AdamW LR for heads/norms/embeds")
     parser.add_argument("--warmup-steps", type=int, default=50)
+    parser.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
+    parser.add_argument(
+        "--decay-frac",
+        type=float,
+        default=0.15,
+        help="Final fraction of steps used for decay phase under --lr-schedule wsd",
+    )
+    parser.add_argument(
+        "--tier2-start-step",
+        type=int,
+        default=0,
+        help="Run fast Tier-1-only pass until this step, then enable recurrent Tier-2 loop",
+    )
+    parser.add_argument(
+        "--hard-mine-gamma",
+        type=float,
+        default=0.0,
+        help="Online surprise reweighting exponent (0=uniform, e.g. 0.4 focuses on hard boards)",
+    )
     parser.add_argument("--qat-start-step", type=int, default=None)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
     parser.add_argument("--save-ckpt", type=Path, default=None)
@@ -616,6 +705,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         lr=args.lr,
         adamw_lr=args.adamw_lr,
         warmup_steps=args.warmup_steps,
+        lr_schedule=args.lr_schedule,
+        decay_frac=args.decay_frac,
+        tier2_start_step=args.tier2_start_step,
+        hard_mine_gamma=args.hard_mine_gamma,
         qat_start_step=args.qat_start_step,
         resume_ckpt=args.resume_ckpt,
         save_ckpt=args.save_ckpt,

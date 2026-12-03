@@ -250,3 +250,25 @@ def test_train_stage1_ema_and_symmetric_stm(tmp_path: Path) -> None:
     assert float(ckpt["model"]["input_proj.weight"][:, 108].abs().max()) == 0.0
     assert float(ckpt["ema_model"]["input_proj.weight"][:, 108].abs().max()) == 0.0
 
+
+def test_train_stage1_wsd_progressive_loop_and_hard_mining() -> None:
+    from train.train_transformer import wsd_lr_multiplier
+
+    assert math.isclose(wsd_lr_multiplier(0, 100, warmup_steps=10, decay_frac=0.2), 0.1, rel_tol=1e-5)
+    assert math.isclose(wsd_lr_multiplier(50, 100, warmup_steps=10, decay_frac=0.2), 1.0, rel_tol=1e-5)
+    assert wsd_lr_multiplier(99, 100, warmup_steps=10, decay_frac=0.2) < 0.1
+
+    stats = train_stage1(
+        LoopedSmolgenConfig.micro(),
+        smoke=True,
+        steps=6,
+        batch_size=8,
+        warmup_steps=2,
+        lr_schedule="wsd",
+        decay_frac=0.25,
+        tier2_start_step=3,
+        hard_mine_gamma=0.4,
+    )
+    assert math.isfinite(stats["final_loss"])
+    assert stats["consistency"] >= 0.0
+
