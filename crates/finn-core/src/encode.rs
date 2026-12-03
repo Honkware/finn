@@ -435,6 +435,85 @@ impl SyzygyTablebase {
         }
     }
 
+    /// Probes Syzygy DTZ tables at the root and returns the DTZ-optimal legal move and result.
+    pub fn probe_root(&self, pos: &Position) -> Option<(Move, TbResult)> {
+        if pos.castling != 0 {
+            return None;
+        }
+        let pieces = pos.occupancy().count_ones();
+        if pieces > self.max_pieces as u32 || pieces <= 2 {
+            return None;
+        }
+        #[cfg(feature = "syzygy")]
+        {
+            let ep = if pos.ep_sq < 64 {
+                pos.ep_sq as std::ffi::c_uint
+            } else {
+                0
+            };
+            // SAFETY: `tb_probe_root` accepts NULL results pointer once `tb_init` set TB_LARGEST >= pieces.
+            let res = unsafe {
+                fathom::tb_probe_root(
+                    pos.color_bb[Color::White.index()],
+                    pos.color_bb[Color::Black.index()],
+                    pos.piece_bb[Piece::King.index()],
+                    pos.piece_bb[Piece::Queen.index()],
+                    pos.piece_bb[Piece::Rook.index()],
+                    pos.piece_bb[Piece::Bishop.index()],
+                    pos.piece_bb[Piece::Knight.index()],
+                    pos.piece_bb[Piece::Pawn.index()],
+                    pos.halfmove as std::ffi::c_uint,
+                    0,
+                    ep,
+                    pos.side == Color::White,
+                    std::ptr::null_mut(),
+                )
+            };
+            if res == fathom::TB_RESULT_FAILED {
+                return None;
+            }
+            let from_sq = ((res >> 10) & 0x3F) as u8;
+            let to_sq = ((res >> 4) & 0x3F) as u8;
+            if from_sq == to_sq {
+                return None;
+            }
+            let promo = match (res >> 16) & 0x7 {
+                1 => Some(Piece::Queen),
+                2 => Some(Piece::Rook),
+                3 => Some(Piece::Bishop),
+                4 => Some(Piece::Knight),
+                _ => None,
+            };
+            let mut moves = crate::MoveList::new();
+            pos.generate_legal_moves(&mut moves);
+            let mv = moves.as_slice().iter().copied().find(|m| {
+                m.from().0 == from_sq && m.to().0 == to_sq && m.promotion_piece() == promo
+            })?;
+            let wdl = res & 0xF;
+            let dtz = ((res >> 20) & 0xFFF) as i16;
+            let tb_res = match wdl {
+                fathom::TB_WIN => TbResult {
+                    outcome: TbOutcome::Win,
+                    dtz,
+                },
+                fathom::TB_LOSS => TbResult {
+                    outcome: TbOutcome::Loss,
+                    dtz: -dtz,
+                },
+                fathom::TB_DRAW | fathom::TB_CURSED_WIN | fathom::TB_BLESSED_LOSS => TbResult {
+                    outcome: TbOutcome::Draw,
+                    dtz: 0,
+                },
+                _ => return None,
+            };
+            Some((mv, tb_res))
+        }
+        #[cfg(not(feature = "syzygy"))]
+        {
+            None
+        }
+    }
+
     #[inline]
     fn is_trivial_draw(pos: &Position, pieces: u32) -> bool {
         if pieces == 2 {

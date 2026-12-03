@@ -431,6 +431,50 @@ impl HybridEngine {
         }
 
         let root_history = normalize_history(root_pos, history);
+
+        // Instant DTZ-optimal Syzygy root move when root is inside loaded tablebases.
+        if let Some((tb_mv, tb_res)) = self.tb.probe_root(root_pos) {
+            let mut next_pos = *root_pos;
+            next_pos.make_move(tb_mv);
+            let reps = root_history
+                .iter()
+                .filter(|p| p.hash == next_pos.hash)
+                .count();
+            if tb_res.outcome != TbOutcome::Win || reps < 2 {
+                let (score_cp, wdl_permille) = match tb_res.outcome {
+                    TbOutcome::Win => (
+                        (20_000 - tb_res.dtz.abs() as i32).max(19_000),
+                        [1_000, 0, 0],
+                    ),
+                    TbOutcome::Draw => (0, [0, 1_000, 0]),
+                    TbOutcome::Loss => (
+                        (-20_000 + tb_res.dtz.abs() as i32).min(-19_000),
+                        [0, 0, 1_000],
+                    ),
+                };
+                stats.tb_hits.fetch_add(1, Ordering::Relaxed);
+                stats.nodes.fetch_add(1, Ordering::Relaxed);
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let info = SearchInfo {
+                    depth: 1,
+                    seldepth: 1,
+                    score_cp,
+                    mate_moves: None,
+                    wdl_permille,
+                    nodes: 1,
+                    nps: 1_000 / elapsed_ms.max(1),
+                    pv: vec![tb_mv],
+                    stats: stats.snapshot(elapsed_ms),
+                };
+                on_info(&info);
+                return SearchResult {
+                    best_move: tb_mv,
+                    ponder_move: None,
+                    info,
+                };
+            }
+        }
+
         let num_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let max_batch = self.config.max_batch_size.clamp(1, 512);
         let tier2_queues: Vec<Tier2Queue> = (0..num_gpus)
