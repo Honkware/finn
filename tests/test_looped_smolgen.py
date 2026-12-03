@@ -272,3 +272,35 @@ def test_train_stage1_wsd_progressive_loop_and_hard_mining() -> None:
     assert math.isfinite(stats["final_loss"])
     assert stats["consistency"] >= 0.0
 
+
+def test_tier1_heads_receive_direct_gradients_under_dual_tier_loss() -> None:
+    from train.models.looped_smolgen import ModelOutput, POLICY_SIZE
+    from train.train_transformer import TrainingBatch, compute_multitask_loss
+
+    bsz = 4
+    t1 = ModelOutput(
+        wdl_logits=torch.zeros(bsz, 3, requires_grad=True),
+        uncertainty_logvar=torch.full((bsz,), -1.0, requires_grad=True),
+        policy_logits=torch.zeros(bsz, POLICY_SIZE, requires_grad=True),
+        mlh=torch.full((bsz,), 5.0, requires_grad=True),
+    )
+    t2 = ModelOutput(
+        wdl_logits=torch.zeros(bsz, 3, requires_grad=True),
+        uncertainty_logvar=torch.full((bsz,), -1.0, requires_grad=True),
+        policy_logits=torch.zeros(bsz, POLICY_SIZE, requires_grad=True),
+        mlh=torch.full((bsz,), 5.0, requires_grad=True),
+    )
+    batch = TrainingBatch(
+        planes=torch.zeros(bsz, 112, 8, 8),
+        wdl=torch.tensor([[1.0, 0.0, 0.0]] * bsz),
+        policy=torch.zeros(bsz, dtype=torch.long),
+        mlh=torch.full((bsz,), 40.0),
+        weight=torch.ones(bsz),
+    )
+    loss, _ = compute_multitask_loss(t1, t2, batch, use_tier2=True)
+    loss.backward()
+    assert t1.policy_logits.grad is not None and float(t1.policy_logits.grad.abs().max()) > 0.0
+    assert t1.uncertainty_logvar.grad is not None and float(t1.uncertainty_logvar.grad.abs().max()) > 0.0
+    assert t1.mlh.grad is not None and float(t1.mlh.grad.abs().max()) > 0.0
+
+

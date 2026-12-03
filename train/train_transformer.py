@@ -31,6 +31,9 @@ class LossConfig:
     policy_weight: float = 1.0
     mlh_weight: float = 0.005
     tier1_wdl_weight: float = 0.75
+    tier1_policy_weight: float = 0.75
+    tier1_uncertainty_weight: float = 0.20
+    tier1_mlh_weight: float = 0.005
     consistency_weight: float = 0.35
     huber_delta: float = 10.0
 
@@ -59,6 +62,18 @@ class TrainingBatch:
         )
 
 
+def _policy_loss_per_sample(policy_logits: torch.Tensor, batch: TrainingBatch) -> torch.Tensor:
+    logits = policy_logits.float()
+    if batch.policy_prob is not None:
+        log_probs = F.log_softmax(logits, dim=-1)
+        gathered = log_probs.gather(-1, batch.policy.long())
+        return -(batch.policy_prob.float() * gathered).sum(dim=-1)
+    if batch.policy.ndim == 1:
+        return F.cross_entropy(logits, batch.policy.long(), reduction="none")
+    policy_target = batch.policy.float()
+    return -(policy_target * F.log_softmax(logits, dim=-1)).sum(dim=-1)
+
+
 def compute_multitask_loss(
     out_t1: ModelOutput,
     out_t2: ModelOutput,
@@ -84,15 +99,7 @@ def compute_multitask_loss(
     logvar = out_t2.uncertainty_logvar.float()
     het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred - q_target).pow(2) + logvar)
 
-    if batch.policy_prob is not None:
-        log_probs = F.log_softmax(out_t2.policy_logits.float(), dim=-1)
-        gathered = log_probs.gather(-1, batch.policy.long())
-        policy_per = -(batch.policy_prob.float() * gathered).sum(dim=-1)
-    elif batch.policy.ndim == 1:
-        policy_per = F.cross_entropy(out_t2.policy_logits.float(), batch.policy.long(), reduction="none")
-    else:
-        policy_target = batch.policy.float()
-        policy_per = -(policy_target * F.log_softmax(out_t2.policy_logits.float(), dim=-1)).sum(dim=-1)
+    policy_per = _policy_loss_per_sample(out_t2.policy_logits, batch)
 
     if hard_mine_gamma > 0.0:
         surprise = (wdl_t2_per + 0.5 * policy_per).detach()
@@ -111,6 +118,20 @@ def compute_multitask_loss(
     mlh_loss = (mlh_per * norm_w).mean()
 
     if use_tier2:
+        # Supervise Tier-1 policy, uncertainty, and MLH directly since ~90% of live MCGS
+        # evaluations run at Tier-1 and Tier-1 uncertainty gates Tier-2 promotion.
+        policy_t1_per = _policy_loss_per_sample(out_t1.policy_logits, batch)
+        probs_t1 = F.softmax(out_t1.wdl_logits.float(), dim=-1)
+        q_pred_t1 = probs_t1[:, 0] - probs_t1[:, 2]
+        logvar_t1 = out_t1.uncertainty_logvar.float()
+        het_t1_per = 0.5 * (torch.exp(-logvar_t1) * (q_pred_t1 - q_target).pow(2) + logvar_t1)
+        mlh_t1_per = F.huber_loss(
+            out_t1.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
+        )
+        policy_t1_loss = (policy_t1_per * norm_w).mean()
+        het_t1_loss = (het_t1_per * norm_w).mean()
+        mlh_t1_loss = (mlh_t1_per * norm_w).mean()
+
         # Gate Tier-1->Tier-2 distillation by position confidence so easy boards align closely
         # while hard tactical positions retain extra Tier-2 depth capacity.
         easy_gate = torch.exp(-2.0 * (q_pred.detach() - q_target).abs())
@@ -125,6 +146,9 @@ def compute_multitask_loss(
         cons_per = easy_gate * (cons_wdl + 0.5 * cons_pol)
         consistency_loss = (cons_per * norm_w).mean()
     else:
+        policy_t1_loss = wdl_loss.new_zeros(())
+        het_t1_loss = wdl_loss.new_zeros(())
+        mlh_t1_loss = wdl_loss.new_zeros(())
         consistency_loss = wdl_loss.new_zeros(())
 
     total = (
@@ -133,6 +157,9 @@ def compute_multitask_loss(
         + cfg.uncertainty_weight * het_loss
         + cfg.policy_weight * policy_loss
         + cfg.mlh_weight * mlh_loss
+        + cfg.tier1_policy_weight * policy_t1_loss
+        + cfg.tier1_uncertainty_weight * het_t1_loss
+        + cfg.tier1_mlh_weight * mlh_t1_loss
         + cfg.consistency_weight * consistency_loss
     )
     metrics = {
