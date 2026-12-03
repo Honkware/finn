@@ -63,6 +63,7 @@ pub struct TacticalSearcher {
     cont_hist2: Box<[i16]>,
     pawn_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
+    cont_corr: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
@@ -91,6 +92,10 @@ impl TacticalSearcher {
                 .into_boxed_slice()
                 .try_into()
                 .expect("non_pawn_corr side count");
+        let cont_corr: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
+            .into_boxed_slice()
+            .try_into()
+            .expect("cont_corr piece count");
         let capture_hist: Box<[[[i16; 6]; 64]; 12]> = vec![[[0i16; 6]; 64]; 12]
             .into_boxed_slice()
             .try_into()
@@ -116,6 +121,7 @@ impl TacticalSearcher {
             cont_hist2: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             pawn_corr,
             non_pawn_corr,
+            cont_corr,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
@@ -871,9 +877,16 @@ impl TacticalSearcher {
         let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
+            let prev_pc_here = self.move_piece12[ply];
+            let cont_c = if prev_pc_here < 12 {
+                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
+            } else {
+                0
+            };
             let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256
                 + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320;
+                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
+                + cont_c;
             (raw_static_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
         self.static_evals[ply] = corrected_eval;
@@ -1242,24 +1255,39 @@ impl TacticalSearcher {
             if moves_searched == 0 {
                 score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, stop);
             } else {
-                // History- and improving-modulated LMR on late quiet non-checking moves.
+                // History-, capture-history-, TT-capture-, and improving-modulated LMR.
                 let mut reduction = 0u8;
                 if depth >= 3
                     && moves_searched >= 2
                     && !in_check
                     && !gives_check
-                    && !is_tactical
                     && !prior_protected
                 {
-                    let mut r =
+                    let base_r =
                         lmr_table()[depth.min(63) as usize][moves_searched.min(63)] as i32;
-                    if is_pv {
-                        r -= 1;
-                    }
-                    if !improving {
-                        r += 1;
-                    }
-                    r -= hist_score / 8_192;
+                    let r = if !is_tactical {
+                        let mut qr = base_r;
+                        if is_pv {
+                            qr -= 1;
+                        }
+                        if !improving {
+                            qr += 1;
+                        }
+                        if tt_move != Move::NONE && tt_move.is_capture() {
+                            qr += 1;
+                        }
+                        qr - hist_score / 8_192
+                    } else if !mv.is_promotion() {
+                        let cap_h =
+                            self.capture_hist[cur_pc12][mv.to().index()][victim_p6] as i32;
+                        let mut cr = base_r / 2;
+                        if is_pv {
+                            cr -= 1;
+                        }
+                        cr - cap_h / 8_192
+                    } else {
+                        0
+                    };
                     let max_r = (new_depth as i32).saturating_sub(1);
                     reduction = r.clamp(0, max_r) as u8;
                 }
@@ -1274,7 +1302,12 @@ impl TacticalSearcher {
                     stop,
                 );
                 if reduction > 0 && score > alpha && !self.aborted {
-                    score = -self.pvs(pos, ply + 1, new_depth, -alpha - 1, -alpha, true, stop);
+                    let deeper = score > best_score + 50 + 2 * (new_depth as i32);
+                    let shallower = score < best_score + (new_depth as i32);
+                    let research_depth = (new_depth as i32 + i32::from(deeper)
+                        - i32::from(shallower))
+                    .clamp(1, 120) as u8;
+                    score = -self.pvs(pos, ply + 1, research_depth, -alpha - 1, -alpha, true, stop);
                 }
                 if score > alpha && score < beta && !self.aborted {
                     score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, stop);
@@ -1418,6 +1451,14 @@ impl TacticalSearcher {
                 let np_weight = (weight * 3 / 4).max(1);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
+                if prev_pc12 < 12 {
+                    let c_weight = (weight / 2).max(1);
+                    update_corr_entry(
+                        &mut self.cont_corr[prev_pc12 as usize][prev_to],
+                        residual,
+                        c_weight,
+                    );
+                }
             }
 
             let eval_to_store = if in_check { EVAL_NONE } else { raw_static_eval };
