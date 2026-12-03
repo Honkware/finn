@@ -35,7 +35,8 @@ def _load_transformer_from_ckpt(
     model = LoopedSmolgenNet(cfg).to(device)
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     state = (
-        payload.get("ema_state_dict")
+        payload.get("ema_model")
+        or payload.get("ema_state_dict")
         or payload.get("model_state_dict")
         or payload.get("model")
         or payload
