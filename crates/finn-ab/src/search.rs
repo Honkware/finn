@@ -2,8 +2,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use finn_core::{
-    Color, Move, MoveKind, MoveList, Piece, Position, Square, bishop_attacks, king_attacks,
-    knight_attacks, pawn_attacks, rook_attacks,
+    Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase, TbOutcome,
+    bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
 };
 
 use crate::nnue::{Accumulator, NnueWeights};
@@ -11,6 +11,7 @@ use crate::tt::{ProbeBound, TranspositionTable, score_from_tt, score_to_tt};
 
 pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
+pub const TB_WIN_SCORE: i32 = 20_000;
 pub const MAX_PLY: usize = 96;
 const MAX_QS_PLY: u8 = 12;
 const TACTICAL_SPIKE_CP: i32 = 150;
@@ -48,6 +49,7 @@ pub struct QsResult {
 pub struct TacticalSearcher {
     weights: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
+    tb: Option<Arc<SyzygyTablebase>>,
     acc_stack: Vec<Accumulator>,
     killers: [[Move; 2]; MAX_PLY],
     countermoves: Box<[[Move; 64]; 12]>,
@@ -96,6 +98,7 @@ impl TacticalSearcher {
         Self {
             weights,
             tt,
+            tb: None,
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
             killers: [[Move::NONE; 2]; MAX_PLY],
             countermoves,
@@ -121,6 +124,12 @@ impl TacticalSearcher {
             root_best_move: Move::NONE,
             qs_best_move: Move::NONE,
         }
+    }
+
+    /// Attaches a Syzygy tablebase handle for interior WDL probing during AB search.
+    pub fn with_syzygy(mut self, tb: Arc<SyzygyTablebase>) -> Self {
+        self.tb = Some(tb);
+        self
     }
 
     pub fn eval_cp(&self, pos: &Position) -> i32 {
@@ -744,6 +753,40 @@ impl TacticalSearcher {
                     ProbeBound::Lower if tt_score >= beta => return tt_score,
                     ProbeBound::Upper if tt_score <= alpha => return tt_score,
                     _ => {}
+                }
+            }
+        }
+
+        if ply > 0
+            && excluded == Move::NONE
+            && pos.castling == 0
+            && let Some(tb) = &self.tb
+        {
+            let pieces = pos.occupancy().count_ones();
+            if pieces <= tb.max_pieces().max(3) as u32
+                && (pos.halfmove == 0 || pieces <= 3)
+                && let Some(outcome) = tb.probe_wdl(pos)
+            {
+                let (tb_score, tb_bound) = match outcome {
+                    TbOutcome::Win => (TB_WIN_SCORE - ply as i32, ProbeBound::Lower),
+                    TbOutcome::Loss => (-TB_WIN_SCORE + ply as i32, ProbeBound::Upper),
+                    TbOutcome::Draw => (0, ProbeBound::Exact),
+                };
+                let cutoff = match tb_bound {
+                    ProbeBound::Exact => true,
+                    ProbeBound::Lower => tb_score >= beta,
+                    ProbeBound::Upper => tb_score <= alpha,
+                };
+                if cutoff {
+                    self.tt.store(
+                        pos.hash,
+                        Move::NONE,
+                        score_to_tt(tb_score, ply),
+                        depth.max(6),
+                        tb_bound,
+                        EVAL_NONE,
+                    );
+                    return tb_score;
                 }
             }
         }

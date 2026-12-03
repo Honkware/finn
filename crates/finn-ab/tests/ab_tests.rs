@@ -497,3 +497,19 @@ fn priors_and_root_candidate_blunder_verification() {
     assert!(safe_res.score_cp > rook_res.score_cp);
     assert!(rook_res.score_cp > mate_res.score_cp);
 }
+
+#[test]
+fn syzygy_interior_draw_cutoff() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let tt = Arc::new(TranspositionTable::new(4));
+    let tb = Arc::new(finn_core::SyzygyTablebase::empty());
+    let mut searcher = TacticalSearcher::new(weights, tt).with_syzygy(tb);
+    let stop = AtomicBool::new(false);
+
+    // K+B vs K is a trivial TB draw; every legal move lands on a 3-piece TB draw at ply 1.
+    let pos = Position::from_fen("8/8/8/4k3/8/8/3B4/4K3 w - - 0 1").unwrap();
+    let probe = searcher.probe_tactical(&pos, 6, 50_000, &stop);
+    assert_eq!(probe.score_cp, 0, "KBvK must evaluate to exact 0 TB draw: {probe:?}");
+    assert!(!probe.is_mate);
+    assert_ne!(probe.best_move, Move::NONE);
+}

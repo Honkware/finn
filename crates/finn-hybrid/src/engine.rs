@@ -519,6 +519,7 @@ impl HybridEngine {
                     let config = &self.config;
                     let nnue = Arc::clone(&self.nnue);
                     let tt = Arc::clone(&self.tt);
+                    let tb = Arc::clone(&self.tb);
                     let ab_q = &ab_queue;
                     let stats_ref = &stats;
                     let local_stop_ref = &local_stop;
@@ -542,6 +543,7 @@ impl HybridEngine {
                             mcgs,
                             nnue,
                             tt,
+                            tb,
                             ab_q,
                             root_state_ref,
                             stats_ref,
@@ -556,6 +558,7 @@ impl HybridEngine {
                     let config = &self.config;
                     let nnue = Arc::clone(&self.nnue);
                     let tt = Arc::clone(&self.tt);
+                    let tb = Arc::clone(&self.tb);
                     let ab_q = &ab_queue;
                     let stats_ref = &stats;
                     let local_stop_ref = &local_stop;
@@ -568,6 +571,7 @@ impl HybridEngine {
                             mcgs,
                             nnue,
                             tt,
+                            tb,
                             ab_q,
                             stats_ref,
                             local_stop_ref,
@@ -1030,7 +1034,8 @@ impl HybridEngine {
             return (true, Move::NONE, 0, 0);
         }
 
-        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt))
+            .with_syzygy(Arc::clone(&self.tb));
         let root_priors: Vec<(Move, f32)> = self
             .mcgs
             .arena()
@@ -1126,7 +1131,8 @@ impl HybridEngine {
         };
         let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(4, 5);
         let stop_flag = AtomicBool::new(false);
-        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt));
+        let mut searcher = TacticalSearcher::new(Arc::clone(&self.nnue), Arc::clone(&self.tt))
+            .with_syzygy(Arc::clone(&self.tb));
         let mut verified_this_pass: Vec<Move> = Vec::with_capacity(32);
 
         let mut verify_single = |edge_idx: usize, mv: Move, depth: u8, node_cap: u64| -> Option<i32> {
@@ -1730,13 +1736,14 @@ fn cpu_ab_worker(
     mcgs: &McgsSearch,
     nnue: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
+    tb: Arc<SyzygyTablebase>,
     ab_queue: &BoundedAbQueue,
     stats: &AtomicStats,
     local_stop: &AtomicBool,
     external_stop: &AtomicBool,
     disagree_log: Option<&DisagreeLogHandle>,
 ) {
-    let mut searcher = TacticalSearcher::new(nnue, tt);
+    let mut searcher = TacticalSearcher::new(nnue, tt).with_syzygy(tb);
     let mut priors_buf: Vec<(Move, f32)> = Vec::with_capacity(64);
 
     while let Some(job) = ab_queue.pop_wait(local_stop, external_stop) {
@@ -2312,6 +2319,7 @@ fn cpu_root_ab_worker(
     mcgs: &McgsSearch,
     nnue: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
+    tb: Arc<SyzygyTablebase>,
     ab_queue: &BoundedAbQueue,
     root_ab_state: &Mutex<RootAbState>,
     stats: &AtomicStats,
@@ -2334,7 +2342,7 @@ fn cpu_root_ab_worker(
         Vec::new()
     };
 
-    let mut searcher = TacticalSearcher::new(nnue, tt);
+    let mut searcher = TacticalSearcher::new(nnue, tt).with_syzygy(tb);
     let mut prev_best = root_ab_state
         .lock()
         .map(|s| s.best_move)
