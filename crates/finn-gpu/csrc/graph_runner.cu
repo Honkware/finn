@@ -20,9 +20,9 @@ bool should_use_fp16_acc(int dev_id) {
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess) {
         const int cc = major * 10 + minor;
-        // Consumer/workstation Ampere (86), Ada (89), and Blackwell (120) have 2x FP16-acc
-        // Tensor Core throughput vs FP32-acc; datacenter A100 (80) and H100 (90) are 1:1.
-        return cc == 86 || cc == 89 || cc == 120;
+        // Consumer Ampere (86) and Ada (89) benefit from FP16-acc TC; Blackwell (120)
+        // aligned TMA FP32-acc kernels measured 6-12% faster with higher precision.
+        return cc == 86 || cc == 89;
     }
     return false;
 }
