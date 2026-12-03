@@ -4,6 +4,8 @@ use finn_core::Move;
 
 use crate::search::{MATE_SCORE, MATE_THRESHOLD};
 
+pub const TT_EVAL_NONE: i16 = i16::MIN;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ProbeBound {
@@ -153,7 +155,11 @@ impl TranspositionTable {
         }
 
         let packed_score = score.clamp(-MATE_SCORE, MATE_SCORE) as i16 as u16;
-        let packed_eval = static_eval.clamp(-MATE_THRESHOLD, MATE_THRESHOLD) as i16 as u16;
+        let packed_eval = if static_eval.abs() > MATE_THRESHOLD {
+            TT_EVAL_NONE as u16
+        } else {
+            static_eval as i16 as u16
+        };
         let data = (mv_to_store.0 as u64)
             | ((packed_score as u64) << 16)
             | ((depth as u64) << 32)

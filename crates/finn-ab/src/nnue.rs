@@ -269,6 +269,308 @@ impl Accumulator {
         self.refresh_side(Color::Black, pos, weights);
     }
 
+    /// Copies only the active `..l1` accumulator lanes from `src`.
+    #[inline]
+    pub fn copy_active_from(&mut self, src: &Accumulator, l1: usize) {
+        self.sides[0][..l1].copy_from_slice(&src.sides[0][..l1]);
+        self.sides[1][..l1].copy_from_slice(&src.sides[1][..l1]);
+    }
+
+    /// Computes both perspective accumulators from `src` across a legal move in a fused pass.
+    pub fn update_from(
+        &mut self,
+        src: &Accumulator,
+        prev: &Position,
+        mv: Move,
+        next: &Position,
+        weights: &NnueWeights,
+    ) {
+        let us = prev.side;
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let kind = mv.kind();
+        let l1 = weights.l1_size;
+
+        let (w_kb_prev, w_mir_prev) = side_king_state(prev, Color::White, weights.king_buckets);
+        let (w_kb_next, w_mir_next) = side_king_state(next, Color::White, weights.king_buckets);
+        let (b_kb_prev, b_mir_prev) = side_king_state(prev, Color::Black, weights.king_buckets);
+        let (b_kb_next, b_mir_next) = side_king_state(next, Color::Black, weights.king_buckets);
+
+        let refresh_w = (w_kb_prev, w_mir_prev) != (w_kb_next, w_mir_next);
+        let refresh_b = (b_kb_prev, b_mir_prev) != (b_kb_next, b_mir_next);
+        if refresh_w {
+            self.refresh_side(Color::White, next, weights);
+        }
+        if refresh_b {
+            self.refresh_side(Color::Black, next, weights);
+        }
+        if refresh_w && refresh_b {
+            return;
+        }
+
+        let (_, mover) = prev
+            .piece_on(from)
+            .expect("update_from missing source piece");
+        let placed = mv.promotion_piece().unwrap_or(mover);
+
+        let cap_opt = if kind == MoveKind::EnPassant {
+            let cap_sq = if us == Color::White {
+                Square(to.0 - 8)
+            } else {
+                Square(to.0 + 8)
+            };
+            Some((Piece::Pawn, cap_sq))
+        } else if mv.is_capture() {
+            prev.piece_on(to).map(|(_, p)| (p, to))
+        } else {
+            None
+        };
+
+        if !refresh_w {
+            let w_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
+            let w_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
+            if let Some((cap_piece, cap_sq)) = cap_opt {
+                let w_cap =
+                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, cap_sq);
+                sub2_add_l1_from(
+                    &mut self.sides[0][..l1],
+                    &src.sides[0][..l1],
+                    weights.ft_row(w_sub),
+                    weights.ft_row(w_cap),
+                    weights.ft_row(w_add),
+                );
+            } else {
+                sub_add_l1_from(
+                    &mut self.sides[0][..l1],
+                    &src.sides[0][..l1],
+                    weights.ft_row(w_sub),
+                    weights.ft_row(w_add),
+                );
+            }
+        }
+        if !refresh_b {
+            let b_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
+            let b_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
+            if let Some((cap_piece, cap_sq)) = cap_opt {
+                let b_cap =
+                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, cap_sq);
+                sub2_add_l1_from(
+                    &mut self.sides[1][..l1],
+                    &src.sides[1][..l1],
+                    weights.ft_row(b_sub),
+                    weights.ft_row(b_cap),
+                    weights.ft_row(b_add),
+                );
+            } else {
+                sub_add_l1_from(
+                    &mut self.sides[1][..l1],
+                    &src.sides[1][..l1],
+                    weights.ft_row(b_sub),
+                    weights.ft_row(b_add),
+                );
+            }
+        }
+
+        if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
+            let (r_from, r_to) = match (us, kind) {
+                (Color::White, MoveKind::CastleKing) => (Square(7), Square(5)),
+                (Color::White, MoveKind::CastleQueen) => (Square(0), Square(3)),
+                (Color::Black, MoveKind::CastleKing) => (Square(63), Square(61)),
+                _ => (Square(56), Square(59)),
+            };
+            if !refresh_w {
+                let wr_sub = half_k_ps_feature(
+                    Color::White,
+                    w_kb_next,
+                    w_mir_next,
+                    us,
+                    Piece::Rook,
+                    r_from,
+                );
+                let wr_add =
+                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
+                sub_add_l1(
+                    &mut self.sides[0][..l1],
+                    weights.ft_row(wr_sub),
+                    weights.ft_row(wr_add),
+                );
+            }
+            if !refresh_b {
+                let br_sub = half_k_ps_feature(
+                    Color::Black,
+                    b_kb_next,
+                    b_mir_next,
+                    us,
+                    Piece::Rook,
+                    r_from,
+                );
+                let br_add =
+                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
+                sub_add_l1(
+                    &mut self.sides[1][..l1],
+                    weights.ft_row(br_sub),
+                    weights.ft_row(br_add),
+                );
+            }
+        }
+
+        self.apply_threat_diff(prev, next, weights, refresh_w, refresh_b);
+    }
+
+    fn apply_threat_diff(
+        &mut self,
+        prev: &Position,
+        next: &Position,
+        weights: &NnueWeights,
+        refresh_w: bool,
+        refresh_b: bool,
+    ) {
+        let threat_base = weights.threat_offset();
+        let l1 = weights.l1_size;
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let oi = c.flip().index();
+            let old_opp_atk = prev.threats[oi];
+            let old_own_atk = prev.threats[ci];
+            let new_opp_atk = next.threats[oi];
+            let new_own_atk = next.threats[ci];
+
+            let old_hang_all = prev.color_bb[ci] & old_opp_atk & !old_own_atk;
+            let new_hang_all = next.color_bb[ci] & new_opp_atk & !new_own_atk;
+            let old_def_all = prev.color_bb[ci] & old_opp_atk & old_own_atk;
+            let new_def_all = next.color_bb[ci] & new_opp_atk & new_own_atk;
+
+            if old_hang_all != new_hang_all {
+                for piece in Piece::ALL {
+                    let old_p = old_hang_all & prev.piece_bb[piece.index()];
+                    let new_p = new_hang_all & next.piece_bb[piece.index()];
+                    if old_p == new_p {
+                        continue;
+                    }
+                    let mut removed = old_p & !new_p;
+                    while removed != 0 {
+                        let sq = Square(removed.trailing_zeros() as u8);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(
+                                threat_base,
+                                Color::White,
+                                c,
+                                piece,
+                                sq,
+                                false,
+                            );
+                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(
+                                threat_base,
+                                Color::Black,
+                                c,
+                                piece,
+                                sq,
+                                false,
+                            );
+                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                        }
+                        removed &= removed - 1;
+                    }
+                    let mut added = new_p & !old_p;
+                    while added != 0 {
+                        let sq = Square(added.trailing_zeros() as u8);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(
+                                threat_base,
+                                Color::White,
+                                c,
+                                piece,
+                                sq,
+                                false,
+                            );
+                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(
+                                threat_base,
+                                Color::Black,
+                                c,
+                                piece,
+                                sq,
+                                false,
+                            );
+                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                        }
+                        added &= added - 1;
+                    }
+                }
+            }
+
+            if old_def_all != new_def_all {
+                for piece in Piece::ALL {
+                    let old_p = old_def_all & prev.piece_bb[piece.index()];
+                    let new_p = new_def_all & next.piece_bb[piece.index()];
+                    if old_p == new_p {
+                        continue;
+                    }
+                    let mut removed = old_p & !new_p;
+                    while removed != 0 {
+                        let sq = Square(removed.trailing_zeros() as u8);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(
+                                threat_base,
+                                Color::White,
+                                c,
+                                piece,
+                                sq,
+                                true,
+                            );
+                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(
+                                threat_base,
+                                Color::Black,
+                                c,
+                                piece,
+                                sq,
+                                true,
+                            );
+                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                        }
+                        removed &= removed - 1;
+                    }
+                    let mut added = new_p & !old_p;
+                    while added != 0 {
+                        let sq = Square(added.trailing_zeros() as u8);
+                        if !refresh_w {
+                            let wf = threat_feature_with_offset(
+                                threat_base,
+                                Color::White,
+                                c,
+                                piece,
+                                sq,
+                                true,
+                            );
+                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                        }
+                        if !refresh_b {
+                            let bf = threat_feature_with_offset(
+                                threat_base,
+                                Color::Black,
+                                c,
+                                piece,
+                                sq,
+                                true,
+                            );
+                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                        }
+                        added &= added - 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// Incrementally updates both perspective accumulators across a legal move transition.
     pub fn update_for_move(
         &mut self,
@@ -1030,6 +1332,38 @@ fn sub_add_l1_scalar(dst: &mut [i16], sub: &[i16], add: &[i16]) {
 }
 
 #[inline]
+fn sub_add_l1_from_scalar(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    for i in 0..n {
+        dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+    }
+}
+
+#[inline]
+fn sub2_add_l1_from_scalar(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+) {
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub1.len(), n);
+    debug_assert_eq!(sub2.len(), n);
+    debug_assert_eq!(add.len(), n);
+    for i in 0..n {
+        dst[i] = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add[i]);
+    }
+}
+
+#[inline]
 fn screlu_dot_scalar(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     let n = stm.len();
     debug_assert_eq!(w_stm.len(), n);
@@ -1137,6 +1471,54 @@ fn sub_add_l1(dst: &mut [i16], sub: &[i16], add: &[i16]) {
 }
 
 #[inline]
+fn sub_add_l1_from(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            unsafe {
+                sub_add_l1_from_avx512(dst, src, sub, add);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            unsafe {
+                sub_add_l1_from_avx2(dst, src, sub, add);
+            }
+            return;
+        }
+    }
+    sub_add_l1_from_scalar(dst, src, sub, add);
+}
+
+#[inline]
+fn sub2_add_l1_from(dst: &mut [i16], src: &[i16], sub1: &[i16], sub2: &[i16], add: &[i16]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            unsafe {
+                sub2_add_l1_from_avx512(dst, src, sub1, sub2, add);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            unsafe {
+                sub2_add_l1_from_avx2(dst, src, sub1, sub2, add);
+            }
+            return;
+        }
+    }
+    sub2_add_l1_from_scalar(dst, src, sub1, sub2, add);
+}
+
+#[inline]
 fn screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1235,6 +1617,73 @@ unsafe fn sub_add_l1_avx2(dst: &mut [i16], sub: &[i16], add: &[i16]) {
             let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
             let a = _mm256_loadu_si256(add_ptr.add(i).cast());
             let res = _mm256_add_epi16(_mm256_sub_epi16(cur, s), a);
+            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub_add_l1_from_avx2(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+    use std::arch::x86_64::{
+        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    };
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 16, 0);
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let sub_ptr = sub.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: n is a multiple of 16 and all four slices have length n.
+    unsafe {
+        while i < n {
+            let base = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
+            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
+            let res = _mm256_add_epi16(_mm256_sub_epi16(base, s), a);
+            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sub2_add_l1_from_avx2(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    };
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub1.len(), n);
+    debug_assert_eq!(sub2.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 16, 0);
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let sub1_ptr = sub1.as_ptr();
+    let sub2_ptr = sub2.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: n is a multiple of 16 and all five slices have length n.
+    unsafe {
+        while i < n {
+            let base = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let s1 = _mm256_loadu_si256(sub1_ptr.add(i).cast());
+            let s2 = _mm256_loadu_si256(sub2_ptr.add(i).cast());
+            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
+            let res = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(base, s1), s2), a);
             _mm256_storeu_si256(d_ptr.add(i).cast(), res);
             i += 16;
         }
@@ -1419,6 +1868,73 @@ unsafe fn sub_add_l1_avx512(dst: &mut [i16], sub: &[i16], add: &[i16]) {
             let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
             let a = _mm512_loadu_si512(add_ptr.add(i).cast());
             let res = _mm512_add_epi16(_mm512_sub_epi16(cur, s), a);
+            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
+            i += 32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn sub_add_l1_from_avx512(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+    use std::arch::x86_64::{
+        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
+    };
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 32, 0);
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let sub_ptr = sub.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: n is a multiple of 32 and all four slices have length n.
+    unsafe {
+        while i < n {
+            let base = _mm512_loadu_si512(s_ptr.add(i).cast());
+            let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
+            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
+            let res = _mm512_add_epi16(_mm512_sub_epi16(base, s), a);
+            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
+            i += 32;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn sub2_add_l1_from_avx512(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+) {
+    use std::arch::x86_64::{
+        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
+    };
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(sub1.len(), n);
+    debug_assert_eq!(sub2.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 32, 0);
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let sub1_ptr = sub1.as_ptr();
+    let sub2_ptr = sub2.as_ptr();
+    let add_ptr = add.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: n is a multiple of 32 and all five slices have length n.
+    unsafe {
+        while i < n {
+            let base = _mm512_loadu_si512(s_ptr.add(i).cast());
+            let s1 = _mm512_loadu_si512(sub1_ptr.add(i).cast());
+            let s2 = _mm512_loadu_si512(sub2_ptr.add(i).cast());
+            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
+            let res = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(base, s1), s2), a);
             _mm512_storeu_si512(d_ptr.add(i).cast(), res);
             i += 32;
         }
@@ -1922,25 +2438,35 @@ mod v3_tests {
             weights.out_biases[b] = (b as i32) * 53 - 120;
         }
 
-        let fen = "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8";
-        let pos = Position::from_fen(fen).expect("valid test FEN");
-        let mut base_acc = Accumulator::default();
-        base_acc.refresh(&pos, &weights);
-        let mut moves = MoveList::new();
-        pos.generate_legal_moves(&mut moves);
-        for &mv in moves.as_slice() {
-            let mut next = pos;
-            next.make_move(mv);
-            let mut inc_acc = base_acc;
-            inc_acc.update_for_move(&pos, mv, &next, &weights);
-            let mut ref_acc = Accumulator::default();
-            ref_acc.refresh(&next, &weights);
-            assert_eq!(inc_acc, ref_acc, "V4 incremental mismatch on {}", mv.to_uci());
-            let simd_eval = weights.evaluate_bucket(&inc_acc, next.side, next.occupancy().count_ones());
-            let scalar_eval = eval_scalar_i32(&next, &weights);
-            let f32_eval = eval_scalar_f32(&next, &weights);
-            assert_eq!(simd_eval, scalar_eval);
-            assert!((simd_eval as f32 - f32_eval).abs() <= 1.0);
+        let fens = [
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "3r2k1/1P3ppp/8/8/8/8/5PPP/6K1 w - - 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).expect("valid test FEN");
+            let mut base_acc = Accumulator::default();
+            base_acc.refresh(&pos, &weights);
+            let mut moves = MoveList::new();
+            pos.generate_legal_moves(&mut moves);
+            for &mv in moves.as_slice() {
+                let mut next = pos;
+                next.make_move(mv);
+                let mut inc_acc = base_acc;
+                inc_acc.update_for_move(&pos, mv, &next, &weights);
+                let mut fused_acc = Accumulator::default();
+                fused_acc.update_from(&base_acc, &pos, mv, &next, &weights);
+                let mut ref_acc = Accumulator::default();
+                ref_acc.refresh(&next, &weights);
+                assert_eq!(inc_acc, ref_acc, "V4 incremental mismatch on {fen} {}", mv.to_uci());
+                assert_eq!(fused_acc, ref_acc, "V4 fused update_from mismatch on {fen} {}", mv.to_uci());
+                let simd_eval =
+                    weights.evaluate_bucket(&fused_acc, next.side, next.occupancy().count_ones());
+                let scalar_eval = eval_scalar_i32(&next, &weights);
+                let f32_eval = eval_scalar_f32(&next, &weights);
+                assert_eq!(simd_eval, scalar_eval);
+                assert!((simd_eval as f32 - f32_eval).abs() <= 1.0);
+            }
         }
 
         let tmp = std::env::temp_dir().join("finn_test_v4_1536_roundtrip.fnnue");

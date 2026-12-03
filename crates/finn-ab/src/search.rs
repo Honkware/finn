@@ -7,7 +7,7 @@ use finn_core::{
 };
 
 use crate::nnue::{Accumulator, NnueWeights};
-use crate::tt::{ProbeBound, TranspositionTable, score_from_tt, score_to_tt};
+use crate::tt::{ProbeBound, TT_EVAL_NONE, TranspositionTable, score_from_tt, score_to_tt};
 
 pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
@@ -51,6 +51,10 @@ pub struct TacticalSearcher {
     tt: Arc<TranspositionTable>,
     tb: Option<Arc<SyzygyTablebase>>,
     acc_stack: Vec<Accumulator>,
+    acc_valid: [bool; MAX_PLY + 4],
+    acc_step_move: [Move; MAX_PLY + 4],
+    acc_step_prev: Vec<Position>,
+    acc_step_pos: Vec<Position>,
     killers: [[Move; 2]; MAX_PLY],
     countermoves: Box<[[Move; 64]; 12]>,
     history: Box<[[[i32; 64]; 64]; 2]>,
@@ -100,6 +104,10 @@ impl TacticalSearcher {
             tt,
             tb: None,
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
+            acc_valid: [false; MAX_PLY + 4],
+            acc_step_move: [Move::NONE; MAX_PLY + 4],
+            acc_step_prev: vec![Position::startpos(); MAX_PLY + 4],
+            acc_step_pos: vec![Position::startpos(); MAX_PLY + 4],
             killers: [[Move::NONE; 2]; MAX_PLY],
             countermoves,
             history: Box::new([[[0i32; 64]; 64]; 2]),
@@ -124,6 +132,56 @@ impl TacticalSearcher {
             root_best_move: Move::NONE,
             qs_best_move: Move::NONE,
         }
+    }
+
+    #[inline]
+    fn mark_acc_move(&mut self, child_ply: usize, prev: Position, mv: Move, next: Position) {
+        self.acc_valid[child_ply] = false;
+        self.acc_step_move[child_ply] = mv;
+        self.acc_step_prev[child_ply] = prev;
+        self.acc_step_pos[child_ply] = next;
+    }
+
+    #[inline]
+    fn mark_acc_null(&mut self, child_ply: usize) {
+        self.acc_valid[child_ply] = false;
+        self.acc_step_move[child_ply] = Move::NONE;
+    }
+
+    #[inline]
+    fn evaluate_ply(&mut self, pos: &Position, ply: usize) -> i32 {
+        if !self.acc_valid[ply] {
+            let mut k = ply;
+            while k > 0 && !self.acc_valid[k] {
+                k -= 1;
+            }
+            if !self.acc_valid[k] || ply.saturating_sub(k) >= 4 {
+                self.acc_stack[ply].refresh(pos, &self.weights);
+                self.acc_valid[ply] = true;
+            } else {
+                let l1 = self.weights.l1_size;
+                for p in k..ply {
+                    let (left, right) = self.acc_stack.split_at_mut(p + 1);
+                    let src = &left[p];
+                    let dst = &mut right[0];
+                    let mv = self.acc_step_move[p + 1];
+                    if mv == Move::NONE {
+                        dst.copy_active_from(src, l1);
+                    } else {
+                        dst.update_from(
+                            src,
+                            &self.acc_step_prev[p + 1],
+                            mv,
+                            &self.acc_step_pos[p + 1],
+                            &self.weights,
+                        );
+                    }
+                    self.acc_valid[p + 1] = true;
+                }
+            }
+        }
+        self.weights
+            .evaluate_bucket(&self.acc_stack[ply], pos.side, pos.occupancy().count_ones())
     }
 
     /// Attaches a Syzygy tablebase handle for interior WDL probing during AB search.
@@ -154,6 +212,7 @@ impl TacticalSearcher {
         self.path_floor[0] = 0;
 
         self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_valid[0] = true;
         let stand_pat_cp =
             self.weights
                 .evaluate_bucket(&self.acc_stack[0], board.side, board.occupancy().count_ones());
@@ -234,6 +293,7 @@ impl TacticalSearcher {
         }
 
         self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_valid[0] = true;
 
         let target_depth = depth.max(1);
         let mut best_score = 0i32;
@@ -381,6 +441,7 @@ impl TacticalSearcher {
         }
 
         self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_valid[0] = true;
 
         let min_d = start_depth.max(1);
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
@@ -800,12 +861,12 @@ impl TacticalSearcher {
         let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
         let raw_static_eval = if in_check {
             EVAL_NONE
+        } else if let Some(entry) = tt_hit
+            && entry.static_eval != TT_EVAL_NONE
+        {
+            entry.static_eval as i32
         } else {
-            self.weights.evaluate_bucket(
-                &self.acc_stack[ply],
-                pos.side,
-                pos.occupancy().count_ones(),
-            )
+            self.evaluate_ply(pos, ply)
         };
         let mut corrected_eval = if in_check {
             EVAL_NONE
@@ -883,7 +944,7 @@ impl TacticalSearcher {
         {
             let r = 2 + u8::from(depth >= 6) + ((corrected_eval - beta) / 250).clamp(0, 2) as u8;
             let undo = pos.make_null_move();
-            self.acc_stack[ply + 1] = self.acc_stack[ply];
+            self.mark_acc_null(ply + 1);
             self.double_exts[ply + 1] = self.double_exts[ply];
             self.path_floor[ply + 1] = ply + 1;
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
@@ -946,8 +1007,7 @@ impl TacticalSearcher {
                 }
                 let prev = *pos;
                 let undo = pos.make_move(mv);
-                self.acc_stack[ply + 1] = self.acc_stack[ply];
-                self.acc_stack[ply + 1].update_for_move(&prev, mv, pos, &self.weights);
+                self.mark_acc_move(ply + 1, prev, mv, *pos);
                 self.path_floor[ply + 1] = ply + 1;
                 self.move_piece12[ply + 1] = NO_PREV_PIECE;
                 self.move_to[ply + 1] = 0;
@@ -1165,8 +1225,7 @@ impl TacticalSearcher {
                 }
             }
 
-            self.acc_stack[ply + 1] = self.acc_stack[ply];
-            self.acc_stack[ply + 1].update_for_move(&prev, mv, pos, &self.weights);
+            self.mark_acc_move(ply + 1, prev, mv, *pos);
             self.double_exts[ply + 1] =
                 self.double_exts[ply].saturating_add(u8::from(extension == 2));
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
@@ -1361,7 +1420,7 @@ impl TacticalSearcher {
                 update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
             }
 
-            let eval_to_store = if in_check { 0 } else { raw_static_eval };
+            let eval_to_store = if in_check { EVAL_NONE } else { raw_static_eval };
             self.tt.store(
                 pos.hash,
                 best_move,
@@ -1400,10 +1459,12 @@ impl TacticalSearcher {
         let is_pv = beta - alpha > 1;
         let orig_alpha = alpha;
         let mut tt_move = Move::NONE;
+        let mut tt_hit = None;
         if ply > 0
             && let Some(entry) = self.tt.probe(pos.hash)
         {
             tt_move = entry.best_move;
+            tt_hit = Some(entry);
             if !is_pv && (entry.depth > 0 || qs_ply > 0) {
                 let tt_score = score_from_tt(entry.score, ply);
                 match entry.bound {
@@ -1417,20 +1478,24 @@ impl TacticalSearcher {
 
         let in_check = pos.in_check();
         if ply >= MAX_PLY - 1 {
-            return self.weights.evaluate_bucket(
-                &self.acc_stack[ply],
-                pos.side,
-                pos.occupancy().count_ones(),
-            );
+            return if let Some(entry) = tt_hit
+                && entry.static_eval != TT_EVAL_NONE
+            {
+                entry.static_eval as i32
+            } else {
+                self.evaluate_ply(pos, ply)
+            };
         }
 
         let mut stand_pat = -MATE_SCORE + ply as i32;
         if !in_check {
-            stand_pat = self.weights.evaluate_bucket(
-                &self.acc_stack[ply],
-                pos.side,
-                pos.occupancy().count_ones(),
-            );
+            stand_pat = if let Some(entry) = tt_hit
+                && entry.static_eval != TT_EVAL_NONE
+            {
+                entry.static_eval as i32
+            } else {
+                self.evaluate_ply(pos, ply)
+            };
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -1489,8 +1554,7 @@ impl TacticalSearcher {
 
             let prev = *pos;
             let undo = pos.make_move(mv);
-            self.acc_stack[ply + 1] = self.acc_stack[ply];
-            self.acc_stack[ply + 1].update_for_move(&prev, mv, pos, &self.weights);
+            self.mark_acc_move(ply + 1, prev, mv, *pos);
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
                 ply + 1
             } else {
@@ -1527,7 +1591,7 @@ impl TacticalSearcher {
             } else {
                 ProbeBound::Upper
             };
-            let eval_to_store = if in_check { 0 } else { stand_pat };
+            let eval_to_store = if in_check { EVAL_NONE } else { stand_pat };
             self.tt.store(
                 pos.hash,
                 best_move,

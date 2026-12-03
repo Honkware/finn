@@ -3,17 +3,21 @@
 set -euo pipefail
 
 usage() {
-    printf 'usage: %s [--cuda] [output_path]\n' "${0##*/}" >&2
+    printf 'usage: %s [--cuda] [--syzygy] [output_path]\n' "${0##*/}" >&2
     exit 2
 }
 
 force_cuda=0
+force_syzygy=0
 out_path=""
 
 while (($# > 0)); do
     case "$1" in
         --cuda)
             force_cuda=1
+            ;;
+        --syzygy)
+            force_syzygy=1
             ;;
         -h|--help)
             usage
@@ -57,7 +61,16 @@ elif [[ -x "/usr/local/cuda/bin/nvcc" ]]; then
     nvcc_bin="/usr/local/cuda/bin/nvcc"
 fi
 
+fathom_src=""
+if [[ -n "${FATHOM_DIR:-}" && -f "${FATHOM_DIR}/src/tbprobe.c" ]]; then
+    fathom_src="${FATHOM_DIR}/src/tbprobe.c"
+elif [[ -f "${repo_root}/third_party/fathom/src/tbprobe.c" ]]; then
+    fathom_src="${repo_root}/third_party/fathom/src/tbprobe.c"
+fi
+
 cuda_enabled=0
+syzygy_enabled=0
+features=()
 cargo_args=(build --release -p finn-uci --bin finn)
 if ((force_cuda == 1)) || [[ -n "$nvcc_bin" ]]; then
     if [[ -z "$nvcc_bin" ]]; then
@@ -67,8 +80,21 @@ if ((force_cuda == 1)) || [[ -n "$nvcc_bin" ]]; then
     cuda_bin_dir="$(dirname -- "$nvcc_bin")"
     export PATH="${cuda_bin_dir}:${PATH}"
     export CUDA_HOME="${CUDA_HOME:-$(dirname -- "$cuda_bin_dir")}"
-    cargo_args+=(--features cuda)
+    features+=(cuda)
     cuda_enabled=1
+fi
+if ((force_syzygy == 1)) || [[ -n "$fathom_src" ]]; then
+    if [[ -z "$fathom_src" ]]; then
+        printf 'update.sh: --syzygy requested but Fathom tbprobe.c not found in third_party/fathom or FATHOM_DIR\n' >&2
+        exit 1
+    fi
+    features+=(syzygy)
+    syzygy_enabled=1
+fi
+if ((${#features[@]} > 0)); then
+    IFS=,
+    cargo_args+=(--features "${features[*]}")
+    unset IFS
 fi
 
 export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=native"
@@ -94,7 +120,7 @@ if [[ "$built_real" != "$out_real" ]]; then
 fi
 
 if ((cuda_enabled == 1)); then
-    printf 'installed %s (cuda=on, nvcc=%s)\n' "$out_path" "$nvcc_bin"
+    printf 'installed %s (cuda=on, syzygy=%s, nvcc=%s)\n' "$out_path" "$( ((syzygy_enabled == 1)) && echo on || echo off )" "$nvcc_bin"
 else
-    printf 'installed %s (cuda=off)\n' "$out_path"
+    printf 'installed %s (cuda=off, syzygy=%s)\n' "$out_path" "$( ((syzygy_enabled == 1)) && echo on || echo off )"
 fi
