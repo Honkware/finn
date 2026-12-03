@@ -577,7 +577,7 @@ impl HybridEngine {
 
                     scope.spawn(move || {
                         cpu_root_ab_worker(
-                            r_idx == 0,
+                            r_idx,
                             start_d,
                             root_id,
                             root_pos,
@@ -2353,7 +2353,7 @@ fn unwind_in_flight(mcgs: &McgsSearch, path: &[PathStep]) {
 
 #[allow(clippy::too_many_arguments)]
 fn cpu_root_ab_worker(
-    is_primary: bool,
+    thread_idx: usize,
     start_depth: u8,
     root_id: NodeId,
     root_pos: &Position,
@@ -2373,6 +2373,7 @@ fn cpu_root_ab_worker(
     if is_stopped(local_stop, external_stop) {
         return;
     }
+    let is_primary = thread_idx == 0;
 
     let arena = mcgs.arena();
     let root_node = arena.node(root_id);
@@ -2386,7 +2387,9 @@ fn cpu_root_ab_worker(
         Vec::new()
     };
 
-    let mut searcher = TacticalSearcher::new(nnue, tt).with_syzygy(tb);
+    let mut searcher = TacticalSearcher::new(nnue, tt)
+        .with_syzygy(tb)
+        .with_thread_idx(thread_idx);
     let mut prev_best = root_ab_state
         .lock()
         .map(|s| s.best_move)
@@ -2397,7 +2400,7 @@ fn cpu_root_ab_worker(
         root_pos,
         history_hashes,
         start_depth,
-        40,
+        96,
         local_stop,
         &priors,
         |probe| {

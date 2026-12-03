@@ -79,6 +79,7 @@ pub struct TacticalSearcher {
     aborted: bool,
     root_best_move: Move,
     qs_best_move: Move,
+    smp_thread_idx: usize,
 }
 
 impl TacticalSearcher {
@@ -137,7 +138,13 @@ impl TacticalSearcher {
             aborted: false,
             root_best_move: Move::NONE,
             qs_best_move: Move::NONE,
+            smp_thread_idx: 0,
         }
+    }
+
+    pub fn with_thread_idx(mut self, idx: usize) -> Self {
+        self.smp_thread_idx = idx;
+        self
     }
 
     #[inline]
@@ -455,21 +462,42 @@ impl TacticalSearcher {
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
 
+        const SKIP_SIZE: [usize; 20] = [
+            1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+        ];
+        const SKIP_PHASE: [usize; 20] = [
+            0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
+        ];
+        let base_window = if self.smp_thread_idx == 0 {
+            35i32
+        } else {
+            24 + ((self.smp_thread_idx as i32 * 9) % 25)
+        };
+
         for cur_depth in min_d..=target_depth {
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            // Lazy SMP helper depth skipping spreads concurrent threads across distinct depths.
+            if self.smp_thread_idx > 0 && cur_depth > min_d && cur_depth < target_depth {
+                let s_idx = (self.smp_thread_idx - 1) % SKIP_SIZE.len();
+                if ((cur_depth as usize + SKIP_PHASE[s_idx]) / SKIP_SIZE[s_idx]) % 2 == 1 {
+                    continue;
+                }
             }
             self.root_best_move = Move::NONE;
 
             let (mut alpha, mut beta) =
                 if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
-                    let w = 35;
-                    ((best_score - w).max(-MATE_SCORE), (best_score + w).min(MATE_SCORE))
+                    (
+                        (best_score - base_window).max(-MATE_SCORE),
+                        (best_score + base_window).min(MATE_SCORE),
+                    )
                 } else {
                     (-MATE_SCORE, MATE_SCORE)
                 };
 
-            let mut window = 35i32;
+            let mut window = base_window;
             let mut iter_score;
             loop {
                 iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, stop);
@@ -477,6 +505,7 @@ impl TacticalSearcher {
                     break;
                 }
                 if iter_score <= alpha {
+                    beta = (alpha + beta) / 2;
                     alpha = if window >= 800 {
                         -MATE_SCORE
                     } else {
@@ -1983,3 +2012,32 @@ fn update_corr_entry(entry: &mut i16, residual: i32, weight: i32) {
     let updated = (old * (256 - weight) + target * weight) / 256;
     *entry = updated.clamp(-HIST_MAX, HIST_MAX) as i16;
 }
+
+#[cfg(test)]
+mod smp_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_smp_helpers_skip_complementary_depths() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let tt = Arc::new(TranspositionTable::new(1));
+        let stop = AtomicBool::new(false);
+        let pos = Position::startpos();
+
+        let mut d0 = Vec::new();
+        let mut s0 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(0);
+        s0.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d0.push(p.depth));
+        assert_eq!(d0, vec![1, 2, 3, 4, 5, 6]);
+
+        let mut d1 = Vec::new();
+        let mut s1 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(1);
+        s1.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d1.push(p.depth));
+        assert_eq!(d1, vec![1, 2, 4, 6]);
+
+        let mut d2 = Vec::new();
+        let mut s2 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(2);
+        s2.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d2.push(p.depth));
+        assert_eq!(d2, vec![1, 3, 5, 6]);
+    }
+}
+
