@@ -5,6 +5,7 @@ use std::path::Path;
 use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
 
 pub const L1_SIZE: usize = 512;
+pub const L1_MAX: usize = 1536;
 pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
 pub const KING_BUCKETS: usize = 8;
 pub const THREAT_SQ_BUCKETS: usize = 8;
@@ -20,6 +21,7 @@ pub const OUTPUT_BUCKETS: usize = 8;
 pub const MAGIC: &[u8; 8] = b"FNNUE001";
 pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
 pub const MAGIC_V3: &[u8; 8] = b"FNNUE003";
+pub const MAGIC_V4: &[u8; 8] = b"FNNUE004";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
@@ -111,14 +113,17 @@ impl Default for AlignedOutWeights {
     }
 }
 
-/// Threat-Input SCReLU NNUE weights supporting FNNUE001 (1-bucket), FNNUE002 (8 output buckets),
-/// and FNNUE003 (8 horizontally-mirrored king buckets x 8 material output buckets).
+/// Threat-Input SCReLU / Pairwise-SCReLU NNUE weights supporting FNNUE001 (1-bucket),
+/// FNNUE002 (8 output buckets), FNNUE003 (8 mirrored king buckets x 8 output buckets),
+/// and FNNUE004 (variable L1 up to 1536, Pairwise SCReLU, 8 mirrored king x 8 output buckets).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnueWeights {
+    pub l1_size: usize,
     pub king_buckets: usize,
-    pub ft_biases: AlignedL1,
-    pub ft_weights: Box<[AlignedL1]>,
-    pub out_weights: Box<[AlignedOutWeights; OUTPUT_BUCKETS]>,
+    pub pairwise: bool,
+    pub ft_biases: Box<[i16]>,
+    pub ft_weights: Box<[i16]>,
+    pub out_weights: Box<[i8]>,
     pub out_biases: [i32; OUTPUT_BUCKETS],
 }
 
@@ -126,13 +131,13 @@ pub struct NnueWeights {
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accumulator {
-    pub sides: [[i16; L1_SIZE]; 2],
+    pub sides: [[i16; L1_MAX]; 2],
 }
 
 impl Default for Accumulator {
     fn default() -> Self {
         Self {
-            sides: [[0; L1_SIZE]; 2],
+            sides: [[0; L1_MAX]; 2],
         }
     }
 }
@@ -221,7 +226,8 @@ pub const fn threat_feature_with_offset(
 impl Accumulator {
     pub fn refresh_side(&mut self, persp: Color, pos: &Position, weights: &NnueWeights) {
         let pi = persp.index();
-        self.sides[pi] = weights.ft_biases.vals;
+        let l1 = weights.l1_size;
+        self.sides[pi][..l1].copy_from_slice(&weights.ft_biases[..l1]);
         let (kb, mirror) = side_king_state(pos, persp, weights.king_buckets);
         let threat_base = weights.threat_offset();
 
@@ -235,7 +241,7 @@ impl Accumulator {
                 while bb != 0 {
                     let sq = Square(bb.trailing_zeros() as u8);
                     let f = half_k_ps_feature(persp, kb, mirror, c, piece, sq);
-                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
+                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
                     bb &= bb - 1;
                 }
 
@@ -243,7 +249,7 @@ impl Accumulator {
                 while hanging != 0 {
                     let sq = Square(hanging.trailing_zeros() as u8);
                     let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
-                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
+                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
                     hanging &= hanging - 1;
                 }
 
@@ -251,7 +257,7 @@ impl Accumulator {
                 while defended != 0 {
                     let sq = Square(defended.trailing_zeros() as u8);
                     let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
-                    add_l1(&mut self.sides[pi], &weights.ft_weights[f].vals);
+                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
                     defended &= defended - 1;
                 }
             }
@@ -276,6 +282,7 @@ impl Accumulator {
         let from = mv.from();
         let to = mv.to();
         let kind = mv.kind();
+        let l1 = weights.l1_size;
 
         let (w_kb_prev, w_mir_prev) = side_king_state(prev, Color::White, weights.king_buckets);
         let (w_kb_next, w_mir_next) = side_king_state(next, Color::White, weights.king_buckets);
@@ -305,18 +312,18 @@ impl Accumulator {
             let w_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
             let w_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
             sub_add_l1(
-                &mut self.sides[0],
-                &weights.ft_weights[w_sub].vals,
-                &weights.ft_weights[w_add].vals,
+                &mut self.sides[0][..l1],
+                weights.ft_row(w_sub),
+                weights.ft_row(w_add),
             );
         }
         if !refresh_b {
             let b_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
             let b_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
             sub_add_l1(
-                &mut self.sides[1],
-                &weights.ft_weights[b_sub].vals,
-                &weights.ft_weights[b_add].vals,
+                &mut self.sides[1][..l1],
+                weights.ft_row(b_sub),
+                weights.ft_row(b_add),
             );
         }
 
@@ -329,22 +336,22 @@ impl Accumulator {
             };
             if !refresh_w {
                 let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, Piece::Pawn, cap_sq);
-                sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+                sub_l1(&mut self.sides[0][..l1], weights.ft_row(wc));
             }
             if !refresh_b {
                 let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, Piece::Pawn, cap_sq);
-                sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+                sub_l1(&mut self.sides[1][..l1], weights.ft_row(bc));
             }
         } else if mv.is_capture()
             && let Some((_, cap_piece)) = prev.piece_on(to)
         {
             if !refresh_w {
                 let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, to);
-                sub_l1(&mut self.sides[0], &weights.ft_weights[wc].vals);
+                sub_l1(&mut self.sides[0][..l1], weights.ft_row(wc));
             }
             if !refresh_b {
                 let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, to);
-                sub_l1(&mut self.sides[1], &weights.ft_weights[bc].vals);
+                sub_l1(&mut self.sides[1][..l1], weights.ft_row(bc));
             }
         }
 
@@ -360,18 +367,18 @@ impl Accumulator {
                 let wr_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_from);
                 let wr_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
                 sub_add_l1(
-                    &mut self.sides[0],
-                    &weights.ft_weights[wr_sub].vals,
-                    &weights.ft_weights[wr_add].vals,
+                    &mut self.sides[0][..l1],
+                    weights.ft_row(wr_sub),
+                    weights.ft_row(wr_add),
                 );
             }
             if !refresh_b {
                 let br_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_from);
                 let br_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
                 sub_add_l1(
-                    &mut self.sides[1],
-                    &weights.ft_weights[br_sub].vals,
-                    &weights.ft_weights[br_add].vals,
+                    &mut self.sides[1][..l1],
+                    weights.ft_row(br_sub),
+                    weights.ft_row(br_add),
                 );
             }
         }
@@ -402,11 +409,11 @@ impl Accumulator {
                         let sq = Square(removed.trailing_zeros() as u8);
                         if !refresh_w {
                             let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                            sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
                         }
                         if !refresh_b {
                             let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                            sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
                         }
                         removed &= removed - 1;
                     }
@@ -415,11 +422,11 @@ impl Accumulator {
                         let sq = Square(added.trailing_zeros() as u8);
                         if !refresh_w {
                             let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                            add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
                         }
                         if !refresh_b {
                             let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                            add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
                         }
                         added &= added - 1;
                     }
@@ -438,11 +445,11 @@ impl Accumulator {
                         let sq = Square(removed.trailing_zeros() as u8);
                         if !refresh_w {
                             let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                            sub_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
                         }
                         if !refresh_b {
                             let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                            sub_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
                         }
                         removed &= removed - 1;
                     }
@@ -451,11 +458,11 @@ impl Accumulator {
                         let sq = Square(added.trailing_zeros() as u8);
                         if !refresh_w {
                             let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                            add_l1(&mut self.sides[0], &weights.ft_weights[wf].vals);
+                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
                         }
                         if !refresh_b {
                             let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                            add_l1(&mut self.sides[1], &weights.ft_weights[bf].vals);
+                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
                         }
                         added &= added - 1;
                     }
@@ -472,16 +479,61 @@ impl NnueWeights {
     }
 
     #[inline]
+    pub const fn out_width(&self) -> usize {
+        if self.pairwise {
+            self.l1_size / 2
+        } else {
+            self.l1_size
+        }
+    }
+
+    #[inline]
+    pub fn ft_row(&self, feature: usize) -> &[i16] {
+        let start = feature * self.l1_size;
+        &self.ft_weights[start..start + self.l1_size]
+    }
+
+    #[inline]
+    pub fn ft_row_mut(&mut self, feature: usize) -> &mut [i16] {
+        let start = feature * self.l1_size;
+        &mut self.ft_weights[start..start + self.l1_size]
+    }
+
+    #[inline]
+    pub fn out_slice(&self, bucket: usize, side: usize) -> &[i8] {
+        let w = self.out_width();
+        let start = (bucket * 2 + side) * w;
+        &self.out_weights[start..start + w]
+    }
+
+    #[inline]
+    pub fn out_slice_mut(&mut self, bucket: usize, side: usize) -> &mut [i8] {
+        let w = self.out_width();
+        let start = (bucket * 2 + side) * w;
+        &mut self.out_weights[start..start + w]
+    }
+
+    #[inline]
     pub fn evaluate_bucket(&self, acc: &Accumulator, stm: Color, piece_count: u32) -> i32 {
         let bucket = output_bucket(piece_count);
         let stm_idx = stm.index();
         let ntm_idx = stm.flip().index();
-        let sum = screlu_dot_dispatch(
-            &acc.sides[stm_idx],
-            &self.out_weights[bucket].vals[0],
-            &acc.sides[ntm_idx],
-            &self.out_weights[bucket].vals[1],
-        );
+        let l1 = self.l1_size;
+        let sum = if self.pairwise {
+            pairwise_screlu_dot_dispatch(
+                &acc.sides[stm_idx][..l1],
+                self.out_slice(bucket, 0),
+                &acc.sides[ntm_idx][..l1],
+                self.out_slice(bucket, 1),
+            )
+        } else {
+            screlu_dot_dispatch(
+                &acc.sides[stm_idx][..l1],
+                self.out_slice(bucket, 0),
+                &acc.sides[ntm_idx][..l1],
+                self.out_slice(bucket, 1),
+            )
+        };
         scale_eval_i64(sum, self.out_biases[bucket])
     }
 
@@ -501,10 +553,12 @@ impl NnueWeights {
     /// use thresholded SCReLU neurons.
     pub fn bootstrap() -> Self {
         let mut weights = NnueWeights {
+            l1_size: L1_SIZE,
             king_buckets: 1,
-            ft_biases: AlignedL1::default(),
-            ft_weights: vec![AlignedL1::default(); NUM_FEATURES].into_boxed_slice(),
-            out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+            pairwise: false,
+            ft_biases: vec![0i16; L1_SIZE].into_boxed_slice(),
+            ft_weights: vec![0i16; NUM_FEATURES * L1_SIZE].into_boxed_slice(),
+            out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
         };
 
@@ -519,12 +573,12 @@ impl NnueWeights {
             let p = *idx;
             let n = *idx + 1;
             *idx += 2;
-            w.ft_biases.vals[p] = B0;
-            w.ft_biases.vals[n] = B0;
-            w.out_weights[0].vals[0][p] = out_stm;
-            w.out_weights[0].vals[0][n] = -out_stm;
-            w.out_weights[0].vals[1][p] = out_ntm;
-            w.out_weights[0].vals[1][n] = -out_ntm;
+            w.ft_biases[p] = B0;
+            w.ft_biases[n] = B0;
+            w.out_slice_mut(0, 0)[p] = out_stm;
+            w.out_slice_mut(0, 0)[n] = -out_stm;
+            w.out_slice_mut(0, 1)[p] = out_ntm;
+            w.out_slice_mut(0, 1)[n] = -out_ntm;
             (p, n)
         };
 
@@ -547,8 +601,8 @@ impl NnueWeights {
                 let val = if k < lo_count { lo } else { hi };
                 for sq_i in 0..64u8 {
                     let feat = half_ps_feature(Color::White, Color::White, piece, Square(sq_i));
-                    weights.ft_weights[feat].vals[p] += val;
-                    weights.ft_weights[feat].vals[n] -= val;
+                    weights.ft_row_mut(feat)[p] += val;
+                    weights.ft_row_mut(feat)[n] -= val;
                 }
             }
         }
@@ -577,8 +631,8 @@ impl NnueWeights {
                         0
                     };
                     let d = q + extra;
-                    weights.ft_weights[feat].vals[p] += d;
-                    weights.ft_weights[feat].vals[n] -= d;
+                    weights.ft_row_mut(feat)[p] += d;
+                    weights.ft_row_mut(feat)[n] -= d;
                 }
             }
         }
@@ -630,15 +684,15 @@ impl NnueWeights {
                         let oh = our_h + b_scale * our_h.signum();
                         let op = opp_h + b_scale * opp_h.signum();
 
-                        weights.ft_weights[base_our].vals[p] += oh;
-                        weights.ft_weights[base_our].vals[n] -= oh;
-                        weights.ft_weights[base_our + 1].vals[p] += our_d;
-                        weights.ft_weights[base_our + 1].vals[n] -= our_d;
+                        weights.ft_row_mut(base_our)[p] += oh;
+                        weights.ft_row_mut(base_our)[n] -= oh;
+                        weights.ft_row_mut(base_our + 1)[p] += our_d;
+                        weights.ft_row_mut(base_our + 1)[n] -= our_d;
 
-                        weights.ft_weights[base_opp].vals[p] += op;
-                        weights.ft_weights[base_opp].vals[n] -= op;
-                        weights.ft_weights[base_opp + 1].vals[p] += opp_d;
-                        weights.ft_weights[base_opp + 1].vals[n] -= opp_d;
+                        weights.ft_row_mut(base_opp)[p] += op;
+                        weights.ft_row_mut(base_opp)[n] -= op;
+                        weights.ft_row_mut(base_opp + 1)[p] += opp_d;
+                        weights.ft_row_mut(base_opp + 1)[n] -= opp_d;
                     }
                 }
             }
@@ -649,12 +703,12 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -100;
-            weights.out_weights[0].vals[0][idx] = 35;
-            weights.out_weights[0].vals[1][idx] = -35;
+            weights.ft_biases[idx] = -100;
+            weights.out_slice_mut(0, 0)[idx] = 35;
+            weights.out_slice_mut(0, 1)[idx] = -35;
             for sq_i in 0..64u8 {
                 let feat = half_ps_feature(Color::White, Color::White, Piece::Bishop, Square(sq_i));
-                weights.ft_weights[feat].vals[idx] = 100;
+                weights.ft_row_mut(feat)[idx] = 100;
             }
         }
 
@@ -662,13 +716,13 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -40;
-            weights.out_weights[0].vals[0][idx] = 16;
-            weights.out_weights[0].vals[1][idx] = -16;
+            weights.ft_biases[idx] = -40;
+            weights.out_slice_mut(0, 0)[idx] = 16;
+            weights.out_slice_mut(0, 1)[idx] = -16;
             for file in 0..8u8 {
                 let sq = Square::new(file, 6);
                 let feat = half_ps_feature(Color::White, Color::White, Piece::Rook, sq);
-                weights.ft_weights[feat].vals[idx] = 90;
+                weights.ft_row_mut(feat)[idx] = 90;
             }
         }
 
@@ -676,12 +730,12 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -100;
-            weights.out_weights[0].vals[0][idx] = 32;
-            weights.out_weights[0].vals[1][idx] = -32;
+            weights.ft_biases[idx] = -100;
+            weights.out_slice_mut(0, 0)[idx] = 32;
+            weights.out_slice_mut(0, 1)[idx] = -32;
             for ksq in [Square::new(6, 0), Square::new(7, 0)] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
-                weights.ft_weights[f].vals[idx] = 100;
+                weights.ft_row_mut(f)[idx] = 100;
             }
             for psq in [
                 Square::new(5, 1),
@@ -690,7 +744,7 @@ impl NnueWeights {
                 Square::new(6, 2),
             ] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::Pawn, psq);
-                weights.ft_weights[f].vals[idx] = 34;
+                weights.ft_row_mut(f)[idx] = 34;
             }
         }
 
@@ -698,12 +752,12 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -100;
-            weights.out_weights[0].vals[0][idx] = 28;
-            weights.out_weights[0].vals[1][idx] = -28;
+            weights.ft_biases[idx] = -100;
+            weights.out_slice_mut(0, 0)[idx] = 28;
+            weights.out_slice_mut(0, 1)[idx] = -28;
             for ksq in [Square::new(0, 0), Square::new(1, 0), Square::new(2, 0)] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::King, ksq);
-                weights.ft_weights[f].vals[idx] = 100;
+                weights.ft_row_mut(f)[idx] = 100;
             }
             for psq in [
                 Square::new(0, 1),
@@ -712,7 +766,7 @@ impl NnueWeights {
                 Square::new(1, 2),
             ] {
                 let f = half_ps_feature(Color::White, Color::White, Piece::Pawn, psq);
-                weights.ft_weights[f].vals[idx] = 34;
+                weights.ft_row_mut(f)[idx] = 34;
             }
         }
 
@@ -721,9 +775,9 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -65;
-            weights.out_weights[0].vals[0][idx] = 52;
-            weights.out_weights[0].vals[1][idx] = -36;
+            weights.ft_biases[idx] = -65;
+            weights.out_slice_mut(0, 0)[idx] = 52;
+            weights.out_slice_mut(0, 1)[idx] = -36;
             for pi in 1..6 {
                 let add = match pi {
                     4 => 85,
@@ -732,8 +786,8 @@ impl NnueWeights {
                 };
                 for bucket in 0..THREAT_SQ_BUCKETS {
                     let base = HALF_PS_FEATURES + (6 + pi) * (THREAT_SQ_BUCKETS * 2) + bucket * 2;
-                    weights.ft_weights[base].vals[idx] = add;
-                    weights.ft_weights[base + 1].vals[idx] = add / 2;
+                    weights.ft_row_mut(base)[idx] = add;
+                    weights.ft_row_mut(base + 1)[idx] = add / 2;
                 }
             }
         }
@@ -742,9 +796,9 @@ impl NnueWeights {
         {
             let idx = next_neuron;
             next_neuron += 1;
-            weights.ft_biases.vals[idx] = -50;
-            weights.out_weights[0].vals[0][idx] = 24;
-            weights.out_weights[0].vals[1][idx] = -24;
+            weights.ft_biases[idx] = -50;
+            weights.out_slice_mut(0, 0)[idx] = 24;
+            weights.out_slice_mut(0, 1)[idx] = -24;
             for rank in 4..7u8 {
                 let w = match rank {
                     4 => 40,
@@ -758,7 +812,7 @@ impl NnueWeights {
                         Piece::Pawn,
                         Square::new(file, rank),
                     );
-                    weights.ft_weights[f].vals[idx] = w;
+                    weights.ft_row_mut(f)[idx] = w;
                 }
             }
         }
@@ -767,9 +821,10 @@ impl NnueWeights {
 
         // Tempo bonus: ~12 cp for side to move (out_bias scaled by QA * QB = 16320; 1 cp ~ 40.8).
         weights.out_biases[0] = 490;
-        let b0 = weights.out_weights[0];
+        let b_stride = 2 * L1_SIZE;
+        let b0 = weights.out_weights[..b_stride].to_vec();
         for b in 1..OUTPUT_BUCKETS {
-            weights.out_weights[b] = b0;
+            weights.out_weights[b * b_stride..(b + 1) * b_stride].copy_from_slice(&b0);
             weights.out_biases[b] = weights.out_biases[0];
         }
         weights
@@ -793,7 +848,10 @@ fn scale_eval_i64(sum: i64, out_bias: i32) -> i32 {
 
 /// Exact scalar integer reference evaluation (never uses SIMD).
 pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
-    let mut sides = [weights.ft_biases.vals; 2];
+    let l1 = weights.l1_size;
+    let mut sides = [vec![0i16; l1], vec![0i16; l1]];
+    sides[0].copy_from_slice(&weights.ft_biases[..l1]);
+    sides[1].copy_from_slice(&weights.ft_biases[..l1]);
     let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
     let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
     let threat_base = weights.threat_offset();
@@ -808,8 +866,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
                 let sq = Square(bb.trailing_zeros() as u8);
                 let wf = half_k_ps_feature(Color::White, w_kb, w_mir, c, piece, sq);
                 let bf = half_k_ps_feature(Color::Black, b_kb, b_mir, c, piece, sq);
-                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
-                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                add_l1_scalar(&mut sides[1], weights.ft_row(bf));
                 bb &= bb - 1;
             }
             let mut hanging = cp_bb & opp_atk & !own_atk;
@@ -817,8 +875,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
                 let sq = Square(hanging.trailing_zeros() as u8);
                 let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
                 let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
-                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                add_l1_scalar(&mut sides[1], weights.ft_row(bf));
                 hanging &= hanging - 1;
             }
             let mut defended = cp_bb & opp_atk & own_atk;
@@ -826,8 +884,8 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
                 let sq = Square(defended.trailing_zeros() as u8);
                 let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
                 let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                add_l1_scalar(&mut sides[0], &weights.ft_weights[wf].vals);
-                add_l1_scalar(&mut sides[1], &weights.ft_weights[bf].vals);
+                add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                add_l1_scalar(&mut sides[1], weights.ft_row(bf));
                 defended &= defended - 1;
             }
         }
@@ -835,23 +893,33 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
     let bucket = output_bucket(pos.occupancy().count_ones());
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
-    let sum = screlu_dot_scalar(
-        &sides[stm_i],
-        &weights.out_weights[bucket].vals[0],
-        &sides[ntm_i],
-        &weights.out_weights[bucket].vals[1],
-    );
+    let sum = if weights.pairwise {
+        pairwise_screlu_dot_scalar(
+            &sides[stm_i],
+            weights.out_slice(bucket, 0),
+            &sides[ntm_i],
+            weights.out_slice(bucket, 1),
+        )
+    } else {
+        screlu_dot_scalar(
+            &sides[stm_i],
+            weights.out_slice(bucket, 0),
+            &sides[ntm_i],
+            weights.out_slice(bucket, 1),
+        )
+    };
     scale_eval_i64(sum, weights.out_biases[bucket])
 }
 
 /// Naive FP32 reference oracle for SIMD/quantization parity tests.
 pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
-    let mut sides = [[0.0f32; L1_SIZE]; 2];
+    let l1 = weights.l1_size;
+    let mut sides = [vec![0.0f32; l1], vec![0.0f32; l1]];
     let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
     let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
     let threat_base = weights.threat_offset();
-    for i in 0..L1_SIZE {
-        let b = weights.ft_biases.vals[i] as f32;
+    for i in 0..l1 {
+        let b = weights.ft_biases[i] as f32;
         sides[0][i] = b;
         sides[1][i] = b;
     }
@@ -866,9 +934,11 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
                 let sq = Square(bb.trailing_zeros() as u8);
                 let wf = half_k_ps_feature(Color::White, w_kb, w_mir, c, piece, sq);
                 let bf = half_k_ps_feature(Color::Black, b_kb, b_mir, c, piece, sq);
-                for i in 0..L1_SIZE {
-                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
-                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                let wr = weights.ft_row(wf);
+                let br = weights.ft_row(bf);
+                for i in 0..l1 {
+                    sides[0][i] += wr[i] as f32;
+                    sides[1][i] += br[i] as f32;
                 }
                 bb &= bb - 1;
             }
@@ -877,9 +947,11 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
                 let sq = Square(hanging.trailing_zeros() as u8);
                 let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
                 let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                for i in 0..L1_SIZE {
-                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
-                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                let wr = weights.ft_row(wf);
+                let br = weights.ft_row(bf);
+                for i in 0..l1 {
+                    sides[0][i] += wr[i] as f32;
+                    sides[1][i] += br[i] as f32;
                 }
                 hanging &= hanging - 1;
             }
@@ -888,9 +960,11 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
                 let sq = Square(defended.trailing_zeros() as u8);
                 let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
                 let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                for i in 0..L1_SIZE {
-                    sides[0][i] += weights.ft_weights[wf].vals[i] as f32;
-                    sides[1][i] += weights.ft_weights[bf].vals[i] as f32;
+                let wr = weights.ft_row(wf);
+                let br = weights.ft_row(bf);
+                for i in 0..l1 {
+                    sides[0][i] += wr[i] as f32;
+                    sides[1][i] += br[i] as f32;
                 }
                 defended &= defended - 1;
             }
@@ -902,47 +976,67 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     let ntm_i = pos.side.flip().index();
     let inv_qa = 1.0f32 / (QA as f32);
     let inv_qb = 1.0f32 / (QB as f32);
+    let ws = weights.out_slice(bucket, 0);
+    let wn = weights.out_slice(bucket, 1);
     let mut sum = 0.0f32;
-    for i in 0..L1_SIZE {
-        let a_stm = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
-        let a_ntm = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
-        sum += a_stm * a_stm * (weights.out_weights[bucket].vals[0][i] as f32 * inv_qb);
-        sum += a_ntm * a_ntm * (weights.out_weights[bucket].vals[1][i] as f32 * inv_qb);
+    if weights.pairwise {
+        let half = l1 / 2;
+        for i in 0..half {
+            let s0 = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
+            let s1 = (sides[stm_i][i + half] * inv_qa).clamp(0.0, 1.0);
+            let n0 = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
+            let n1 = (sides[ntm_i][i + half] * inv_qa).clamp(0.0, 1.0);
+            sum += s0 * s1 * (ws[i] as f32 * inv_qb);
+            sum += n0 * n1 * (wn[i] as f32 * inv_qb);
+        }
+    } else {
+        for i in 0..l1 {
+            let a_stm = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
+            let a_ntm = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
+            sum += a_stm * a_stm * (ws[i] as f32 * inv_qb);
+            sum += a_ntm * a_ntm * (wn[i] as f32 * inv_qb);
+        }
     }
     let bias = (weights.out_biases[bucket] as f32) / ((QA * QB) as f32);
     (sum + bias) * (EVAL_SCALE as f32)
 }
 
 #[inline]
-fn add_l1_scalar(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
-    for i in 0..L1_SIZE {
+fn add_l1_scalar(dst: &mut [i16], src: &[i16]) {
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    for i in 0..n {
         dst[i] = dst[i].wrapping_add(src[i]);
     }
 }
 
 #[inline]
-fn sub_l1_scalar(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
-    for i in 0..L1_SIZE {
+fn sub_l1_scalar(dst: &mut [i16], src: &[i16]) {
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    for i in 0..n {
         dst[i] = dst[i].wrapping_sub(src[i]);
     }
 }
 
 #[inline]
-fn sub_add_l1_scalar(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
-    for i in 0..L1_SIZE {
+fn sub_add_l1_scalar(dst: &mut [i16], sub: &[i16], add: &[i16]) {
+    let n = dst.len();
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    for i in 0..n {
         dst[i] = dst[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
     }
 }
 
 #[inline]
-fn screlu_dot_scalar(
-    stm: &[i16; L1_SIZE],
-    w_stm: &[i8; L1_SIZE],
-    ntm: &[i16; L1_SIZE],
-    w_ntm: &[i8; L1_SIZE],
-) -> i64 {
+fn screlu_dot_scalar(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
+    let n = stm.len();
+    debug_assert_eq!(w_stm.len(), n);
+    debug_assert_eq!(ntm.len(), n);
+    debug_assert_eq!(w_ntm.len(), n);
     let mut sum = 0i64;
-    for i in 0..L1_SIZE {
+    for i in 0..n {
         let vs = (stm[i] as i32).clamp(0, QA);
         let vn = (ntm[i] as i32).clamp(0, QA);
         sum += (vs * vs * (w_stm[i] as i32)) as i64;
@@ -952,7 +1046,26 @@ fn screlu_dot_scalar(
 }
 
 #[inline]
-fn add_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+fn pairwise_screlu_dot_scalar(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
+    let half = stm.len() / 2;
+    debug_assert_eq!(stm.len(), half * 2);
+    debug_assert_eq!(ntm.len(), half * 2);
+    debug_assert_eq!(w_stm.len(), half);
+    debug_assert_eq!(w_ntm.len(), half);
+    let mut sum = 0i64;
+    for i in 0..half {
+        let s0 = (stm[i] as i32).clamp(0, QA);
+        let s1 = (stm[i + half] as i32).clamp(0, QA);
+        let n0 = (ntm[i] as i32).clamp(0, QA);
+        let n1 = (ntm[i + half] as i32).clamp(0, QA);
+        sum += (s0 * s1 * (w_stm[i] as i32)) as i64;
+        sum += (n0 * n1 * (w_ntm[i] as i32)) as i64;
+    }
+    sum
+}
+
+#[inline]
+fn add_l1(dst: &mut [i16], src: &[i16]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -976,7 +1089,7 @@ fn add_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 }
 
 #[inline]
-fn sub_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+fn sub_l1(dst: &mut [i16], src: &[i16]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -1000,7 +1113,7 @@ fn sub_l1(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 }
 
 #[inline]
-fn sub_add_l1(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+fn sub_add_l1(dst: &mut [i16], sub: &[i16], add: &[i16]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -1024,12 +1137,7 @@ fn sub_add_l1(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZ
 }
 
 #[inline]
-fn screlu_dot_dispatch(
-    stm: &[i16; L1_SIZE],
-    w_stm: &[i8; L1_SIZE],
-    ntm: &[i16; L1_SIZE],
-    w_ntm: &[i8; L1_SIZE],
-) -> i64 {
+fn screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
@@ -1046,16 +1154,37 @@ fn screlu_dot_dispatch(
     screlu_dot_scalar(stm, w_stm, ntm, w_ntm)
 }
 
+#[inline]
+fn pairwise_screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            return unsafe { pairwise_screlu_dot_avx512(stm, w_stm, ntm, w_ntm) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support.
+            return unsafe { pairwise_screlu_dot_avx2(stm, w_stm, ntm, w_ntm) };
+        }
+    }
+    pairwise_screlu_dot_scalar(stm, w_stm, ntm, w_ntm)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn add_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+unsafe fn add_l1_avx2(dst: &mut [i16], src: &[i16]) {
     use std::arch::x86_64::{_mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256};
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(n % 16, 0);
     let d_ptr = dst.as_mut_ptr();
     let s_ptr = src.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst and src.
+    // SAFETY: n is a multiple of 16 and both slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let a = _mm256_loadu_si256(d_ptr.add(i).cast());
             let b = _mm256_loadu_si256(s_ptr.add(i).cast());
             _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_add_epi16(a, b));
@@ -1066,14 +1195,17 @@ unsafe fn add_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sub_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+unsafe fn sub_l1_avx2(dst: &mut [i16], src: &[i16]) {
     use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16};
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(n % 16, 0);
     let d_ptr = dst.as_mut_ptr();
     let s_ptr = src.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst and src.
+    // SAFETY: n is a multiple of 16 and both slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let a = _mm256_loadu_si256(d_ptr.add(i).cast());
             let b = _mm256_loadu_si256(s_ptr.add(i).cast());
             _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_sub_epi16(a, b));
@@ -1084,17 +1216,21 @@ unsafe fn sub_l1_avx2(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sub_add_l1_avx2(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+unsafe fn sub_add_l1_avx2(dst: &mut [i16], sub: &[i16], add: &[i16]) {
     use std::arch::x86_64::{
         _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
     };
+    let n = dst.len();
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 16, 0);
     let d_ptr = dst.as_mut_ptr();
     let sub_ptr = sub.as_ptr();
     let add_ptr = add.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 16; all offsets i..i+16 stay within dst, sub, add.
+    // SAFETY: n is a multiple of 16 and all three slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let cur = _mm256_loadu_si256(d_ptr.add(i).cast());
             let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
             let a = _mm256_loadu_si256(add_ptr.add(i).cast());
@@ -1107,22 +1243,21 @@ unsafe fn sub_add_l1_avx2(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn screlu_dot_avx2(
-    stm: &[i16; L1_SIZE],
-    w_stm: &[i8; L1_SIZE],
-    ntm: &[i16; L1_SIZE],
-    w_ntm: &[i8; L1_SIZE],
-) -> i64 {
+unsafe fn screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     use std::arch::x86_64::{
         _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
         _mm256_madd_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16,
         _mm256_set1_epi16, _mm256_setzero_si256, _mm256_storeu_si256,
     };
 
+    let n = stm.len();
+    debug_assert_eq!(n % 16, 0);
+    debug_assert_eq!(w_stm.len(), n);
+    debug_assert_eq!(ntm.len(), n);
+    debug_assert_eq!(w_ntm.len(), n);
     let mut lanes_stm = [0i32; 8];
     let mut lanes_ntm = [0i32; 8];
-    // SAFETY: L1_SIZE (512) is a multiple of 16; pointer offsets i..i+16 stay within each array.
-    // Max |v * w| <= 255 * 127 = 32385 < i16::MAX, and 32 madd iterations per lane fit in i32.
+    // SAFETY: n is a multiple of 16 and all slices have length n; max lane sum fits in i32.
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa_vec = _mm256_set1_epi16(QA as i16);
@@ -1135,7 +1270,7 @@ unsafe fn screlu_dot_avx2(
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < L1_SIZE {
+        while i < n {
             let s_raw = _mm256_loadu_si256(stm_ptr.add(i).cast());
             let s_v = _mm256_min_epi16(_mm256_max_epi16(s_raw, zero), qa_vec);
             let s_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
@@ -1163,15 +1298,77 @@ unsafe fn screlu_dot_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pairwise_screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    let half = stm.len() / 2;
+    debug_assert_eq!(stm.len(), half * 2);
+    debug_assert_eq!(ntm.len(), half * 2);
+    debug_assert_eq!(w_stm.len(), half);
+    debug_assert_eq!(w_ntm.len(), half);
+    debug_assert_eq!(half % 16, 0);
+    let mut lanes_stm = [0i32; 8];
+    let mut lanes_ntm = [0i32; 8];
+    // SAFETY: half is a multiple of 16; max |(v0*w)*v1| * 2 * (half/16) <= 792M < i32::MAX for L1<=1536.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa_vec = _mm256_set1_epi16(QA as i16);
+        let mut acc_stm = _mm256_setzero_si256();
+        let mut acc_ntm = _mm256_setzero_si256();
+
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ws_ptr = w_stm.as_ptr();
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let wn_ptr = w_ntm.as_ptr();
+
+        let mut i = 0usize;
+        while i < half {
+            let s0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i).cast()), zero), qa_vec);
+            let s1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i).cast()), zero), qa_vec);
+            let sw = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
+            let svw = _mm256_mullo_epi16(s0, sw);
+            acc_stm = _mm256_add_epi32(acc_stm, _mm256_madd_epi16(svw, s1));
+
+            let n0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i).cast()), zero), qa_vec);
+            let nw = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
+            let nvw = _mm256_mullo_epi16(n0, nw);
+            acc_ntm = _mm256_add_epi32(acc_ntm, _mm256_madd_epi16(nvw, n1));
+
+            i += 16;
+        }
+
+        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), acc_stm);
+        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+    }
+
+    let mut total = 0i64;
+    for k in 0..8 {
+        total += lanes_stm[k] as i64 + lanes_ntm[k] as i64;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn add_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+unsafe fn add_l1_avx512(dst: &mut [i16], src: &[i16]) {
     use std::arch::x86_64::{_mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512};
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(n % 32, 0);
     let d_ptr = dst.as_mut_ptr();
     let s_ptr = src.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst and src.
+    // SAFETY: n is a multiple of 32 and both slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let a = _mm512_loadu_si512(d_ptr.add(i).cast());
             let b = _mm512_loadu_si512(s_ptr.add(i).cast());
             _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_add_epi16(a, b));
@@ -1182,14 +1379,17 @@ unsafe fn add_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
+unsafe fn sub_l1_avx512(dst: &mut [i16], src: &[i16]) {
     use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16};
+    let n = dst.len();
+    debug_assert_eq!(src.len(), n);
+    debug_assert_eq!(n % 32, 0);
     let d_ptr = dst.as_mut_ptr();
     let s_ptr = src.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst and src.
+    // SAFETY: n is a multiple of 32 and both slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let a = _mm512_loadu_si512(d_ptr.add(i).cast());
             let b = _mm512_loadu_si512(s_ptr.add(i).cast());
             _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_sub_epi16(a, b));
@@ -1200,17 +1400,21 @@ unsafe fn sub_l1_avx512(dst: &mut [i16; L1_SIZE], src: &[i16; L1_SIZE]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub_add_l1_avx512(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add: &[i16; L1_SIZE]) {
+unsafe fn sub_add_l1_avx512(dst: &mut [i16], sub: &[i16], add: &[i16]) {
     use std::arch::x86_64::{
         _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
     };
+    let n = dst.len();
+    debug_assert_eq!(sub.len(), n);
+    debug_assert_eq!(add.len(), n);
+    debug_assert_eq!(n % 32, 0);
     let d_ptr = dst.as_mut_ptr();
     let sub_ptr = sub.as_ptr();
     let add_ptr = add.as_ptr();
     let mut i = 0usize;
-    // SAFETY: L1_SIZE (512) is a multiple of 32; all offsets i..i+32 stay within dst, sub, add.
+    // SAFETY: n is a multiple of 32 and all three slices have length n.
     unsafe {
-        while i < L1_SIZE {
+        while i < n {
             let cur = _mm512_loadu_si512(d_ptr.add(i).cast());
             let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
             let a = _mm512_loadu_si512(add_ptr.add(i).cast());
@@ -1223,22 +1427,21 @@ unsafe fn sub_add_l1_avx512(dst: &mut [i16; L1_SIZE], sub: &[i16; L1_SIZE], add:
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn screlu_dot_avx512(
-    stm: &[i16; L1_SIZE],
-    w_stm: &[i8; L1_SIZE],
-    ntm: &[i16; L1_SIZE],
-    w_ntm: &[i8; L1_SIZE],
-) -> i64 {
+unsafe fn screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     use std::arch::x86_64::{
         _mm256_loadu_si256, _mm512_add_epi32, _mm512_cvtepi8_epi16, _mm512_loadu_si512,
         _mm512_madd_epi16, _mm512_max_epi16, _mm512_min_epi16, _mm512_mullo_epi16,
         _mm512_set1_epi16, _mm512_setzero_si512, _mm512_storeu_si512,
     };
 
+    let n = stm.len();
+    debug_assert_eq!(n % 32, 0);
+    debug_assert_eq!(w_stm.len(), n);
+    debug_assert_eq!(ntm.len(), n);
+    debug_assert_eq!(w_ntm.len(), n);
     let mut lanes_stm = [0i32; 16];
     let mut lanes_ntm = [0i32; 16];
-    // SAFETY: L1_SIZE (512) is a multiple of 32; pointer offsets i..i+32 stay within each array.
-    // Max |v * w| <= 255 * 127 = 32385 < i16::MAX, and 16 madd iterations per lane fit in i32.
+    // SAFETY: n is a multiple of 32 and all slices have length n; max lane sum fits in i32.
     unsafe {
         let zero = _mm512_setzero_si512();
         let qa_vec = _mm512_set1_epi16(QA as i16);
@@ -1251,7 +1454,7 @@ unsafe fn screlu_dot_avx512(
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < L1_SIZE {
+        while i < n {
             let s_raw = _mm512_loadu_si512(stm_ptr.add(i).cast());
             let s_v = _mm512_min_epi16(_mm512_max_epi16(s_raw, zero), qa_vec);
             let s_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
@@ -1263,6 +1466,65 @@ unsafe fn screlu_dot_avx512(
             let n_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
             let n_vw = _mm512_mullo_epi16(n_v, n_w);
             acc_ntm = _mm512_add_epi32(acc_ntm, _mm512_madd_epi16(n_vw, n_v));
+
+            i += 32;
+        }
+
+        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), acc_stm);
+        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+    }
+
+    let mut total = 0i64;
+    for k in 0..16 {
+        total += lanes_stm[k] as i64 + lanes_ntm[k] as i64;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn pairwise_screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_add_epi32, _mm512_cvtepi8_epi16, _mm512_loadu_si512,
+        _mm512_madd_epi16, _mm512_max_epi16, _mm512_min_epi16, _mm512_mullo_epi16,
+        _mm512_set1_epi16, _mm512_setzero_si512, _mm512_storeu_si512,
+    };
+
+    let half = stm.len() / 2;
+    debug_assert_eq!(stm.len(), half * 2);
+    debug_assert_eq!(ntm.len(), half * 2);
+    debug_assert_eq!(w_stm.len(), half);
+    debug_assert_eq!(w_ntm.len(), half);
+    debug_assert_eq!(half % 32, 0);
+    let mut lanes_stm = [0i32; 16];
+    let mut lanes_ntm = [0i32; 16];
+    // SAFETY: half is a multiple of 32; max lane sum <= 396M < i32::MAX for L1<=1536.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let qa_vec = _mm512_set1_epi16(QA as i16);
+        let mut acc_stm = _mm512_setzero_si512();
+        let mut acc_ntm = _mm512_setzero_si512();
+
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ws_ptr = w_stm.as_ptr();
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let wn_ptr = w_ntm.as_ptr();
+
+        let mut i = 0usize;
+        while i < half {
+            let s0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
+            let s1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
+            let sw = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
+            let svw = _mm512_mullo_epi16(s0, sw);
+            acc_stm = _mm512_add_epi32(acc_stm, _mm512_madd_epi16(svw, s1));
+
+            let n0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
+            let nw = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
+            let nvw = _mm512_mullo_epi16(n0, nw);
+            acc_ntm = _mm512_add_epi32(acc_ntm, _mm512_madd_epi16(nvw, n1));
 
             i += 32;
         }
@@ -1308,33 +1570,40 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
-    let is_v3 = weights.king_buckets == KING_BUCKETS;
-    let expected_len = if is_v3 { FILE_LEN_V3 } else { FILE_LEN_V2 };
-    let magic = if is_v3 { MAGIC_V3 } else { MAGIC_V2 };
-    let num_features = if is_v3 { NUM_FEATURES_V3 } else { NUM_FEATURES };
+    let l1 = weights.l1_size;
+    let is_v4 = weights.pairwise;
+    let is_v3 = !is_v4 && weights.king_buckets == KING_BUCKETS;
+    let magic = if is_v4 {
+        MAGIC_V4
+    } else if is_v3 {
+        MAGIC_V3
+    } else {
+        MAGIC_V2
+    };
+    let num_features = if is_v4 || is_v3 {
+        NUM_FEATURES_V3
+    } else {
+        NUM_FEATURES
+    };
+    let out_w_bytes = OUTPUT_BUCKETS * 2 * weights.out_width();
+    let expected_len = HEADER_LEN + l1 * 2 + num_features * l1 * 2 + out_w_bytes + OUTPUT_BUCKETS * 4 + 4;
     let mut buf = Vec::with_capacity(expected_len);
     buf.extend_from_slice(magic);
     buf.extend_from_slice(&(num_features as u32).to_le_bytes());
-    buf.extend_from_slice(&(L1_SIZE as u32).to_le_bytes());
+    buf.extend_from_slice(&(l1 as u32).to_le_bytes());
     buf.extend_from_slice(&(QA as u16).to_le_bytes());
     buf.extend_from_slice(&(QB as u16).to_le_bytes());
     buf.extend_from_slice(&(EVAL_SCALE as u16).to_le_bytes());
     buf.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
 
-    for &v in &weights.ft_biases.vals {
+    for &v in weights.ft_biases.iter() {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    for row in weights.ft_weights.iter() {
-        for &v in &row.vals {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
+    for &v in weights.ft_weights.iter() {
+        buf.extend_from_slice(&v.to_le_bytes());
     }
-    for bucket in weights.out_weights.iter() {
-        for side in &bucket.vals {
-            for &v in side {
-                buf.push(v as u8);
-            }
-        }
+    for &v in weights.out_weights.iter() {
+        buf.push(v as u8);
     }
     for &b in &weights.out_biases {
         buf.extend_from_slice(&b.to_le_bytes());
@@ -1360,17 +1629,52 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let (format_ver, expected_len, expected_features, king_buckets) = if &buf[0..8] == MAGIC_V3 {
-        (3u8, FILE_LEN_V3, NUM_FEATURES_V3, KING_BUCKETS)
+    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V4 {
+        (4u8, NUM_FEATURES_V3, KING_BUCKETS, true)
+    } else if &buf[0..8] == MAGIC_V3 {
+        (3u8, NUM_FEATURES_V3, KING_BUCKETS, false)
     } else if &buf[0..8] == MAGIC_V2 {
-        (2u8, FILE_LEN_V2, NUM_FEATURES, 1usize)
+        (2u8, NUM_FEATURES, 1usize, false)
     } else if &buf[0..8] == MAGIC {
-        (1u8, FILE_LEN, NUM_FEATURES, 1usize)
+        (1u8, NUM_FEATURES, 1usize, false)
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid .fnnue magic header",
         ));
+    };
+
+    let num_features = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    let l1_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    let qa = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as i32;
+    let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
+    let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
+    let file_buckets = u16::from_le_bytes(buf[22..24].try_into().unwrap()) as usize;
+
+    let valid_l1 = if format_ver == 4 {
+        (64..=L1_MAX).contains(&l1_size) && l1_size.is_multiple_of(64)
+    } else {
+        l1_size == L1_SIZE
+    };
+    if num_features != expected_features
+        || !valid_l1
+        || qa != QA
+        || qb != QB
+        || scale != EVAL_SCALE
+        || (format_ver >= 2 && file_buckets != OUTPUT_BUCKETS)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incompatible .fnnue architecture or quantization parameters",
+        ));
+    }
+
+    let out_width = if pairwise { l1_size / 2 } else { l1_size };
+    let expected_len = match format_ver {
+        1 => FILE_LEN,
+        2 => FILE_LEN_V2,
+        3 => FILE_LEN_V3,
+        _ => HEADER_LEN + l1_size * 2 + expected_features * l1_size * 2 + OUTPUT_BUCKETS * (2 * out_width + 4) + 4,
     };
 
     if buf.len() != expected_len {
@@ -1391,68 +1695,44 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let num_features = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-    let l1_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
-    let qa = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as i32;
-    let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
-    let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
-    let file_buckets = u16::from_le_bytes(buf[22..24].try_into().unwrap()) as usize;
-    if num_features != expected_features
-        || l1_size != L1_SIZE
-        || qa != QA
-        || qb != QB
-        || scale != EVAL_SCALE
-        || (format_ver >= 2 && file_buckets != OUTPUT_BUCKETS)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incompatible .fnnue architecture or quantization parameters",
-        ));
-    }
-
     let mut weights = NnueWeights {
+        l1_size,
         king_buckets,
-        ft_biases: AlignedL1::default(),
-        ft_weights: vec![AlignedL1::default(); expected_features].into_boxed_slice(),
-        out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+        pairwise,
+        ft_biases: vec![0i16; l1_size].into_boxed_slice(),
+        ft_weights: vec![0i16; expected_features * l1_size].into_boxed_slice(),
+        out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_width].into_boxed_slice(),
         out_biases: [0; OUTPUT_BUCKETS],
     };
 
     let mut off = HEADER_LEN;
-    for v in &mut weights.ft_biases.vals {
+    for v in weights.ft_biases.iter_mut() {
         *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
         off += 2;
     }
-    for row in weights.ft_weights.iter_mut() {
-        for v in &mut row.vals {
-            *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
-            off += 2;
-        }
+    for v in weights.ft_weights.iter_mut() {
+        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+        off += 2;
     }
     if format_ver >= 2 {
-        for bucket in weights.out_weights.iter_mut() {
-            for side in &mut bucket.vals {
-                for v in side.iter_mut() {
-                    *v = buf[off] as i8;
-                    off += 1;
-                }
-            }
+        for v in weights.out_weights.iter_mut() {
+            *v = buf[off] as i8;
+            off += 1;
         }
         for b in &mut weights.out_biases {
             *b = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
             off += 4;
         }
     } else {
-        for side in &mut weights.out_weights[0].vals {
-            for v in side.iter_mut() {
-                *v = buf[off] as i8;
-                off += 1;
-            }
+        let b_stride = 2 * out_width;
+        for v in &mut weights.out_weights[..b_stride] {
+            *v = buf[off] as i8;
+            off += 1;
         }
         let bias0 = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-        let b0 = weights.out_weights[0];
+        let b0 = weights.out_weights[..b_stride].to_vec();
         for b in 0..OUTPUT_BUCKETS {
-            weights.out_weights[b] = b0;
+            weights.out_weights[b * b_stride..(b + 1) * b_stride].copy_from_slice(&b0);
             weights.out_biases[b] = bias0;
         }
     }
@@ -1540,23 +1820,26 @@ mod v3_tests {
     #[test]
     fn fnnue_v3_incremental_matches_refresh_and_scalar_across_king_buckets() {
         let mut weights = NnueWeights {
+            l1_size: L1_SIZE,
             king_buckets: KING_BUCKETS,
-            ft_biases: AlignedL1::default(),
-            ft_weights: vec![AlignedL1::default(); NUM_FEATURES_V3].into_boxed_slice(),
-            out_weights: Box::new([AlignedOutWeights::default(); OUTPUT_BUCKETS]),
+            pairwise: false,
+            ft_biases: vec![0i16; L1_SIZE].into_boxed_slice(),
+            ft_weights: vec![0i16; NUM_FEATURES_V3 * L1_SIZE].into_boxed_slice(),
+            out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
         };
-        for (i, v) in weights.ft_biases.vals.iter_mut().enumerate() {
+        for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 7) % 61) as i16 - 30;
         }
-        for (f, row) in weights.ft_weights.iter_mut().enumerate() {
-            for (k, v) in row.vals.iter_mut().enumerate() {
+        for f in 0..NUM_FEATURES_V3 {
+            let row = weights.ft_row_mut(f);
+            for (k, v) in row.iter_mut().enumerate() {
                 *v = (((f * 13 + k * 5) % 41) as i16) - 20;
             }
         }
-        for (b, bucket) in weights.out_weights.iter_mut().enumerate() {
-            for (s, side) in bucket.vals.iter_mut().enumerate() {
-                for (k, v) in side.iter_mut().enumerate() {
+        for b in 0..OUTPUT_BUCKETS {
+            for s in 0..2 {
+                for (k, v) in weights.out_slice_mut(b, s).iter_mut().enumerate() {
                     *v = (((b * 17 + s * 11 + k * 3) % 31) as i8) - 15;
                 }
             }
@@ -1582,7 +1865,18 @@ mod v3_tests {
                 inc_acc.update_for_move(&pos, mv, &next, &weights);
                 let mut ref_acc = Accumulator::default();
                 ref_acc.refresh(&next, &weights);
-                assert_eq!(inc_acc, ref_acc, "V3 incremental mismatch on {fen} move {}", mv.to_uci());
+                assert_eq!(
+                    &inc_acc.sides[0][..L1_SIZE],
+                    &ref_acc.sides[0][..L1_SIZE],
+                    "V3 white incremental mismatch on {fen} move {}",
+                    mv.to_uci()
+                );
+                assert_eq!(
+                    &inc_acc.sides[1][..L1_SIZE],
+                    &ref_acc.sides[1][..L1_SIZE],
+                    "V3 black incremental mismatch on {fen} move {}",
+                    mv.to_uci()
+                );
                 let simd_eval = weights.evaluate_bucket(&inc_acc, next.side, next.occupancy().count_ones());
                 let scalar_eval = eval_scalar_i32(&next, &weights);
                 assert_eq!(simd_eval, scalar_eval);
@@ -1594,6 +1888,67 @@ mod v3_tests {
         let loaded = load_nnue_file(&tmp).expect("load V3");
         std::fs::remove_file(&tmp).expect("remove V3 temp file");
         assert_eq!(loaded.king_buckets, KING_BUCKETS);
+        assert_eq!(loaded, weights);
+    }
+
+    #[test]
+    fn fnnue_v4_pairwise_1536_incremental_simd_and_roundtrip() {
+        let l1 = L1_MAX;
+        let out_w = l1 / 2;
+        let mut weights = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS,
+            pairwise: true,
+            ft_biases: vec![0i16; l1].into_boxed_slice(),
+            ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
+            out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
+            out_biases: [0; OUTPUT_BUCKETS],
+        };
+        for (i, v) in weights.ft_biases.iter_mut().enumerate() {
+            *v = ((i * 11) % 83) as i16 - 20;
+        }
+        for f in 0..NUM_FEATURES_V3 {
+            let row = weights.ft_row_mut(f);
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = (((f * 17 + k * 7) % 53) as i16) - 24;
+            }
+        }
+        for b in 0..OUTPUT_BUCKETS {
+            for s in 0..2 {
+                for (k, v) in weights.out_slice_mut(b, s).iter_mut().enumerate() {
+                    *v = (((b * 19 + s * 13 + k * 5) % 41) as i8) - 20;
+                }
+            }
+            weights.out_biases[b] = (b as i32) * 53 - 120;
+        }
+
+        let fen = "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8";
+        let pos = Position::from_fen(fen).expect("valid test FEN");
+        let mut base_acc = Accumulator::default();
+        base_acc.refresh(&pos, &weights);
+        let mut moves = MoveList::new();
+        pos.generate_legal_moves(&mut moves);
+        for &mv in moves.as_slice() {
+            let mut next = pos;
+            next.make_move(mv);
+            let mut inc_acc = base_acc;
+            inc_acc.update_for_move(&pos, mv, &next, &weights);
+            let mut ref_acc = Accumulator::default();
+            ref_acc.refresh(&next, &weights);
+            assert_eq!(inc_acc, ref_acc, "V4 incremental mismatch on {}", mv.to_uci());
+            let simd_eval = weights.evaluate_bucket(&inc_acc, next.side, next.occupancy().count_ones());
+            let scalar_eval = eval_scalar_i32(&next, &weights);
+            let f32_eval = eval_scalar_f32(&next, &weights);
+            assert_eq!(simd_eval, scalar_eval);
+            assert!((simd_eval as f32 - f32_eval).abs() <= 1.0);
+        }
+
+        let tmp = std::env::temp_dir().join("finn_test_v4_1536_roundtrip.fnnue");
+        write_nnue_file(&tmp, &weights).expect("write V4");
+        let loaded = load_nnue_file(&tmp).expect("load V4");
+        std::fs::remove_file(&tmp).expect("remove V4 temp file");
+        assert!(loaded.pairwise);
+        assert_eq!(loaded.l1_size, l1);
         assert_eq!(loaded, weights);
     }
 }

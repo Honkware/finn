@@ -298,3 +298,71 @@ def test_train_export_fnnue_v3_king_buckets_and_rust_load(tmp_path: Path) -> Non
     assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
 
 
+def test_train_and_export_fnnue_v4_pairwise_1536_uci(tmp_path: Path) -> None:
+    from train.train_nnue import (
+        KING_BUCKETS,
+        L1_MAX,
+        MAGIC_V4,
+        NUM_FEATURES_V3,
+        OUTPUT_BUCKETS,
+        ThreatNnue,
+    )
+
+    fens = [
+        STARTPOS_FEN,
+        "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+        "2kr3r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 b - - 2 9",
+        "4k3/8/8/8/3K4/8/4Q3/8 w - - 0 1",
+    ]
+    shard_path = tmp_path / "nnue_v4.jsonl"
+    rows = [
+        {"fen": fens[0], "wdl_target": 0.5, "weight": 1.0},
+        {"fen": fens[1], "wdl_target": 0.55, "weight": 1.0},
+        {"fen": fens[2], "wdl_target": 0.45, "weight": 1.0},
+        {"fen": fens[3], "wdl_target": 0.98, "weight": 1.5},
+    ]
+    shard_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    samples = load_jsonl_samples([shard_path], king_buckets=KING_BUCKETS)
+    cfg = NnueTrainConfig(steps=4, batch_size=4, lr=1e-2, seed=29, device="cpu")
+    model, losses = train_nnue(
+        samples,
+        cfg,
+        model=ThreatNnue(
+            l1_size=L1_MAX,
+            num_buckets=OUTPUT_BUCKETS,
+            king_buckets=KING_BUCKETS,
+            pairwise=True,
+        ),
+    )
+    assert losses[-1] < losses[0]
+
+    nnue_path = export_fnnue(model, tmp_path / "trained_v4_1536.fnnue")
+    raw = nnue_path.read_bytes()
+    magic, n_feat, l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:24])
+    assert (magic, n_feat, l1, qa, qb, scale, buckets) == (
+        MAGIC_V4,
+        NUM_FEATURES_V3,
+        L1_MAX,
+        QA,
+        QB,
+        EVAL_SCALE,
+        OUTPUT_BUCKETS,
+    )
+    assert struct.unpack("<I", raw[-4:])[0] == (zlib.crc32(raw[:-4]) & 0xFFFF_FFFF)
+
+    finn_bin = REPO_ROOT / "target" / "release" / "finn"
+    subprocess.run(["cargo", "build", "--release", "--bin", "finn"], cwd=str(REPO_ROOT), check=True)
+    proc = subprocess.run(
+        [str(finn_bin)],
+        input=f"uci\nsetoption name NnueFile value {nnue_path}\nisready\nposition startpos\ngo movetime 40\nquit\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"finn exited {proc.returncode}: {proc.stderr}"
+    assert "engine rebuild failed" not in (proc.stdout + proc.stderr).lower()
+    assert "readyok" in proc.stdout
+    assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
+
+
