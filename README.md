@@ -5,20 +5,22 @@ Finn is a hybrid CPU/GPU UCI chess engine written in Rust and CUDA C++17, pairin
 ## Limits and current status
 
 - Supported hosts are Linux x86_64 with NVIDIA CUDA 12.4-12.8. Windows, macOS, AMD ROCm, and Apple Silicon GPUs are unsupported.
-- All six Rust crates, custom FP16 WMMA / cuBLAS CUDA Graph kernels (`sm_80..sm_120`), 8-king-bucket Threat-NNUE (`FNNUE003`), and the PyTorch training pipeline (`train/`) are implemented and tested (`54` Rust release tests, `22` Python tests).
-- Verified single-GPU NVIDIA L4 (`sm_89`) CUDA throughput: `7.75 kn/s` raw (`5.6-7.15 kn/s` live hybrid search) for Medium 26M and `2.95 kn/s` raw for Frontier 119M (`1.000000` cosine parity vs CPU FP32 reference).
-- Training and `fastchess` scaling on open `Lc0 test80` V6, Lichess evaluations, Finn 8-ply self-play RL, and Phase 4 tactical disagreements are ongoing. See [docs/TCEC_QUESTIONNAIRE_v2.4.md](docs/TCEC_QUESTIONNAIRE_v2.4.md) for TCEC Season 31 details and provenance.
+- All six Rust crates, custom FP16 WMMA / 256B-aligned cuBLAS CUDA Graph kernels (`sm_80..sm_120`), lazy fused-SIMD `FNNUE004` (`L1=1536` Pairwise SCReLU, AVX2/AVX-512), Fathom Syzygy WDL/DTZ probing, and the PyTorch training pipeline (`train/`) are implemented and tested (`57` Rust release tests, `26` Python tests).
+- Verified single-GPU NVIDIA RTX PRO 6000 Blackwell (`sm_120`) CUDA throughput (`cuda_bench`, `1.000000` cosine parity vs CPU FP32 reference, `max_abs_err=5.982e-5`):
+  - **Frontier 119M** (20/36 eff. layers): `10.31 / 11.42 kn/s` (`B=64`), `11.49 / 12.76 kn/s` (`B=128`), `11.48 / 12.78 kn/s` (`B=512`).
+  - **Medium 26M** (10/18 eff. layers): `47.49 / 53.48 kn/s` (`B=64`), `63.82 / 72.01 kn/s` (`B=256`).
+- Training and `fastchess` scaling on open `Lc0 test80` V6, Lichess depth-20+ evaluations, Cross-Paradigm Transformer-to-NNUE co-distillation, Finn 8-ply self-play RL, and Phase 4 tactical disagreements are ongoing. See [docs/TCEC_QUESTIONNAIRE_v2.4.md](docs/TCEC_QUESTIONNAIRE_v2.4.md) for TCEC Season 30/31 details and provenance.
 
 ## Quickstart
 
 Requires Rust (edition 2024) and, for GPU execution, NVIDIA CUDA Toolkit 12.4-12.8 (`nvcc`, `cudart`, `cublasLt`).
 
 ```bash
-# Build release binary (auto-detects nvcc, runs uci/isready smoke check, writes ./finn)
+# Build release binary (auto-detects nvcc and Fathom Syzygy, runs uci/isready smoke check)
 ./scripts/update.sh
 
-# Force CUDA build and install to a custom path
-./scripts/update.sh --cuda /path/to/finn
+# Force CUDA + Syzygy build and install to a custom path
+FATHOM_DIR=/path/to/Fathom ./scripts/update.sh --cuda --syzygy /path/to/finn
 
 # CPU-only build and workspace test suite
 cargo build --release --bin finn
@@ -52,13 +54,13 @@ Finn is organized as a six-crate Cargo workspace plus training and weight toolin
 
 | Path | Role |
 |---|---|
-| `crates/finn-core` | Bitboard position state, magic sliding attacks, legal move generation, 112-plane / 1858-policy encoding, Syzygy tablebase interface |
-| `crates/finn-ab` | Threat-NNUE (`FNNUE001`/`002`/`003`) incremental evaluator, lockless TT, Lazy-SMP alpha-beta with singular extensions, countermoves, corrhist, SEE, QS |
-| `crates/finn-gpu` | `.finn` (`FINNWT01`) weight loader, CUDA C++17 FP16 WMMA / cuBLAS kernels (`smolgen_mha.cu`, `looped_block.cu`, `graph_runner.cu`) with graph buckets `32..512`, CPU mock backend |
+| `crates/finn-core` | Bitboard position state, magic sliding attacks, legal move generation, 112-plane / 1858-policy encoding, Fathom Syzygy WDL/DTZ probing |
+| `crates/finn-ab` | Lazy fused-SIMD Threat-NNUE (`FNNUE001`..`004`, `L1=1536` Pairwise SCReLU), lockless TT with static-eval reuse, Lazy-SMP alpha-beta with helper depth diversity, capture-hist LMR, singular extensions, pawn/non-pawn/continuation corrhist, interior Syzygy WDL |
+| `crates/finn-gpu` | `.finn` (`FINNWT01`) weight loader, CUDA C++17 FP16 WMMA / 256B-aligned cuBLAS kernels (`smolgen_mha.cu`, `looped_block.cu`, `graph_runner.cu`) with fused Gate+Up GEMM, FP16 Smolgen bias, float4 RMSNorm, and graph buckets `32..512`, CPU mock backend |
 | `crates/finn-mcgs` | Flat arena DAG storage (`GraphArena`), compact node/edge tables, GHI-safe transposition MCGS selection, MLH tie-breaker, and hard-clamped backup |
-| `crates/finn-hybrid` | Coordinator combining CPU tactical probes, root blunder verification, batch-gated Tier-2 refinement, and GPU MCGS tree search |
+| `crates/finn-hybrid` | Coordinator combining instant root Syzygy DTZ, Lazy-SMP CPU root/leaf tactical probes, root blunder verification, batch-gated Tier-2 refinement, and GPU MCGS tree search |
 | `crates/finn-uci` | `finn` binary implementing the UCI protocol, ply-to-move MLH clock control, and option dispatch |
-| `train/` | Looped Smolgen PyTorch trainer (`MuonAdamW`, dual-tier consistency, EMA, `--symmetric-stm`), `FNNUE003` trainer, parallel `lc0-v6` / Lichess ingest, 8-ply self-play RL, and Phase 4 disagreement co-training |
+| `train/` | Looped Smolgen PyTorch trainer (`MuonAdamW`, WSD schedule, progressive loop curriculum, Rho-1 hard mining, direct Tier-1+Tier-2 supervision, EMA, `--symmetric-stm`), `FNNUE004` trainer, Transformer-to-NNUE co-distillation (`codistill_nnue.py`), parallel `lc0-v6` / Lichess ingest, 8-ply self-play RL, and Phase 4 disagreement co-training |
 | `tools/convert_lc0_weights.py` | Offline converter from Lc0 `.pb.gz`/`.npz`/`.json` bundles to `.finn` |
 
 ## UCI options
