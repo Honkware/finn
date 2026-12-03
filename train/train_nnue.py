@@ -815,65 +815,74 @@ def train_nnue_packed_npz(
     pairwise: bool = False,
 ) -> tuple[ThreatNnue, list[float]]:
     """Train ThreatNnue from packed CSR .npz shards with optional WDL targets and sample weights."""
-    w_idx_parts: list[np.ndarray] = []
-    b_idx_parts: list[np.ndarray] = []
-    w_len_parts: list[np.ndarray] = []
-    b_len_parts: list[np.ndarray] = []
-    stm_parts: list[np.ndarray] = []
+    stm_pad_parts: list[np.ndarray] = []
+    ntm_pad_parts: list[np.ndarray] = []
     target_parts: list[np.ndarray] = []
     weight_parts: list[np.ndarray] = []
     has_non_unit_weights = False
+    max_cols = 1
 
     for path in npz_paths:
+        if not path.is_file() or path.stat().st_size == 0:
+            continue
         with np.load(path) as data:
+            stms_i = np.asarray(data["stm"], dtype=np.uint8)
+            if stms_i.shape[0] == 0:
+                continue
             w_off = np.asarray(data["w_offsets"], dtype=np.int64)
             b_off = np.asarray(data["b_offsets"], dtype=np.int64)
-            w_idx_parts.append(np.asarray(data["w_indices"], dtype=np.int16))
-            b_idx_parts.append(np.asarray(data["b_indices"], dtype=np.int16))
-            w_len_parts.append(np.diff(w_off))
-            b_len_parts.append(np.diff(b_off))
-            stms_i = np.asarray(data["stm"], dtype=np.uint8)
-            stm_parts.append(stms_i)
+            w_idx = np.asarray(data["w_indices"], dtype=np.int16)
+            b_idx = np.asarray(data["b_indices"], dtype=np.int16)
             if "wdl" in data.files:
                 t_i = np.clip(np.asarray(data["wdl"], dtype=np.float32), 0.0, 1.0)
             else:
                 cp_i = np.asarray(data["cp"], dtype=np.float32)
-                t_i = (1.0 / (1.0 + np.exp(-np.clip(cp_i, -4000.0, 4000.0) / config.wdl_scale))).astype(
-                    np.float32
-                )
-            target_parts.append(t_i)
+                t_i = (
+                    1.0 / (1.0 + np.exp(-np.clip(cp_i, -4000.0, 4000.0) / config.wdl_scale))
+                ).astype(np.float32)
             if "weight" in data.files:
                 wt_i = np.clip(np.asarray(data["weight"], dtype=np.float32), 0.05, 50.0)
                 has_non_unit_weights = True
             else:
                 wt_i = np.ones(stms_i.shape[0], dtype=np.float32)
-            weight_parts.append(wt_i)
 
-    w_indices = np.concatenate(w_idx_parts)
-    b_indices = np.concatenate(b_idx_parts)
-    w_lens = np.concatenate(w_len_parts)
-    b_lens = np.concatenate(b_len_parts)
-    stms = np.concatenate(stm_parts)
-    targets_np = np.concatenate(target_parts)
-    weights_np = np.concatenate(weight_parts)
+        stm_p, ntm_p = _build_padded_feature_matrix(
+            w_idx, w_off, b_idx, b_off, stms_i, pad_idx=NUM_FEATURES
+        )
+        del w_idx, b_idx, w_off, b_off, stms_i
+        if king_buckets == KING_BUCKETS:
+            stm_p = _remap_padded_v1_to_v3(stm_p)
+            ntm_p = _remap_padded_v1_to_v3(ntm_p)
+        max_cols = max(max_cols, stm_p.shape[1], ntm_p.shape[1])
+        stm_pad_parts.append(stm_p)
+        ntm_pad_parts.append(ntm_p)
+        target_parts.append(t_i)
+        weight_parts.append(wt_i)
 
-    n = int(stms.shape[0])
-    if n == 0:
+    if not stm_pad_parts:
         raise ValueError("packed NPZ contains 0 samples")
 
-    w_offsets = np.empty(n + 1, dtype=np.int64)
-    w_offsets[0] = 0
-    np.cumsum(w_lens, out=w_offsets[1:])
-    b_offsets = np.empty(n + 1, dtype=np.int64)
-    b_offsets[0] = 0
-    np.cumsum(b_lens, out=b_offsets[1:])
+    pad_val = NUM_FEATURES_V3 if king_buckets == KING_BUCKETS else NUM_FEATURES
+    n = sum(int(p.shape[0]) for p in stm_pad_parts)
+    stm_pad_np = np.full((n, max_cols), pad_val, dtype=np.int16)
+    ntm_pad_np = np.full((n, max_cols), pad_val, dtype=np.int16)
+    targets_np = np.empty(n, dtype=np.float32)
+    weights_np = np.empty(n, dtype=np.float32) if has_non_unit_weights else None
 
-    stm_pad_np, ntm_pad_np = _build_padded_feature_matrix(
-        w_indices, w_offsets, b_indices, b_offsets, stms, pad_idx=NUM_FEATURES
-    )
-    if king_buckets == KING_BUCKETS:
-        stm_pad_np = _remap_padded_v1_to_v3(stm_pad_np)
-        ntm_pad_np = _remap_padded_v1_to_v3(ntm_pad_np)
+    pos_off = 0
+    for i in range(len(stm_pad_parts)):
+        sp = stm_pad_parts[i]
+        np_arr = ntm_pad_parts[i]
+        m = int(sp.shape[0])
+        stm_pad_np[pos_off : pos_off + m, : sp.shape[1]] = sp
+        ntm_pad_np[pos_off : pos_off + m, : np_arr.shape[1]] = np_arr
+        targets_np[pos_off : pos_off + m] = target_parts[i]
+        if weights_np is not None:
+            weights_np[pos_off : pos_off + m] = weight_parts[i]
+        stm_pad_parts[i] = np.empty((0, 0), dtype=np.int16)
+        ntm_pad_parts[i] = np.empty((0, 0), dtype=np.int16)
+        pos_off += m
+    del stm_pad_parts, ntm_pad_parts, target_parts, weight_parts
 
     rng = np.random.default_rng(config.seed)
     perm_all = rng.permutation(n)
@@ -905,32 +914,59 @@ def train_nnue_packed_npz(
         optimizer, T_max=total_steps, eta_min=config.lr * 0.02
     )
 
-    stm_train = torch.from_numpy(stm_pad_np[train_idx]).to(device)
-    ntm_train = torch.from_numpy(ntm_pad_np[train_idx]).to(device)
-    targ_train = torch.from_numpy(targets_np[train_idx]).to(device)
-    wt_train = torch.from_numpy(weights_np[train_idx]).to(device) if has_non_unit_weights else None
+    # Keep full dataset on GPU only when it comfortably fits in free VRAM (< 40% VRAM);
+    # otherwise index in-place from host RAM via train_idx/val_idx without duplicating arrays.
+    data_bytes = n * max_cols * 4 + n * 4
+    resident_gpu = False
+    if device.type == "cuda":
+        free_vram, _ = torch.cuda.mem_get_info(device)
+        resident_gpu = data_bytes < int(free_vram * 0.45)
 
-    if n_val > 0:
-        stm_val = torch.from_numpy(stm_pad_np[val_idx]).to(device)
-        ntm_val = torch.from_numpy(ntm_pad_np[val_idx]).to(device)
-        targ_val = torch.from_numpy(targets_np[val_idx]).to(device)
+    stm_all_t = torch.from_numpy(stm_pad_np)
+    ntm_all_t = torch.from_numpy(ntm_pad_np)
+    targ_all_t = torch.from_numpy(targets_np)
+    wt_all_t = torch.from_numpy(weights_np) if weights_np is not None else None
+
+    if resident_gpu:
+        stm_train = stm_all_t[train_idx].to(device)
+        ntm_train = ntm_all_t[train_idx].to(device)
+        targ_train = targ_all_t[train_idx].to(device)
+        wt_train = wt_all_t[train_idx].to(device) if wt_all_t is not None else None
+        if n_val > 0:
+            stm_val = stm_all_t[val_idx].to(device)
+            ntm_val = ntm_all_t[val_idx].to(device)
+            targ_val = targ_all_t[val_idx].to(device)
+        del stm_all_t, ntm_all_t, targ_all_t, wt_all_t, stm_pad_np, ntm_pad_np, targets_np, weights_np
+    else:
+        train_idx_t = torch.from_numpy(train_idx)
+        val_idx_t = torch.from_numpy(val_idx)
 
     best_val_loss = float("inf")
     best_state: dict[str, Tensor] | None = None
     losses: list[float] = []
-    gen = torch.Generator(device=device).manual_seed(config.seed)
+    gen = torch.Generator(device=device if resident_gpu else "cpu").manual_seed(config.seed)
 
     for epoch in range(1, epochs + 1):
         net.train()
-        order = torch.randperm(n_train, generator=gen, device=device)
+        order = torch.randperm(n_train, generator=gen, device=device if resident_gpu else "cpu")
         ep_loss_sum = 0.0
         ep_batches = 0
         for start in range(0, n_train, batch_sz):
-            idx = order[start : min(n_train, start + batch_sz)]
+            sel = order[start : min(n_train, start + batch_sz)]
+            if resident_gpu:
+                s_b = stm_train[sel].long()
+                n_b = ntm_train[sel].long()
+                t_b = targ_train[sel]
+                batch_w = wt_train[sel] if wt_train is not None else None
+            else:
+                row_idx = train_idx_t[sel]
+                s_b = stm_all_t[row_idx].to(device, dtype=torch.long, non_blocking=True)
+                n_b = ntm_all_t[row_idx].to(device, dtype=torch.long, non_blocking=True)
+                t_b = targ_all_t[row_idx].to(device, non_blocking=True)
+                batch_w = wt_all_t[row_idx].to(device, non_blocking=True) if wt_all_t is not None else None
             optimizer.zero_grad(set_to_none=True)
-            eval_cp = net.forward_padded(stm_train[idx].long(), ntm_train[idx].long())
-            batch_w = wt_train[idx] if wt_train is not None else None
-            loss = wdl_sigmoid_mse(eval_cp, targ_train[idx], batch_w, scale=config.wdl_scale)
+            eval_cp = net.forward_padded(s_b, n_b)
+            loss = wdl_sigmoid_mse(eval_cp, t_b, batch_w, scale=config.wdl_scale)
             loss.backward()
             optimizer.step()
             scheduler.step()
@@ -946,9 +982,18 @@ def train_nnue_packed_npz(
             with torch.no_grad():
                 for v0 in range(0, n_val, batch_sz):
                     v1 = min(n_val, v0 + batch_sz)
-                    v_cp = net.forward_padded(stm_val[v0:v1].long(), ntm_val[v0:v1].long())
+                    if resident_gpu:
+                        vs = stm_val[v0:v1].long()
+                        vn = ntm_val[v0:v1].long()
+                        vt = targ_val[v0:v1]
+                    else:
+                        vrow = val_idx_t[v0:v1]
+                        vs = stm_all_t[vrow].to(device, dtype=torch.long, non_blocking=True)
+                        vn = ntm_all_t[vrow].to(device, dtype=torch.long, non_blocking=True)
+                        vt = targ_all_t[vrow].to(device, non_blocking=True)
+                    v_cp = net.forward_padded(vs, vn)
                     v_pred = torch.sigmoid(v_cp / config.wdl_scale)
-                    val_sq += float((v_pred - targ_val[v0:v1]).square().sum().cpu().item())
+                    val_sq += float((v_pred - vt).square().sum().cpu().item())
             val_mse = val_sq / float(n_val)
             if val_mse < best_val_loss:
                 best_val_loss = val_mse
