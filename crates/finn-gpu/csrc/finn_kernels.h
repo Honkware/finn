@@ -194,11 +194,11 @@ struct FinnGpuArena {
     __half* d_qkv;
     __half* d_attn_out;
     __half* d_ffn_buf;
-    __half* d_ffn_up;
+    __half* d_ffn_gate_up;
     __half* d_smol_comp;
     __half* d_smol_mid;
     __half* d_smol_gen;
-    float* d_smolgen_bias;
+    __half* d_smolgen_bias;
     __half* d_pol_from;
     __half* d_pol_to;
     __half* d_ring_cache;
@@ -206,6 +206,7 @@ struct FinnGpuArena {
     float* d_policy;
     cublasHandle_t cublas;
     uint32_t ring_slots;
+    bool use_fp16_acc;
 };
 
 cudaError_t finn_init_policy_table();
@@ -220,18 +221,19 @@ cublasStatus_t finn_launch_smolgen_bias(
     __half* d_smol_comp,
     __half* d_smol_mid,
     __half* d_smol_gen,
-    float* out_bias,
+    __half* out_bias,
     int batch,
     int d_model,
     int n_heads,
     int smolgen_hidden,
     int smolgen_gen_sz,
+    bool use_fp16_acc,
     cudaStream_t stream
 );
 
 void finn_launch_mha_64x64(
     const __half* qkv,
-    const float* smolgen_bias,
+    const __half* smolgen_bias,
     __half* out,
     int batch,
     int n_heads,

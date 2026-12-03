@@ -1,6 +1,7 @@
 #include "finn_kernels.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -9,6 +10,22 @@ namespace {
 constexpr int kBuckets[FINN_NUM_BUCKETS] = {32, 64, 128, 256, 512};
 constexpr int kMaxBatch = 512;
 constexpr int kPlaneStride = FINN_INPUT_PLANES * FINN_BOARD_SQUARES;
+
+bool should_use_fp16_acc(int dev_id) {
+    if (const char* env = std::getenv("FINN_FP16_ACC")) {
+        return std::atoi(env) != 0;
+    }
+    int major = 0;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess) {
+        const int cc = major * 10 + minor;
+        // Consumer/workstation Ampere (86), Ada (89), and Blackwell (120) have 2x FP16-acc
+        // Tensor Core throughput vs FP32-acc; datacenter A100 (80) and H100 (90) are 1:1.
+        return cc == 86 || cc == 89 || cc == 120;
+    }
+    return false;
+}
 
 struct GpuContext {
     int device_id = 0;
@@ -36,6 +53,24 @@ int bucket_index_for(int batch_len) {
         }
     }
     return FINN_NUM_BUCKETS - 1;
+}
+
+size_t compute_prefix_through_value_b_elems(const FinnCudaConfig& cfg) {
+    const size_t d = cfg.d_model;
+    const size_t sg = cfg.smolgen_gen_sz;
+    const size_t k_steps =
+        (cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1) > 0
+            ? static_cast<size_t>(cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1)
+            : 1;
+    return (FINN_INPUT_PLANES * d) + (FINN_BOARD_SQUARES * d) + (k_steps * d) +
+        (sg * FINN_BOARD_SQUARES * FINN_BOARD_SQUARES) + d + (5 * d) + 5;
+}
+
+// Pad after 5-half value_head_b to 128-half (256-byte) boundary so all policy and
+// transformer layer weight matrices stay aligned for 128-bit/TMA Tensor Core loads.
+size_t compute_value_b_align_pad_elems(const FinnCudaConfig& cfg) {
+    const size_t prefix = compute_prefix_through_value_b_elems(cfg);
+    return (128 - (prefix & 127)) & 127;
 }
 
 size_t compute_weight_slab_elems(const FinnCudaConfig& cfg) {
@@ -73,6 +108,7 @@ void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeight
         (cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1) > 0
             ? static_cast<size_t>(cfg.k_tier2 > cfg.k_tier1 ? cfg.k_tier2 : cfg.k_tier1)
             : 1;
+    const size_t align_pad = compute_value_b_align_pad_elems(cfg);
 
     __half* p = base;
     auto take = [&](size_t n) -> const __half* {
@@ -100,6 +136,7 @@ void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeight
     out->final_ln_gamma = take(d);
     out->value_head_w = take(5 * d);
     out->value_head_b = take(5);
+    p += align_pad;
     out->policy_from_w = take(FINN_POLICY_DIM * d);
     out->policy_to_w = take(FINN_POLICY_DIM * d);
     out->policy_promo_w = take(3 * FINN_POLICY_DIM);
@@ -144,7 +181,7 @@ void destroy_gpu_context(GpuContext& ctx) {
     cudaFree(ctx.arena.d_qkv);
     cudaFree(ctx.arena.d_attn_out);
     cudaFree(ctx.arena.d_ffn_buf);
-    cudaFree(ctx.arena.d_ffn_up);
+    cudaFree(ctx.arena.d_ffn_gate_up);
     cudaFree(ctx.arena.d_smol_comp);
     cudaFree(ctx.arena.d_smol_mid);
     cudaFree(ctx.arena.d_smol_gen);
@@ -248,7 +285,11 @@ int finn_cuda_init(
     handle->num_gpus = static_cast<int>(cfg->num_gpus);
 
     const size_t slab_elems = compute_weight_slab_elems(*cfg);
+    const size_t prefix_elems = compute_prefix_through_value_b_elems(*cfg);
+    const size_t align_pad = compute_value_b_align_pad_elems(*cfg);
     const size_t slab_bytes = slab_elems * sizeof(__half);
+    const size_t device_slab_bytes = (slab_elems + align_pad) * sizeof(__half);
+    const size_t prefix_bytes = prefix_elems * sizeof(__half);
     const uint32_t ring_slots = cfg->ring_slots > 0 ? cfg->ring_slots : 4096;
 
     for (int g = 0; g < handle->num_gpus; ++g) {
@@ -260,6 +301,7 @@ int finn_cuda_init(
         GpuContext& ctx = handle->gpus[g];
         ctx.device_id = dev_id;
         ctx.arena.ring_slots = ring_slots;
+        ctx.arena.use_fp16_acc = should_use_fp16_acc(dev_id);
 
         cudaError_t err = cudaSetDevice(dev_id);
         if (err == cudaSuccess) err = finn_init_policy_table();
@@ -280,11 +322,20 @@ int finn_cuda_init(
         }
 
         const size_t max_tokens = static_cast<size_t>(kMaxBatch) * FINN_BOARD_SQUARES;
-        if (err == cudaSuccess) err = cudaMalloc(&ctx.d_weight_slab, slab_bytes);
-        if (err == cudaSuccess) err = cudaMemset(ctx.d_weight_slab, 0, slab_bytes);
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.d_weight_slab, device_slab_bytes);
+        if (err == cudaSuccess) err = cudaMemset(ctx.d_weight_slab, 0, device_slab_bytes);
         if (err == cudaSuccess && weight_blob && weight_bytes > 0) {
             const size_t copy_bytes = weight_bytes < slab_bytes ? weight_bytes : slab_bytes;
-            err = cudaMemcpy(ctx.d_weight_slab, weight_blob, copy_bytes, cudaMemcpyHostToDevice);
+            const size_t first_copy = copy_bytes < prefix_bytes ? copy_bytes : prefix_bytes;
+            err = cudaMemcpy(ctx.d_weight_slab, weight_blob, first_copy, cudaMemcpyHostToDevice);
+            if (err == cudaSuccess && copy_bytes > prefix_bytes) {
+                err = cudaMemcpy(
+                    ctx.d_weight_slab + prefix_elems + align_pad,
+                    weight_blob + prefix_bytes,
+                    copy_bytes - prefix_bytes,
+                    cudaMemcpyHostToDevice
+                );
+            }
         }
 
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_planes, kMaxBatch * kPlaneStride);
@@ -294,7 +345,9 @@ int finn_cuda_init(
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_qkv, max_tokens * 3 * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_attn_out, max_tokens * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_buf, max_tokens * cfg->d_ff * sizeof(__half));
-        if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_ffn_up, max_tokens * cfg->d_ff * sizeof(__half));
+        if (err == cudaSuccess) {
+            err = cudaMalloc(&ctx.arena.d_ffn_gate_up, max_tokens * 2 * cfg->d_ff * sizeof(__half));
+        }
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_smol_comp, max_tokens * 32 * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_smol_mid, static_cast<size_t>(kMaxBatch) * cfg->smolgen_hidden * sizeof(__half));
         if (err == cudaSuccess) {
@@ -309,7 +362,7 @@ int finn_cuda_init(
             err = cudaMalloc(
                 &ctx.arena.d_smolgen_bias,
                 static_cast<size_t>(kMaxBatch) * cfg->n_heads * FINN_BOARD_SQUARES *
-                    FINN_BOARD_SQUARES * sizeof(float)
+                    FINN_BOARD_SQUARES * sizeof(__half)
             );
         }
         if (err == cudaSuccess) {

@@ -46,13 +46,34 @@ __global__ void finn_embed_planes_kernel(
     const uint8_t* p_b = planes + static_cast<size_t>(b) * kInputPlanes * kBoardSquares;
     __half* dst = out_hidden + (static_cast<size_t>(b) * kBoardSquares + sq) * d_model;
 
+    __shared__ uint8_t s_raw[kInputPlanes];
+    __shared__ uint8_t s_nz_p[kInputPlanes];
+    __shared__ float s_nz_v[kInputPlanes];
+    __shared__ int s_nz_n;
+
+    if (threadIdx.x < kInputPlanes) {
+        s_raw[threadIdx.x] = p_b[threadIdx.x * kBoardSquares + sq];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int p = 0; p < kInputPlanes; ++p) {
+            if (s_raw[p] != 0) {
+                s_nz_p[n] = static_cast<uint8_t>(p);
+                s_nz_v[n] = static_cast<float>(s_raw[p]);
+                ++n;
+            }
+        }
+        s_nz_n = n;
+    }
+    __syncthreads();
+
+    const int nz_n = s_nz_n;
     for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
         float acc = __half2float(pos_embed[sq * d_model + d]);
-        for (int p = 0; p < kInputPlanes; ++p) {
-            const uint8_t val = p_b[p * kBoardSquares + sq];
-            if (val != 0) {
-                acc += static_cast<float>(val) * __half2float(w_embed[p * d_model + d]);
-            }
+        for (int i = 0; i < nz_n; ++i) {
+            acc += s_nz_v[i] * __half2float(w_embed[static_cast<int>(s_nz_p[i]) * d_model + d]);
         }
         dst[d] = __float2half(acc);
     }
@@ -83,6 +104,70 @@ __global__ void finn_rmsnorm_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = blockDim.x >> 5;
+
+    const bool fast_f4 =
+        ((d_model & 7) == 0)
+        && (d_model <= 1024)
+        && (blockDim.x == 128)
+        && (((reinterpret_cast<uintptr_t>(row) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0);
+    if (fast_f4) {
+        const int vec_n = d_model >> 3;
+        float v[8];
+        float local = 0.0f;
+        if (tid < vec_n) {
+            const float4 raw = reinterpret_cast<const float4*>(row)[tid];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 fv = __half22float2(h2[k]);
+                v[2 * k] = fv.x;
+                v[2 * k + 1] = fv.y;
+                local += fv.x * fv.x + fv.y * fv.y;
+            }
+        }
+        local = warp_sum(local);
+        __shared__ float s_warp4[4];
+        if (lane == 0) {
+            s_warp4[warp] = local;
+        }
+        __syncthreads();
+        __shared__ float s_inv_rms4;
+        if (tid == 0) {
+            const float total = s_warp4[0] + s_warp4[1] + s_warp4[2] + s_warp4[3];
+            s_inv_rms4 = rsqrtf(total / static_cast<float>(d_model) + 1e-5f);
+        }
+        __syncthreads();
+        const float inv_rms = s_inv_rms4;
+        if (tid < vec_n) {
+            float4 out_raw;
+            __half2* oh2 = reinterpret_cast<__half2*>(&out_raw);
+            if ((reinterpret_cast<uintptr_t>(gamma) & 15u) == 0) {
+                const float4 graw = reinterpret_cast<const float4*>(gamma)[tid];
+                const __half2* gh2 = reinterpret_cast<const __half2*>(&graw);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 gv = __half22float2(gh2[k]);
+                    oh2[k] = __floats2half2_rn(
+                        v[2 * k] * inv_rms * gv.x,
+                        v[2 * k + 1] * inv_rms * gv.y
+                    );
+                }
+            } else {
+                const int base = tid << 3;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float g0 = __half2float(gamma[base + 2 * k]);
+                    const float g1 = __half2float(gamma[base + 2 * k + 1]);
+                    oh2[k] = __floats2half2_rn(
+                        v[2 * k] * inv_rms * g0,
+                        v[2 * k + 1] * inv_rms * g1
+                    );
+                }
+            }
+            reinterpret_cast<float4*>(dst)[tid] = out_raw;
+        }
+        return;
+    }
 
     const bool row_aligned2 =
         ((d_model & 1) == 0) && ((reinterpret_cast<uintptr_t>(row) & 3u) == 0);
@@ -150,6 +235,18 @@ __global__ void finn_rmsnorm_kernel(
     }
 }
 
+inline void launch_rmsnorm(
+    const __half* x,
+    const __half* gamma,
+    __half* out,
+    int tokens,
+    int d_model,
+    cudaStream_t stream
+) {
+    const int threads = ((d_model & 7) == 0 && d_model <= 1024) ? 128 : 256;
+    finn_rmsnorm_kernel<<<tokens, threads, 0, stream>>>(x, gamma, out, d_model);
+}
+
 // Row-major Y[tokens, out_dim] = X[tokens, in_dim] @ W[out_dim, in_dim]^T (+ Y).
 inline void finn_gemm_f16_tc(
     cublasHandle_t cublas,
@@ -159,8 +256,35 @@ inline void finn_gemm_f16_tc(
     int tokens,
     int in_dim,
     int out_dim,
-    bool residual_add
+    bool residual_add,
+    bool use_fp16_acc
 ) {
+    if (use_fp16_acc) {
+        const __half alpha_h = __float2half(1.0f);
+        const __half beta_h = __float2half(residual_add ? 1.0f : 0.0f);
+        cublasGemmEx(
+            cublas,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            out_dim,
+            tokens,
+            in_dim,
+            &alpha_h,
+            w,
+            CUDA_R_16F,
+            in_dim,
+            x,
+            CUDA_R_16F,
+            in_dim,
+            &beta_h,
+            out,
+            CUDA_R_16F,
+            out_dim,
+            CUBLAS_COMPUTE_16F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        return;
+    }
     const float alpha = 1.0f;
     const float beta = residual_add ? 1.0f : 0.0f;
     cublasGemmEx(
@@ -186,33 +310,47 @@ inline void finn_gemm_f16_tc(
     );
 }
 
-__global__ void finn_swiglu_mul_kernel(
-    __half* __restrict__ gate,
-    const __half* __restrict__ up,
-    size_t n_elems
+// Splits fused [tokens, 2*d_ff] Gate+Up projection and computes out[t, i] = silu(gate) * up.
+__global__ void finn_swiglu_split_kernel(
+    const __half* __restrict__ gate_up,
+    __half* __restrict__ out,
+    int d_ff
 ) {
-    const size_t pair_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t base = pair_idx * 2;
-    const bool aligned2 =
-        (((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up)) & 3u) == 0);
-    if (aligned2 && base + 1 < n_elems) {
-        const __half2 g2 = reinterpret_cast<const __half2*>(gate)[pair_idx];
-        const __half2 u2 = reinterpret_cast<const __half2*>(up)[pair_idx];
-        const float2 gf = __half22float2(g2);
-        const float2 uf = __half22float2(u2);
-        reinterpret_cast<__half2*>(gate)[pair_idx] =
-            __floats2half2_rn(silu_f(gf.x) * uf.x, silu_f(gf.y) * uf.y);
-    } else {
-        if (base < n_elems) {
-            const float g = __half2float(gate[base]);
-            const float u = __half2float(up[base]);
-            gate[base] = __float2half(silu_f(g) * u);
+    const int token = blockIdx.x;
+    const __half* gate_row = gate_up + static_cast<size_t>(token) * static_cast<size_t>(2 * d_ff);
+    const __half* up_row = gate_row + d_ff;
+    __half* dst_row = out + static_cast<size_t>(token) * static_cast<size_t>(d_ff);
+
+    const bool aligned4 =
+        ((d_ff & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(gate_row)
+              | reinterpret_cast<uintptr_t>(up_row)
+              | reinterpret_cast<uintptr_t>(dst_row)) & 15u) == 0);
+    if (aligned4) {
+        const int vec_n = d_ff >> 3;
+        const float4* g4 = reinterpret_cast<const float4*>(gate_row);
+        const float4* u4 = reinterpret_cast<const float4*>(up_row);
+        float4* o4 = reinterpret_cast<float4*>(dst_row);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            const float4 gr = g4[i];
+            const float4 ur = u4[i];
+            const __half2* gh2 = reinterpret_cast<const __half2*>(&gr);
+            const __half2* uh2 = reinterpret_cast<const __half2*>(&ur);
+            float4 oraw;
+            __half2* oh2 = reinterpret_cast<__half2*>(&oraw);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 gf = __half22float2(gh2[k]);
+                const float2 uf = __half22float2(uh2[k]);
+                oh2[k] = __floats2half2_rn(silu_f(gf.x) * uf.x, silu_f(gf.y) * uf.y);
+            }
+            o4[i] = oraw;
         }
-        if (base + 1 < n_elems) {
-            const float g = __half2float(gate[base + 1]);
-            const float u = __half2float(up[base + 1]);
-            gate[base + 1] = __float2half(silu_f(g) * u);
-        }
+        return;
+    }
+
+    for (int i = threadIdx.x; i < d_ff; i += blockDim.x) {
+        dst_row[i] = __float2half(silu_f(__half2float(gate_row[i])) * __half2float(up_row[i]));
     }
 }
 
@@ -425,9 +563,7 @@ void run_transformer_block(
     const int d_head = d_model / n_heads;
     const int d_ff = static_cast<int>(cfg.d_ff);
 
-    finn_rmsnorm_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_hidden, layer.ln1_gamma, arena.d_norm, d_model
-    );
+    launch_rmsnorm(arena.d_hidden, layer.ln1_gamma, arena.d_norm, tokens, d_model, stream);
     finn_launch_smolgen_bias(
         arena.cublas,
         arena.d_norm,
@@ -444,34 +580,60 @@ void run_transformer_block(
         n_heads,
         static_cast<int>(cfg.smolgen_hidden),
         static_cast<int>(cfg.smolgen_gen_sz),
+        arena.use_fp16_acc,
         stream
     );
     finn_gemm_f16_tc(
-        arena.cublas, arena.d_norm, layer.qkv_w, arena.d_qkv, tokens, d_model, 3 * d_model, false
+        arena.cublas,
+        arena.d_norm,
+        layer.qkv_w,
+        arena.d_qkv,
+        tokens,
+        d_model,
+        3 * d_model,
+        false,
+        arena.use_fp16_acc
     );
     finn_launch_mha_64x64(
         arena.d_qkv, arena.d_smolgen_bias, arena.d_attn_out, batch, n_heads, d_head, stream
     );
     finn_gemm_f16_tc(
-        arena.cublas, arena.d_attn_out, layer.out_w, arena.d_hidden, tokens, d_model, d_model, true
+        arena.cublas,
+        arena.d_attn_out,
+        layer.out_w,
+        arena.d_hidden,
+        tokens,
+        d_model,
+        d_model,
+        true,
+        arena.use_fp16_acc
     );
-    finn_rmsnorm_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_hidden, layer.ln2_gamma, arena.d_norm, d_model
+    launch_rmsnorm(arena.d_hidden, layer.ln2_gamma, arena.d_norm, tokens, d_model, stream);
+    // ffn_gate and ffn_up are laid out contiguously as [2 * d_ff, d_model] in the weight slab.
+    finn_gemm_f16_tc(
+        arena.cublas,
+        arena.d_norm,
+        layer.ffn_gate,
+        arena.d_ffn_gate_up,
+        tokens,
+        d_model,
+        2 * d_ff,
+        false,
+        arena.use_fp16_acc
+    );
+    finn_swiglu_split_kernel<<<tokens, 256, 0, stream>>>(
+        arena.d_ffn_gate_up, arena.d_ffn_buf, d_ff
     );
     finn_gemm_f16_tc(
-        arena.cublas, arena.d_norm, layer.ffn_gate, arena.d_ffn_buf, tokens, d_model, d_ff, false
-    );
-    finn_gemm_f16_tc(
-        arena.cublas, arena.d_norm, layer.ffn_up, arena.d_ffn_up, tokens, d_model, d_ff, false
-    );
-    const size_t ffn_elems = static_cast<size_t>(tokens) * d_ff;
-    const size_t ffn_pairs = (ffn_elems + 1) / 2;
-    const int swiglu_blocks = static_cast<int>((ffn_pairs + 255) / 256);
-    finn_swiglu_mul_kernel<<<swiglu_blocks, 256, 0, stream>>>(
-        arena.d_ffn_buf, arena.d_ffn_up, ffn_elems
-    );
-    finn_gemm_f16_tc(
-        arena.cublas, arena.d_ffn_buf, layer.ffn_down, arena.d_hidden, tokens, d_ff, d_model, true
+        arena.cublas,
+        arena.d_ffn_buf,
+        layer.ffn_down,
+        arena.d_hidden,
+        tokens,
+        d_ff,
+        d_model,
+        true,
+        arena.use_fp16_acc
     );
 }
 
@@ -485,14 +647,28 @@ void run_output_heads(
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
     const int tokens = batch * kBoardSquares;
-    finn_rmsnorm_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_hidden, w.final_ln_gamma, arena.d_norm, d_model
+    launch_rmsnorm(arena.d_hidden, w.final_ln_gamma, arena.d_norm, tokens, d_model, stream);
+    finn_gemm_f16_tc(
+        arena.cublas,
+        arena.d_norm,
+        w.policy_from_w,
+        arena.d_pol_from,
+        tokens,
+        d_model,
+        FINN_POLICY_DIM,
+        false,
+        false
     );
     finn_gemm_f16_tc(
-        arena.cublas, arena.d_norm, w.policy_from_w, arena.d_pol_from, tokens, d_model, FINN_POLICY_DIM, false
-    );
-    finn_gemm_f16_tc(
-        arena.cublas, arena.d_norm, w.policy_to_w, arena.d_pol_to, tokens, d_model, FINN_POLICY_DIM, false
+        arena.cublas,
+        arena.d_norm,
+        w.policy_to_w,
+        arena.d_pol_to,
+        tokens,
+        d_model,
+        FINN_POLICY_DIM,
+        false,
+        false
     );
     finn_output_heads_kernel<<<batch, 256, 0, stream>>>(
         arena.d_norm,
@@ -526,7 +702,7 @@ void finn_run_tier1_pipeline(
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
     const int tokens = batch * kBoardSquares;
-    finn_embed_planes_kernel<<<dim3(kBoardSquares, batch), 256, 0, stream>>>(
+    finn_embed_planes_kernel<<<dim3(kBoardSquares, batch), 128, 0, stream>>>(
         arena.d_planes, w.input_embed, w.pos_embed, arena.d_hidden, d_model
     );
 

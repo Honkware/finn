@@ -103,7 +103,7 @@ __global__ void finn_silu_f16_kernel(
 // keeping all 64 key scores in registers across the 32 warp lanes (2 keys/lane).
 __global__ void finn_mha_64x64_kernel(
     const __half* __restrict__ qkv,
-    const float* __restrict__ smolgen_bias,
+    const __half* __restrict__ smolgen_bias,
     __half* __restrict__ out,
     int n_heads,
     int d_head
@@ -136,7 +136,7 @@ __global__ void finn_mha_64x64_kernel(
     __syncthreads();
 
     const float scale = rsqrtf(static_cast<float>(d_head));
-    const float* bias_bh =
+    const __half* bias_bh =
         smolgen_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
     const int k0 = lane;
     const int k1 = lane + 32;
@@ -158,8 +158,8 @@ __global__ void finn_mha_64x64_kernel(
             dot1 += qv * __half2float(k1_ptr[d]);
         }
 
-        const float s0 = dot0 * scale + bias_bh[q * kBoardSquares + k0];
-        const float s1 = dot1 * scale + bias_bh[q * kBoardSquares + k1];
+        const float s0 = dot0 * scale + __half2float(bias_bh[q * kBoardSquares + k0]);
+        const float s1 = dot1 * scale + __half2float(bias_bh[q * kBoardSquares + k1]);
 
         const float row_max = warp_reduce_max(fmaxf(s0, s1));
         const float p0 = __expf(s0 - row_max);
@@ -184,11 +184,11 @@ __global__ void finn_mha_64x64_kernel(
 }
 
 // Fused FP16 WMMA Tensor Core 64x64 multi-head attention for d_head in {16, 32, 48, 64}.
-// Grid: (n_heads, batch), Block: (32, 4). Each warp computes a 16-row query tile with
-// 16x16x16 FP16->FP32 Tensor Core MMA for both Q@K^T and P@V in a single kernel launch.
+// Grid: (n_heads, batch), Block: (32, 4). Uses +8 half shared-memory padding to avoid
+// bank conflicts, float4 QKV loads, and aliases P over Q+K after Q@K^T to raise occupancy.
 __global__ void finn_mha_64x64_wmma_kernel(
     const __half* __restrict__ qkv,
-    const float* __restrict__ smolgen_bias,
+    const __half* __restrict__ smolgen_bias,
     __half* __restrict__ out,
     int n_heads,
     int d_head
@@ -197,12 +197,15 @@ __global__ void finn_mha_64x64_wmma_kernel(
     using namespace nvcuda;
     extern __shared__ float smem_f[];
 
-    // Shared layout: s_scores[4 * 16 * 64] (16 KB), s_k[64 * d_head], s_v[64 * d_head],
-    // and s_qp[64 * 64] (reused as Q[64, d_head] then P[64, 64]).
+    const int ld_d = d_head + 8;
+    constexpr int kLdP = kBoardSquares + 8;
+
+    // Shared layout: s_scores[4 * 16 * 64] (16 KB), s_v[64 * ld_d], and s_q/s_k[2 * 64 * ld_d]
+    // (reused after Step 1 as s_p[64 * kLdP]).
     float* s_scores = smem_f;
-    __half* s_k = reinterpret_cast<__half*>(s_scores + 4 * 16 * kBoardSquares);
-    __half* s_v = s_k + kBoardSquares * d_head;
-    __half* s_qp = s_v + kBoardSquares * d_head;
+    __half* s_v = reinterpret_cast<__half*>(s_scores + 4 * 16 * kBoardSquares);
+    __half* s_q = s_v + kBoardSquares * ld_d;
+    __half* s_k = s_q + kBoardSquares * ld_d;
 
     const int head = blockIdx.x;
     const int b = blockIdx.y;
@@ -215,14 +218,20 @@ __global__ void finn_mha_64x64_wmma_kernel(
     const int qkv_stride = 3 * d_model;
     const size_t batch_qkv_base = static_cast<size_t>(b) * kBoardSquares * qkv_stride;
 
-    const int qkv_head_elems = kBoardSquares * d_head;
-    for (int idx = tid; idx < qkv_head_elems; idx += nthreads) {
-        const int sq = idx / d_head;
-        const int d = idx % d_head;
+    const int vecs_per_row = d_head >> 3;
+    const int total_vecs = kBoardSquares * vecs_per_row;
+    for (int idx = tid; idx < total_vecs; idx += nthreads) {
+        const int sq = idx / vecs_per_row;
+        const int v = idx - sq * vecs_per_row;
         const size_t row_base = batch_qkv_base + static_cast<size_t>(sq) * qkv_stride;
-        s_qp[idx] = qkv[row_base + head * d_head + d];
-        s_k[idx] = qkv[row_base + d_model + head * d_head + d];
-        s_v[idx] = qkv[row_base + 2 * d_model + head * d_head + d];
+        const int head_off = head * d_head + (v << 3);
+        const int dst_off = sq * ld_d + (v << 3);
+        *reinterpret_cast<float4*>(s_q + dst_off) =
+            *reinterpret_cast<const float4*>(qkv + row_base + head_off);
+        *reinterpret_cast<float4*>(s_k + dst_off) =
+            *reinterpret_cast<const float4*>(qkv + row_base + d_model + head_off);
+        *reinterpret_cast<float4*>(s_v + dst_off) =
+            *reinterpret_cast<const float4*>(qkv + row_base + 2 * d_model + head_off);
     }
     __syncthreads();
 
@@ -236,33 +245,35 @@ __global__ void finn_mha_64x64_wmma_kernel(
         for (int dt = 0; dt < d_head; dt += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
-            wmma::load_matrix_sync(a_frag, s_qp + q_base * d_head + dt, d_head);
-            wmma::load_matrix_sync(b_frag, s_k + k_base * d_head + dt, d_head);
+            wmma::load_matrix_sync(a_frag, s_q + q_base * ld_d + dt, ld_d);
+            wmma::load_matrix_sync(b_frag, s_k + k_base * ld_d + dt, ld_d);
             wmma::mma_sync(acc, a_frag, b_frag, acc);
         }
         wmma::store_matrix_sync(s_scores_w + k_base, acc, kBoardSquares, wmma::mem_row_major);
     }
-    // Wait until all warps finish reading Q from s_qp before overwriting s_qp with P.
+    // Wait until all warps finish reading s_q and s_k before aliasing s_q as s_p.
     __syncthreads();
 
-    // Step 2: Scale + Smolgen bias + row-wise softmax into FP16 P[64, 64] inside s_qp.
+    // Step 2: Scale + Smolgen bias + row-wise softmax into FP16 P[64, kLdP] inside s_q.
     const float scale = rsqrtf(static_cast<float>(d_head));
-    const float* bias_bh =
+    const __half* bias_bh =
         smolgen_bias + (static_cast<size_t>(b) * n_heads + head) * (kBoardSquares * kBoardSquares);
-    __half* s_p_w = s_qp + q_base * kBoardSquares;
+    __half* s_p_w = s_q + q_base * kLdP;
     const int k0 = lane;
     const int k1 = lane + 32;
 
     for (int r = 0; r < 16; ++r) {
         const int q = q_base + r;
-        const float s0 = s_scores_w[r * kBoardSquares + k0] * scale + bias_bh[q * kBoardSquares + k0];
-        const float s1 = s_scores_w[r * kBoardSquares + k1] * scale + bias_bh[q * kBoardSquares + k1];
+        const float s0 =
+            s_scores_w[r * kBoardSquares + k0] * scale + __half2float(bias_bh[q * kBoardSquares + k0]);
+        const float s1 =
+            s_scores_w[r * kBoardSquares + k1] * scale + __half2float(bias_bh[q * kBoardSquares + k1]);
         const float row_max = warp_reduce_max(fmaxf(s0, s1));
         const float p0 = __expf(s0 - row_max);
         const float p1 = __expf(s1 - row_max);
         const float inv_sum = 1.0f / warp_reduce_sum(p0 + p1);
-        s_p_w[r * kBoardSquares + k0] = __float2half(p0 * inv_sum);
-        s_p_w[r * kBoardSquares + k1] = __float2half(p1 * inv_sum);
+        s_p_w[r * kLdP + k0] = __float2half(p0 * inv_sum);
+        s_p_w[r * kLdP + k1] = __float2half(p1 * inv_sum);
     }
     __syncwarp();
 
@@ -273,19 +284,26 @@ __global__ void finn_mha_64x64_wmma_kernel(
         for (int kt = 0; kt < kBoardSquares; kt += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> v_frag;
-            wmma::load_matrix_sync(p_frag, s_p_w + kt, kBoardSquares);
-            wmma::load_matrix_sync(v_frag, s_v + kt * d_head + dt, d_head);
+            wmma::load_matrix_sync(p_frag, s_p_w + kt, kLdP);
+            wmma::load_matrix_sync(v_frag, s_v + kt * ld_d + dt, ld_d);
             wmma::mma_sync(acc, p_frag, v_frag, acc);
         }
         wmma::store_matrix_sync(s_scores_w + dt, acc, d_head, wmma::mem_row_major);
     }
     __syncwarp();
 
-    for (int idx = lane; idx < 16 * d_head; idx += 32) {
-        const int r = idx / d_head;
-        const int d = idx % d_head;
-        out[(static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model + head * d_head + d] =
-            __float2half(s_scores_w[idx]);
+    const int half2_per_row = d_head >> 1;
+    const int total_h2 = 16 * half2_per_row;
+    for (int idx = lane; idx < total_h2; idx += 32) {
+        const int r = idx / half2_per_row;
+        const int d2 = idx - r * half2_per_row;
+        const int s_off = r * d_head + (d2 << 1);
+        __half* out_ptr = out
+            + (static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model
+            + head * d_head
+            + (d2 << 1);
+        *reinterpret_cast<__half2*>(out_ptr) =
+            __floats2half2_rn(s_scores_w[s_off], s_scores_w[s_off + 1]);
     }
 #else
     (void)qkv;
@@ -308,12 +326,13 @@ cublasStatus_t finn_launch_smolgen_bias(
     __half* d_smol_comp,
     __half* d_smol_mid,
     __half* d_smol_gen,
-    float* out_bias,
+    __half* out_bias,
     int batch,
     int d_model,
     int n_heads,
     int smolgen_hidden,
     int smolgen_gen_sz,
+    bool use_fp16_acc,
     cudaStream_t stream
 ) {
     const float alpha = 1.0f;
@@ -410,8 +429,33 @@ cublasStatus_t finn_launch_smolgen_bias(
     const int silu_blocks = static_cast<int>((gen_elems + 255) / 256);
     finn_silu_f16_kernel<<<silu_blocks, 256, 0, stream>>>(d_smol_gen, gen_elems);
 
-    // 4. Row-major: out_bias[B*H, 4096] (FP32) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
+    // 4. Row-major: out_bias[B*H, 4096] (FP16) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
     //    Col-major: C^T[4096, B*H] = B^T[4096, sg] @ A^T[sg, B*H]
+    if (use_fp16_acc) {
+        const __half alpha_h = __float2half(1.0f);
+        const __half beta_h = __float2half(0.0f);
+        return cublasGemmEx(
+            cublas,
+            CUBLAS_OP_N,
+            CUBLAS_OP_N,
+            pair_len,
+            batch * n_heads,
+            smolgen_gen_sz,
+            &alpha_h,
+            w_gen,
+            CUDA_R_16F,
+            pair_len,
+            d_smol_gen,
+            CUDA_R_16F,
+            smolgen_gen_sz,
+            &beta_h,
+            out_bias,
+            CUDA_R_16F,
+            pair_len,
+            CUBLAS_COMPUTE_16F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+    }
     return cublasGemmEx(
         cublas,
         CUBLAS_OP_N,
@@ -428,7 +472,7 @@ cublasStatus_t finn_launch_smolgen_bias(
         smolgen_gen_sz,
         &beta,
         out_bias,
-        CUDA_R_32F,
+        CUDA_R_16F,
         pair_len,
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
@@ -437,7 +481,7 @@ cublasStatus_t finn_launch_smolgen_bias(
 
 void finn_launch_mha_64x64(
     const __half* qkv,
-    const float* smolgen_bias,
+    const __half* smolgen_bias,
     __half* out,
     int batch,
     int n_heads,
@@ -447,10 +491,14 @@ void finn_launch_mha_64x64(
     dim3 grid(n_heads, batch);
     dim3 block(32, 4);
     if ((d_head % 16) == 0 && d_head >= 16 && d_head <= 64) {
+        const int ld_d = d_head + 8;
+        constexpr int kLdP = kBoardSquares + 8;
+        const size_t qk_halfs = static_cast<size_t>(2 * kBoardSquares * ld_d);
+        const size_t p_halfs = static_cast<size_t>(kBoardSquares * kLdP);
+        const size_t qk_or_p_halfs = qk_halfs > p_halfs ? qk_halfs : p_halfs;
         const size_t smem_bytes =
             static_cast<size_t>(4 * 16 * kBoardSquares) * sizeof(float)
-            + static_cast<size_t>(2 * kBoardSquares * d_head + kBoardSquares * kBoardSquares)
-                * sizeof(__half);
+            + (static_cast<size_t>(kBoardSquares * ld_d) + qk_or_p_halfs) * sizeof(__half);
         finn_mha_64x64_wmma_kernel<<<grid, block, smem_bytes, stream>>>(
             qkv,
             smolgen_bias,
@@ -553,7 +601,7 @@ extern "C" int finn_cuda_test_smolgen_mha(
     __half* d_smol_comp = nullptr;
     __half* d_smol_mid = nullptr;
     __half* d_smol_gen = nullptr;
-    float* d_bias = nullptr;
+    __half* d_bias = nullptr;
     __half* d_out = nullptr;
     cublasHandle_t cublas = nullptr;
 
@@ -566,7 +614,7 @@ extern "C" int finn_cuda_test_smolgen_mha(
     if (err == cudaSuccess) err = cudaMalloc(&d_smol_comp, smol_comp_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_smol_mid, smol_mid_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_smol_gen, smol_gen_elems * sizeof(__half));
-    if (err == cudaSuccess) err = cudaMalloc(&d_bias, bias_elems * sizeof(float));
+    if (err == cudaSuccess) err = cudaMalloc(&d_bias, bias_elems * sizeof(__half));
     if (err == cudaSuccess) err = cudaMalloc(&d_out, hidden_elems * sizeof(__half));
 
     if (err == cudaSuccess) {
@@ -612,6 +660,7 @@ extern "C" int finn_cuda_test_smolgen_mha(
             n_heads,
             smolgen_hidden,
             smolgen_gen_sz,
+            false,
             nullptr
         );
         err = st == CUBLAS_STATUS_SUCCESS ? cudaGetLastError() : cudaErrorUnknown;
