@@ -366,3 +366,52 @@ def test_train_and_export_fnnue_v4_pairwise_1536_uci(tmp_path: Path) -> None:
     assert any(ln.startswith("bestmove ") for ln in proc.stdout.splitlines())
 
 
+def test_codistill_and_weighted_packed_npz_training(tmp_path: Path) -> None:
+    from train.codistill_nnue import codistill_fens_to_nnue_npz
+    from train.models.looped_smolgen import LoopedSmolgenConfig, LoopedSmolgenNet
+    from train.train_nnue import (
+        KING_BUCKETS,
+        OUTPUT_BUCKETS,
+        pack_jsonl_to_nnue_npz,
+        train_nnue_packed_npz,
+    )
+
+    fens = [
+        STARTPOS_FEN,
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+        "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    ] * 8
+    cps = [15.0, -10.0, 45.0, 900.0] * 8
+
+    net = LoopedSmolgenNet(LoopedSmolgenConfig.micro())
+    codistill_npz = tmp_path / "codistill.npz"
+    st = codistill_fens_to_nnue_npz(
+        fens, cps, net, codistill_npz, alpha=0.25, batch_size=8, device="cpu"
+    )
+    assert int(st["records"]) == len(fens)
+    assert st["mean_weight"] >= 1.0
+
+    disagree_jsonl = tmp_path / "disagree.jsonl"
+    rows = [
+        {"fen": STARTPOS_FEN, "wdl_target": [0.4, 0.4, 0.2], "weight": 3.5},
+        {"fen": "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "wdl_target": [0.95, 0.04, 0.01], "weight": 5.0},
+    ] * 4
+    disagree_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    disagree_npz = tmp_path / "disagree.npz"
+    n_packed = pack_jsonl_to_nnue_npz([disagree_jsonl], disagree_npz)
+    assert n_packed == len(rows)
+
+    cfg = NnueTrainConfig(steps=10, batch_size=16, lr=5e-3, seed=7, device="cpu")
+    model, losses = train_nnue_packed_npz(
+        [codistill_npz, disagree_npz],
+        cfg,
+        epochs=4,
+        val_frac=0.0,
+        num_buckets=OUTPUT_BUCKETS,
+        king_buckets=KING_BUCKETS,
+        l1_size=128,
+        pairwise=True,
+    )
+    assert losses[-1] < losses[0]
+    assert model.pairwise and model.l1_size == 128

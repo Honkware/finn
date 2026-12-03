@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 import zlib
 from collections.abc import Sequence
@@ -753,6 +754,55 @@ def _build_padded_feature_matrix(
     return stm_pad, ntm_pad
 
 
+def pack_jsonl_to_nnue_npz(
+    jsonl_paths: Sequence[Path],
+    out_npz: Path,
+    *,
+    wdl_scale: float = float(EVAL_SCALE),
+    max_samples: int | None = None,
+) -> int:
+    """Convert JSONL NNUE samples (including Phase 4 disagreement logs) into a packed V1 CSR .npz shard."""
+    samples = load_jsonl_samples(jsonl_paths, max_samples=max_samples, king_buckets=1)
+    if not samples:
+        raise ValueError("no valid samples found in JSONL inputs")
+
+    w_idx_list: list[int] = []
+    b_idx_list: list[int] = []
+    w_offsets = np.empty(len(samples) + 1, dtype=np.int64)
+    b_offsets = np.empty(len(samples) + 1, dtype=np.int64)
+    stms = np.empty(len(samples), dtype=np.uint8)
+    cps = np.empty(len(samples), dtype=np.float32)
+    wdls = np.empty(len(samples), dtype=np.float32)
+    weights = np.empty(len(samples), dtype=np.float32)
+
+    w_offsets[0] = 0
+    b_offsets[0] = 0
+    for i, s in enumerate(samples):
+        w_idx_list.extend(s.white_feats)
+        b_idx_list.extend(s.black_feats)
+        w_offsets[i + 1] = len(w_idx_list)
+        b_offsets[i + 1] = len(b_idx_list)
+        stms[i] = s.stm
+        p = min(max(float(s.wdl_target), 1e-4), 1.0 - 1e-4)
+        wdls[i] = p
+        cps[i] = float(wdl_scale * math.log(p / (1.0 - p)))
+        weights[i] = float(s.weight)
+
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        out_npz,
+        w_indices=np.asarray(w_idx_list, dtype=np.int16),
+        w_offsets=w_offsets,
+        b_indices=np.asarray(b_idx_list, dtype=np.int16),
+        b_offsets=b_offsets,
+        stm=stms,
+        cp=cps,
+        wdl=wdls,
+        weight=weights,
+    )
+    return len(samples)
+
+
 def train_nnue_packed_npz(
     npz_paths: Sequence[Path],
     config: NnueTrainConfig,
@@ -764,13 +814,15 @@ def train_nnue_packed_npz(
     l1_size: int = L1_SIZE,
     pairwise: bool = False,
 ) -> tuple[ThreatNnue, list[float]]:
-    """Train ThreatNnue from packed CSR .npz shards with per-epoch shuffling and validation checkpointing."""
+    """Train ThreatNnue from packed CSR .npz shards with optional WDL targets and sample weights."""
     w_idx_parts: list[np.ndarray] = []
     b_idx_parts: list[np.ndarray] = []
     w_len_parts: list[np.ndarray] = []
     b_len_parts: list[np.ndarray] = []
     stm_parts: list[np.ndarray] = []
-    cp_parts: list[np.ndarray] = []
+    target_parts: list[np.ndarray] = []
+    weight_parts: list[np.ndarray] = []
+    has_non_unit_weights = False
 
     for path in npz_paths:
         with np.load(path) as data:
@@ -780,15 +832,30 @@ def train_nnue_packed_npz(
             b_idx_parts.append(np.asarray(data["b_indices"], dtype=np.int16))
             w_len_parts.append(np.diff(w_off))
             b_len_parts.append(np.diff(b_off))
-            stm_parts.append(np.asarray(data["stm"], dtype=np.uint8))
-            cp_parts.append(np.asarray(data["cp"], dtype=np.float32))
+            stms_i = np.asarray(data["stm"], dtype=np.uint8)
+            stm_parts.append(stms_i)
+            if "wdl" in data.files:
+                t_i = np.clip(np.asarray(data["wdl"], dtype=np.float32), 0.0, 1.0)
+            else:
+                cp_i = np.asarray(data["cp"], dtype=np.float32)
+                t_i = (1.0 / (1.0 + np.exp(-np.clip(cp_i, -4000.0, 4000.0) / config.wdl_scale))).astype(
+                    np.float32
+                )
+            target_parts.append(t_i)
+            if "weight" in data.files:
+                wt_i = np.clip(np.asarray(data["weight"], dtype=np.float32), 0.05, 50.0)
+                has_non_unit_weights = True
+            else:
+                wt_i = np.ones(stms_i.shape[0], dtype=np.float32)
+            weight_parts.append(wt_i)
 
     w_indices = np.concatenate(w_idx_parts)
     b_indices = np.concatenate(b_idx_parts)
     w_lens = np.concatenate(w_len_parts)
     b_lens = np.concatenate(b_len_parts)
     stms = np.concatenate(stm_parts)
-    cps = np.concatenate(cp_parts)
+    targets_np = np.concatenate(target_parts)
+    weights_np = np.concatenate(weight_parts)
 
     n = int(stms.shape[0])
     if n == 0:
@@ -807,9 +874,6 @@ def train_nnue_packed_npz(
     if king_buckets == KING_BUCKETS:
         stm_pad_np = _remap_padded_v1_to_v3(stm_pad_np)
         ntm_pad_np = _remap_padded_v1_to_v3(ntm_pad_np)
-    targets_np = (1.0 / (1.0 + np.exp(-np.clip(cps, -4000.0, 4000.0) / config.wdl_scale))).astype(
-        np.float32
-    )
 
     rng = np.random.default_rng(config.seed)
     perm_all = rng.permutation(n)
@@ -844,6 +908,7 @@ def train_nnue_packed_npz(
     stm_train = torch.from_numpy(stm_pad_np[train_idx]).to(device)
     ntm_train = torch.from_numpy(ntm_pad_np[train_idx]).to(device)
     targ_train = torch.from_numpy(targets_np[train_idx]).to(device)
+    wt_train = torch.from_numpy(weights_np[train_idx]).to(device) if has_non_unit_weights else None
 
     if n_val > 0:
         stm_val = torch.from_numpy(stm_pad_np[val_idx]).to(device)
@@ -864,7 +929,8 @@ def train_nnue_packed_npz(
             idx = order[start : min(n_train, start + batch_sz)]
             optimizer.zero_grad(set_to_none=True)
             eval_cp = net.forward_padded(stm_train[idx].long(), ntm_train[idx].long())
-            loss = wdl_sigmoid_mse(eval_cp, targ_train[idx], scale=config.wdl_scale)
+            batch_w = wt_train[idx] if wt_train is not None else None
+            loss = wdl_sigmoid_mse(eval_cp, targ_train[idx], batch_w, scale=config.wdl_scale)
             loss.backward()
             optimizer.step()
             scheduler.step()
