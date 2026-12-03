@@ -62,10 +62,14 @@ elif [[ -x "/usr/local/cuda/bin/nvcc" ]]; then
 fi
 
 fathom_src=""
-if [[ -n "${FATHOM_DIR:-}" && -f "${FATHOM_DIR}/src/tbprobe.c" ]]; then
+if [[ -n "${FATHOM_DIR:-}" && -f "${FATHOM_DIR}/tbprobe.c" ]]; then
+    fathom_src="${FATHOM_DIR}/tbprobe.c"
+elif [[ -n "${FATHOM_DIR:-}" && -f "${FATHOM_DIR}/src/tbprobe.c" ]]; then
     fathom_src="${FATHOM_DIR}/src/tbprobe.c"
 elif [[ -f "${repo_root}/third_party/fathom/src/tbprobe.c" ]]; then
     fathom_src="${repo_root}/third_party/fathom/src/tbprobe.c"
+elif [[ -f "${repo_root}/crates/finn-core/csrc/fathom/tbprobe.c" ]]; then
+    fathom_src="${repo_root}/crates/finn-core/csrc/fathom/tbprobe.c"
 fi
 
 cuda_enabled=0
@@ -88,6 +92,7 @@ if ((force_syzygy == 1)) || [[ -n "$fathom_src" ]]; then
         printf 'update.sh: --syzygy requested but Fathom tbprobe.c not found in third_party/fathom or FATHOM_DIR\n' >&2
         exit 1
     fi
+    export FATHOM_DIR="$(dirname -- "$fathom_src")"
     features+=(syzygy)
     syzygy_enabled=1
 fi
