@@ -701,3 +701,63 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
     }
 }
 
+#[test]
+fn see_ge_matches_static_exchange_eval_exhaustively() {
+    let fens = [
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "1k1r4/1pp4p/p7/4p3/8/P5P1/1PP4P/2K1R3 w - - 0 1",
+        "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 4 4",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
+        "4k3/2P5/8/3pP3/8/8/8/4K3 w - d6 0 1",
+    ];
+    let thresholds = [-900, -500, -200, -100, -1, 0, 1, 100, 200, 500, 900];
+    let mut list = MoveList::new();
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    let mut checked = 0usize;
+
+    for fen in fens {
+        let mut pos = Position::from_fen(fen).unwrap();
+        for _ in 0..40 {
+            pos.generate_legal_moves(&mut list);
+            if list.is_empty() {
+                break;
+            }
+            for &mv in list.as_slice() {
+                let exact = static_exchange_eval(&pos, mv);
+                for &t in &thresholds {
+                    assert_eq!(
+                        finn_ab::see_ge(&pos, mv, t),
+                        exact >= t,
+                        "see_ge mismatch on {} mv={} threshold={} exact={}",
+                        pos.to_fen(),
+                        mv.to_uci(),
+                        t,
+                        exact
+                    );
+                }
+                // Also test exact boundary thresholds (exact - 1, exact, exact + 1).
+                for t in [exact - 1, exact, exact + 1] {
+                    assert_eq!(
+                        finn_ab::see_ge(&pos, mv, t),
+                        exact >= t,
+                        "see_ge boundary mismatch on {} mv={} threshold={} exact={}",
+                        pos.to_fen(),
+                        mv.to_uci(),
+                        t,
+                        exact
+                    );
+                }
+                checked += 1;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mv = list.as_slice()[(rng as usize) % list.len()];
+            pos.make_move(mv);
+        }
+    }
+    assert!(checked > 4_000, "expected >4000 moves checked, got {checked}");
+}
+
+

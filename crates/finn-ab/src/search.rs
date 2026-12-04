@@ -1060,7 +1060,7 @@ impl TacticalSearcher {
                 if !mv.is_capture() && !mv.is_promotion() {
                     continue;
                 }
-                if static_exchange_eval(pos, mv) < see_threshold {
+                if !see_ge(pos, mv, see_threshold) {
                     continue;
                 }
                 let undo = pos.make_move(mv);
@@ -1293,15 +1293,18 @@ impl TacticalSearcher {
                         continue;
                     }
                     if depth <= 5
-                        && static_exchange_eval(&self.acc_step_pos[ply], mv)
-                            < -55 * (depth as i32) * (depth as i32)
+                        && !see_ge(
+                            &self.acc_step_pos[ply],
+                            mv,
+                            -55 * (depth as i32) * (depth as i32),
+                        )
                     {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
                 } else if !mv.is_promotion()
                     && depth <= 6
-                    && static_exchange_eval(&self.acc_step_pos[ply], mv) < -85 * (depth as i32)
+                    && !see_ge(&self.acc_step_pos[ply], mv, -85 * (depth as i32))
                 {
                     pos.unmake_move(mv, undo);
                     continue;
@@ -1685,10 +1688,10 @@ impl TacticalSearcher {
                     if stand_pat + victim_val + 200 < alpha {
                         continue;
                     }
-                    if static_exchange_eval(pos, mv) < 0 {
+                    if !see_ge(pos, mv, 0) {
                         continue;
                     }
-                } else if !is_cap_or_promo && static_exchange_eval(pos, mv) < 0 {
+                } else if !is_cap_or_promo && !see_ge(pos, mv, 0) {
                     continue;
                 }
             }
@@ -2056,6 +2059,103 @@ pub fn static_exchange_eval(pos: &Position, mv: Move) -> i32 {
         gain[d] = -(-gain[d]).max(gain[d + 1]);
     }
     gain[0]
+}
+
+/// Fast threshold Static Exchange Evaluation returning `static_exchange_eval(pos, mv) >= threshold`.
+/// Short-circuits before bitboard attacker scans whenever the initial gain or losing the moved
+/// piece already decides the threshold, and terminates early on stand-pat cutoffs.
+#[inline]
+pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
+    let from = mv.from();
+    let to = mv.to();
+    let kind = mv.kind();
+
+    let Some((us, mover)) = pos.piece_on(from) else {
+        return 0 >= threshold;
+    };
+
+    let initial_victim = if kind == MoveKind::EnPassant {
+        SEE_VALUES[Piece::Pawn.index()]
+    } else if mv.is_capture() {
+        pos.piece_on(to)
+            .map(|(_, p)| SEE_VALUES[p.index()])
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let placed = mv.promotion_piece().unwrap_or(mover);
+    let promo_delta = if mv.is_promotion() {
+        SEE_VALUES[placed.index()] - SEE_VALUES[Piece::Pawn.index()]
+    } else {
+        0
+    };
+
+    let mut swap = initial_victim + promo_delta - threshold;
+    if swap < 0 {
+        return false;
+    }
+    swap = SEE_VALUES[placed.index()] - swap;
+    if swap <= 0 {
+        return true;
+    }
+
+    let mut occ = pos.occupancy() ^ from.bit();
+    if kind == MoveKind::EnPassant {
+        let cap_sq = if us == Color::White {
+            Square(to.0 - 8)
+        } else {
+            Square(to.0 + 8)
+        };
+        occ ^= cap_sq.bit();
+    }
+
+    let queens = pos.piece_bb[Piece::Queen.index()];
+    let diag_sliders = pos.piece_bb[Piece::Bishop.index()] | queens;
+    let ortho_sliders = pos.piece_bb[Piece::Rook.index()] | queens;
+
+    let mut attackers = attackers_to(pos, to, occ);
+    let mut side = us;
+    let mut res = true;
+
+    for _ in 0..31 {
+        side = side.flip();
+        let side_atk = attackers & pos.color_bb[side.index()];
+        if side_atk == 0 {
+            break;
+        }
+
+        let mut picked_piece = Piece::King;
+        let mut picked_bit = 0u64;
+        for piece in Piece::ALL {
+            let bb = side_atk & pos.piece_bb[piece.index()];
+            if bb != 0 {
+                picked_piece = piece;
+                picked_bit = bb.isolate_lowest_one();
+                break;
+            }
+        }
+        if picked_bit == 0 {
+            break;
+        }
+
+        res = !res;
+        swap = SEE_VALUES[picked_piece.index()] - swap;
+        if (res && swap <= 0) || (!res && swap < 0) {
+            break;
+        }
+
+        occ ^= picked_bit;
+        if matches!(picked_piece, Piece::Pawn | Piece::Bishop | Piece::Queen) {
+            attackers |= bishop_attacks(to, occ) & diag_sliders;
+        }
+        if matches!(picked_piece, Piece::Rook | Piece::Queen) {
+            attackers |= rook_attacks(to, occ) & ortho_sliders;
+        }
+        attackers &= occ;
+    }
+
+    res
 }
 
 #[inline]
