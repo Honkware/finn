@@ -249,16 +249,144 @@ impl Tier2Queue {
     }
 }
 
+type PoolTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: VecDeque<PoolTask>,
+    active: usize,
+    shutdown: bool,
+}
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct ActiveGuard<'a> {
+    inner: &'a PoolInner,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active -= 1;
+        if state.active == 0 && state.queue.is_empty() {
+            self.inner.done_cv.notify_all();
+        }
+    }
+}
+
+struct WorkerPool {
+    inner: Arc<PoolInner>,
+    handles: Vec<thread::JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(num_threads: usize) -> Self {
+        let count = num_threads.max(1);
+        let inner = Arc::new(PoolInner {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::with_capacity(count * 2),
+                active: 0,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let shared = Arc::clone(&inner);
+            handles.push(thread::spawn(move || {
+                loop {
+                    let task = {
+                        let mut state = shared
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                break Some(job);
+                            }
+                            if state.shutdown {
+                                break None;
+                            }
+                            state = shared
+                                .work_cv
+                                .wait(state)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                    };
+                    let Some(task) = task else {
+                        break;
+                    };
+                    let _guard = ActiveGuard { inner: &shared };
+                    task();
+                }
+            }));
+        }
+        Self { inner, handles }
+    }
+
+    fn submit(&self, task: impl FnOnce() + Send + 'static) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active += 1;
+        state.queue.push_back(Box::new(task));
+        self.inner.work_cv.notify_one();
+    }
+
+    fn wait_all(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.active > 0 || !state.queue.is_empty() {
+            state = self
+                .inner
+                .done_cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.shutdown = true;
+            self.inner.work_cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Heterogeneous GPU-MCGS + CPU Threat-NNUE Alpha-Beta search coordinator.
 pub struct HybridEngine {
-    config: HybridConfig,
+    config: Arc<HybridConfig>,
     backend: Arc<EvalBackend>,
     nnue: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
     cache: Arc<NeuralCache>,
     tb: Arc<SyzygyTablebase>,
-    mcgs: McgsSearch,
-    ab_pool: Mutex<Vec<TacticalSearcher>>,
+    mcgs: Arc<McgsSearch>,
+    ab_pool: Arc<Mutex<Vec<TacticalSearcher>>>,
+    worker_pool: WorkerPool,
     last_root_mlh: Option<f32>,
     disagree_log: Option<DisagreeLogHandle>,
     selfplay_log: Option<DisagreeLogHandle>,
@@ -327,15 +455,19 @@ impl HybridEngine {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .and_then(open_append_log);
+        let pool_threads = (config.gpu_threads.max(1) + config.cpu_threads)
+            .max(config.cpu_threads.clamp(1, 64));
+        let worker_pool = WorkerPool::new(pool_threads);
         Self {
-            config,
+            config: Arc::new(config),
             backend: Arc::new(backend),
             nnue: Arc::new(nnue),
             tt,
             cache,
             tb: Arc::new(tb),
-            mcgs,
-            ab_pool: Mutex::new(Vec::new()),
+            mcgs: Arc::new(mcgs),
+            ab_pool: Arc::new(Mutex::new(Vec::new())),
+            worker_pool,
             last_root_mlh: None,
             disagree_log,
             selfplay_log,
@@ -371,7 +503,9 @@ impl HybridEngine {
     }
 
     pub fn clear(&mut self) {
-        self.mcgs.reset();
+        Arc::get_mut(&mut self.mcgs)
+            .expect("mcgs idle between searches")
+            .reset();
         self.tt.clear();
         self.cache.clear();
         self.ab_pool
@@ -393,7 +527,7 @@ impl HybridEngine {
         F: FnMut(&SearchInfo),
     {
         let start = Instant::now();
-        let stats = AtomicStats::default();
+        let stats = Arc::new(AtomicStats::default());
 
         let mut root_moves = MoveList::new();
         root_pos.generate_legal_moves(&mut root_moves);
@@ -422,7 +556,9 @@ impl HybridEngine {
             };
         }
 
-        let root_id = self.mcgs.prepare_root(root_pos);
+        let root_id = Arc::get_mut(&mut self.mcgs)
+            .expect("mcgs idle between searches")
+            .prepare_root(root_pos);
         let initial_root_visits = self
             .mcgs
             .arena()
@@ -522,11 +658,11 @@ impl HybridEngine {
 
         let num_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let max_batch = self.config.max_batch_size.clamp(1, 512);
-        let tier2_queues: Vec<Tier2Queue> = (0..num_gpus)
-            .map(|_| Tier2Queue::new(max_batch.saturating_mul(4).max(32)))
+        let tier2_queues: Vec<Arc<Tier2Queue>> = (0..num_gpus)
+            .map(|_| Arc::new(Tier2Queue::new(max_batch.saturating_mul(4).max(32))))
             .collect();
-        let ab_queue = BoundedAbQueue::new(AB_QUEUE_CAPACITY);
-        let local_stop = AtomicBool::new(false);
+        let ab_queue = Arc::new(BoundedAbQueue::new(AB_QUEUE_CAPACITY));
+        let local_stop = Arc::new(AtomicBool::new(false));
 
         // Expand root via cache or Tier-1 so edges exist before workers and root AB probe run.
         let root_gpu_q = self.init_root_eval(
@@ -546,12 +682,12 @@ impl HybridEngine {
             &stop,
             &stats,
         );
-        let root_ab_state = Mutex::new(RootAbState {
+        let root_ab_state = Arc::new(Mutex::new(RootAbState {
             best_move: init_ab_best,
             score_cp: init_ab_cp,
             depth: init_ab_depth,
-        });
-        let rev_history_hashes = reversible_history_hashes(&root_history);
+        }));
+        let rev_history_hashes: Arc<[u64]> = Arc::from(reversible_history_hashes(&root_history));
 
         if !root_proved && !stop.load(Ordering::Relaxed) {
             let gpu_threads = self.config.gpu_threads.max(1);
@@ -562,301 +698,304 @@ impl HybridEngine {
                 0
             };
             let leaf_ab_threads = cpu_threads.saturating_sub(root_ab_threads);
+            let root_pos_copy = *root_pos;
+            let root_history_arc: Arc<[Position]> = Arc::from(root_history.as_slice());
 
-            thread::scope(|scope| {
-                for tid in 0..gpu_threads {
-                    let gpu_id = tid % num_gpus;
-                    let mcgs = &self.mcgs;
-                    let config = &self.config;
-                    let backend = Arc::clone(&self.backend);
-                    let nnue = Arc::clone(&self.nnue);
-                    let tt = Arc::clone(&self.tt);
-                    let cache = Arc::clone(&self.cache);
-                    let tb = Arc::clone(&self.tb);
-                    let ab_pool = &self.ab_pool;
-                    let ab_q = &ab_queue;
-                    let t2_q = &tier2_queues[gpu_id];
-                    let stats_ref = &stats;
-                    let local_stop_ref = &local_stop;
-                    let ext_stop = Arc::clone(&stop);
-                    let root_hist_ref = &root_history;
+            for tid in 0..gpu_threads {
+                let gpu_id = tid % num_gpus;
+                let mcgs = Arc::clone(&self.mcgs);
+                let config = Arc::clone(&self.config);
+                let backend = Arc::clone(&self.backend);
+                let nnue = Arc::clone(&self.nnue);
+                let tt = Arc::clone(&self.tt);
+                let cache = Arc::clone(&self.cache);
+                let tb = Arc::clone(&self.tb);
+                let ab_pool = Arc::clone(&self.ab_pool);
+                let ab_q = Arc::clone(&ab_queue);
+                let t2_q = Arc::clone(&tier2_queues[gpu_id]);
+                let stats_ref = Arc::clone(&stats);
+                let local_stop_ref = Arc::clone(&local_stop);
+                let ext_stop = Arc::clone(&stop);
+                let root_hist_ref = Arc::clone(&root_history_arc);
 
-                    scope.spawn(move || {
-                        gpu_feeder_worker(
-                            gpu_id,
-                            root_id,
-                            root_pos,
-                            root_hist_ref,
-                            limits,
-                            config,
-                            mcgs,
-                            &backend,
-                            nnue,
-                            tt,
-                            &cache,
-                            &tb,
-                            ab_pool,
-                            t2_q,
-                            ab_q,
-                            stats_ref,
-                            local_stop_ref,
-                            &ext_stop,
-                        );
-                    });
-                }
+                self.worker_pool.submit(move || {
+                    gpu_feeder_worker(
+                        gpu_id,
+                        root_id,
+                        &root_pos_copy,
+                        &root_hist_ref,
+                        limits,
+                        &config,
+                        &mcgs,
+                        &backend,
+                        nnue,
+                        tt,
+                        &cache,
+                        &tb,
+                        &ab_pool,
+                        &t2_q,
+                        &ab_q,
+                        &stats_ref,
+                        &local_stop_ref,
+                        &ext_stop,
+                    );
+                });
+            }
 
-                for r_idx in 0..root_ab_threads {
-                    let mcgs = &self.mcgs;
-                    let config = &self.config;
-                    let nnue = Arc::clone(&self.nnue);
-                    let tt = Arc::clone(&self.tt);
-                    let tb = Arc::clone(&self.tb);
-                    let ab_pool = &self.ab_pool;
-                    let ab_q = &ab_queue;
-                    let stats_ref = &stats;
-                    let local_stop_ref = &local_stop;
-                    let ext_stop = Arc::clone(&stop);
-                    let root_state_ref = &root_ab_state;
-                    let hist_hashes_ref = &rev_history_hashes;
-                    let start_d = init_ab_depth
-                        .saturating_add(1)
-                        .saturating_add((r_idx as u8) & 1)
-                        .max(4);
+            for r_idx in 0..root_ab_threads {
+                let mcgs = Arc::clone(&self.mcgs);
+                let config = Arc::clone(&self.config);
+                let nnue = Arc::clone(&self.nnue);
+                let tt = Arc::clone(&self.tt);
+                let tb = Arc::clone(&self.tb);
+                let ab_pool = Arc::clone(&self.ab_pool);
+                let ab_q = Arc::clone(&ab_queue);
+                let stats_ref = Arc::clone(&stats);
+                let local_stop_ref = Arc::clone(&local_stop);
+                let ext_stop = Arc::clone(&stop);
+                let root_state_ref = Arc::clone(&root_ab_state);
+                let hist_hashes_ref = Arc::clone(&rev_history_hashes);
+                let start_d = init_ab_depth
+                    .saturating_add(1)
+                    .saturating_add((r_idx as u8) & 1)
+                    .max(4);
 
-                    scope.spawn(move || {
-                        cpu_root_ab_worker(
-                            r_idx,
-                            start_d,
-                            root_id,
-                            root_pos,
-                            hist_hashes_ref,
-                            root_gpu_q,
-                            config,
-                            mcgs,
-                            nnue,
-                            tt,
-                            tb,
-                            ab_pool,
-                            ab_q,
-                            root_state_ref,
-                            stats_ref,
-                            local_stop_ref,
-                            &ext_stop,
-                        );
-                    });
-                }
+                self.worker_pool.submit(move || {
+                    cpu_root_ab_worker(
+                        r_idx,
+                        start_d,
+                        root_id,
+                        &root_pos_copy,
+                        &hist_hashes_ref,
+                        root_gpu_q,
+                        &config,
+                        &mcgs,
+                        nnue,
+                        tt,
+                        tb,
+                        &ab_pool,
+                        &ab_q,
+                        &root_state_ref,
+                        &stats_ref,
+                        &local_stop_ref,
+                        &ext_stop,
+                    );
+                });
+            }
 
-                for _ in 0..leaf_ab_threads {
-                    let mcgs = &self.mcgs;
-                    let config = &self.config;
-                    let nnue = Arc::clone(&self.nnue);
-                    let tt = Arc::clone(&self.tt);
-                    let tb = Arc::clone(&self.tb);
-                    let ab_pool = &self.ab_pool;
-                    let ab_q = &ab_queue;
-                    let stats_ref = &stats;
-                    let local_stop_ref = &local_stop;
-                    let ext_stop = Arc::clone(&stop);
-                    let log_ref = self.disagree_log.as_ref().map(Arc::clone);
+            for _ in 0..leaf_ab_threads {
+                let mcgs = Arc::clone(&self.mcgs);
+                let config = Arc::clone(&self.config);
+                let nnue = Arc::clone(&self.nnue);
+                let tt = Arc::clone(&self.tt);
+                let tb = Arc::clone(&self.tb);
+                let ab_pool = Arc::clone(&self.ab_pool);
+                let ab_q = Arc::clone(&ab_queue);
+                let stats_ref = Arc::clone(&stats);
+                let local_stop_ref = Arc::clone(&local_stop);
+                let ext_stop = Arc::clone(&stop);
+                let log_ref = self.disagree_log.as_ref().map(Arc::clone);
 
-                    scope.spawn(move || {
-                        cpu_ab_worker(
-                            config,
-                            mcgs,
-                            nnue,
-                            tt,
-                            tb,
-                            ab_pool,
-                            ab_q,
-                            stats_ref,
-                            local_stop_ref,
-                            &ext_stop,
-                            log_ref.as_ref(),
-                        );
-                    });
-                }
+                self.worker_pool.submit(move || {
+                    cpu_ab_worker(
+                        &config,
+                        &mcgs,
+                        nnue,
+                        tt,
+                        tb,
+                        &ab_pool,
+                        &ab_q,
+                        &stats_ref,
+                        &local_stop_ref,
+                        &ext_stop,
+                        log_ref.as_ref(),
+                    );
+                });
+            }
 
-                // Coordinator monitor loop handles root watchdog probes, smart pruning,
-                // instability extensions, periodic SearchInfo updates, and shutdown.
-                let mut last_info_at = Instant::now();
-                let mut last_reported_depth = 0u32;
-                let mut watchdog_next_visits = WATCHDOG_INITIAL_VISITS;
-                let mut watchdog_probed: Vec<(NodeId, u8)> = Vec::new();
-                let mut last_best_move = self
-                    .mcgs
-                    .select_best_move_with_history(root_id, root_pos, &root_history)
-                    .map(|c| c.mv);
-                let mut last_flip_at_ms = 0u64;
-                let mut last_disagree_count = stats.disagree_triggers.load(Ordering::Relaxed);
-                let mut last_disagree_at_ms = 0u64;
+            // Coordinator monitor loop handles root watchdog probes, smart pruning,
+            // instability extensions, periodic SearchInfo updates, and shutdown.
+            let mut last_info_at = Instant::now();
+            let mut last_reported_depth = 0u32;
+            let mut watchdog_next_visits = WATCHDOG_INITIAL_VISITS;
+            let mut watchdog_probed: Vec<(NodeId, u8)> = Vec::new();
+            let mut last_best_move = self
+                .mcgs
+                .select_best_move_with_history(root_id, root_pos, &root_history)
+                .map(|c| c.mv);
+            let mut last_flip_at_ms = 0u64;
+            let mut last_disagree_count = stats.disagree_triggers.load(Ordering::Relaxed);
+            let mut last_disagree_at_ms = 0u64;
 
-                loop {
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
-                    let cur_nodes = stats.nodes.load(Ordering::Relaxed);
+            loop {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let cur_nodes = stats.nodes.load(Ordering::Relaxed);
 
-                    if let Some(choice) =
-                        self.mcgs
-                            .select_best_move_with_history(root_id, root_pos, &root_history)
+                if let Some(choice) =
+                    self.mcgs
+                        .select_best_move_with_history(root_id, root_pos, &root_history)
+                {
+                    if let Some(prev) = last_best_move
+                        && prev != choice.mv
                     {
-                        if let Some(prev) = last_best_move
-                            && prev != choice.mv
-                        {
-                            last_flip_at_ms = elapsed_ms.max(1);
-                        }
-                        last_best_move = Some(choice.mv);
-                        if leaf_ab_threads > 0 {
-                            let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
-                            enqueue_single_root_move_probe(
-                                &self.mcgs,
-                                root_id,
-                                root_pos,
-                                choice.mv,
-                                probe_depth,
-                                &ab_queue,
-                                &mut watchdog_probed,
-                            );
-                        }
+                        last_flip_at_ms = elapsed_ms.max(1);
                     }
-                    let cur_disagree = stats.disagree_triggers.load(Ordering::Relaxed);
-                    if cur_disagree > last_disagree_count {
-                        last_disagree_count = cur_disagree;
-                        last_disagree_at_ms = elapsed_ms.max(1);
-                    }
-
+                    last_best_move = Some(choice.mv);
                     if leaf_ab_threads > 0 {
-                        let delta_root_visits = self
-                            .mcgs
-                            .arena()
-                            .node(root_id)
-                            .visits
-                            .load(Ordering::Relaxed)
-                            .saturating_sub(initial_root_visits);
-                        if delta_root_visits >= watchdog_next_visits {
-                            let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
-                            enqueue_root_watchdog_probes(
-                                &self.mcgs,
-                                root_id,
-                                root_pos,
-                                probe_depth,
-                                &ab_queue,
-                                &mut watchdog_probed,
-                            );
-                            while watchdog_next_visits <= delta_root_visits {
-                                watchdog_next_visits = watchdog_next_visits.saturating_mul(4);
-                            }
-                        }
-                    }
-
-                    let stability = self.mcgs.root_stability(root_id);
-                    let root_done = stability.is_proved;
-                    let hard_time_hit = limits.max_time_ms.is_some_and(|ms| {
-                        let reserve = if cpu_threads > 0 {
-                            (ms / 10).min(20)
-                        } else {
-                            0
-                        };
-                        elapsed_ms >= ms.saturating_sub(reserve)
-                    });
-                    let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
-                    let ext_hit = stop.load(Ordering::Relaxed);
-
-                    let cur_ab_depth = root_ab_state
-                        .lock()
-                        .map(|s| s.depth as u32)
-                        .unwrap_or(0);
-                    let depth_hit = limits.max_depth.is_some_and(|max_d| {
-                        let sel = stats.seldepth.load(Ordering::Relaxed);
-                        compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth) >= max_d
-                    });
-
-                    let mut soft_stop_hit = false;
-                    if let Some(soft_ms) = limits.soft_time_ms {
-                        let top2_disagree = root_top2_has_disagreement(
+                        let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
+                        enqueue_single_root_move_probe(
                             &self.mcgs,
                             root_id,
-                            self.config.disagree_tau,
+                            root_pos,
+                            choice.mv,
+                            probe_depth,
+                            &ab_queue,
+                            &mut watchdog_probed,
                         );
-                        let recent_window_ms = (soft_ms / 3).clamp(40, 250);
-                        let recent_disagree = last_disagree_at_ms > 0
-                            && elapsed_ms.saturating_sub(last_disagree_at_ms) <= recent_window_ms;
+                    }
+                }
+                let cur_disagree = stats.disagree_triggers.load(Ordering::Relaxed);
+                if cur_disagree > last_disagree_count {
+                    last_disagree_count = cur_disagree;
+                    last_disagree_at_ms = elapsed_ms.max(1);
+                }
 
-                        if elapsed_ms < soft_ms {
-                            let min_prune_ms = (soft_ms * 35 / 100).max(1);
-                            if elapsed_ms >= min_prune_ms
-                                && cur_nodes >= 32
-                                && stability.total_visits > 0
-                            {
-                                let rem_ms = soft_ms.saturating_sub(elapsed_ms);
-                                let visits_per_ms = cur_nodes as f64 / elapsed_ms.max(1) as f64;
-                                let rem_est = (visits_per_ms * rem_ms as f64 * 1.10).ceil() as u64;
-                                let uncatchable = (stability.best_visits as u64)
-                                    > (stability.second_visits as u64).saturating_add(rem_est);
-                                let q_safe = stability.best_q >= stability.second_q - 0.02;
-                                if uncatchable && q_safe && !top2_disagree && !recent_disagree {
-                                    soft_stop_hit = true;
-                                }
-                            }
-                        } else {
-                            let flip_window_ms = (soft_ms / 2).max(100);
-                            let flipped_recently = last_flip_at_ms > 0
-                                && elapsed_ms.saturating_sub(last_flip_at_ms) <= flip_window_ms;
-                            let close_q = stability.second_visits > 0
-                                && (stability.best_q - stability.second_q).abs() < 0.04;
-                            let unstable =
-                                flipped_recently || close_q || recent_disagree || top2_disagree;
-                            let can_extend =
-                                limits.max_time_ms.is_some_and(|hard| elapsed_ms < hard);
-                            if !unstable || !can_extend {
+                if leaf_ab_threads > 0 {
+                    let delta_root_visits = self
+                        .mcgs
+                        .arena()
+                        .node(root_id)
+                        .visits
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(initial_root_visits);
+                    if delta_root_visits >= watchdog_next_visits {
+                        let probe_depth = self.config.ab_probe_depth.min(WATCHDOG_MAX_DEPTH);
+                        enqueue_root_watchdog_probes(
+                            &self.mcgs,
+                            root_id,
+                            root_pos,
+                            probe_depth,
+                            &ab_queue,
+                            &mut watchdog_probed,
+                        );
+                        while watchdog_next_visits <= delta_root_visits {
+                            watchdog_next_visits = watchdog_next_visits.saturating_mul(4);
+                        }
+                    }
+                }
+
+                let stability = self.mcgs.root_stability(root_id);
+                let root_done = stability.is_proved;
+                let hard_time_hit = limits.max_time_ms.is_some_and(|ms| {
+                    let reserve = if cpu_threads > 0 {
+                        (ms / 10).min(20)
+                    } else {
+                        0
+                    };
+                    elapsed_ms >= ms.saturating_sub(reserve)
+                });
+                let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n);
+                let ext_hit = stop.load(Ordering::Relaxed);
+
+                let cur_ab_depth = root_ab_state
+                    .lock()
+                    .map(|s| s.depth as u32)
+                    .unwrap_or(0);
+                let depth_hit = limits.max_depth.is_some_and(|max_d| {
+                    let sel = stats.seldepth.load(Ordering::Relaxed);
+                    compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth) >= max_d
+                });
+
+                let mut soft_stop_hit = false;
+                if let Some(soft_ms) = limits.soft_time_ms {
+                    let top2_disagree = root_top2_has_disagreement(
+                        &self.mcgs,
+                        root_id,
+                        self.config.disagree_tau,
+                    );
+                    let recent_window_ms = (soft_ms / 3).clamp(40, 250);
+                    let recent_disagree = last_disagree_at_ms > 0
+                        && elapsed_ms.saturating_sub(last_disagree_at_ms) <= recent_window_ms;
+
+                    if elapsed_ms < soft_ms {
+                        let min_prune_ms = (soft_ms * 35 / 100).max(1);
+                        if elapsed_ms >= min_prune_ms
+                            && cur_nodes >= 32
+                            && stability.total_visits > 0
+                        {
+                            let rem_ms = soft_ms.saturating_sub(elapsed_ms);
+                            let visits_per_ms = cur_nodes as f64 / elapsed_ms.max(1) as f64;
+                            let rem_est = (visits_per_ms * rem_ms as f64 * 1.10).ceil() as u64;
+                            let uncatchable = (stability.best_visits as u64)
+                                > (stability.second_visits as u64).saturating_add(rem_est);
+                            let q_safe = stability.best_q >= stability.second_q - 0.02;
+                            if uncatchable && q_safe && !top2_disagree && !recent_disagree {
                                 soft_stop_hit = true;
                             }
                         }
+                    } else {
+                        let flip_window_ms = (soft_ms / 2).max(100);
+                        let flipped_recently = last_flip_at_ms > 0
+                            && elapsed_ms.saturating_sub(last_flip_at_ms) <= flip_window_ms;
+                        let close_q = stability.second_visits > 0
+                            && (stability.best_q - stability.second_q).abs() < 0.04;
+                        let unstable =
+                            flipped_recently || close_q || recent_disagree || top2_disagree;
+                        let can_extend =
+                            limits.max_time_ms.is_some_and(|hard| elapsed_ms < hard);
+                        if !unstable || !can_extend {
+                            soft_stop_hit = true;
+                        }
                     }
-
-                    if ext_hit
-                        || hard_time_hit
-                        || soft_stop_hit
-                        || nodes_hit
-                        || depth_hit
-                        || root_done
-                    {
-                        local_stop.store(true, Ordering::Release);
-                        ab_queue.notify_all();
-                        break;
-                    }
-
-                    let sel = stats.seldepth.load(Ordering::Relaxed);
-                    let approx_d = compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth);
-                    if last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
-                        || approx_d > last_reported_depth
-                    {
-                        let info = self.build_search_info(
-                            root_id,
-                            root_pos,
-                            &root_history,
-                            cur_ab_depth,
-                            &stats,
-                            start,
-                        );
-                        last_reported_depth = info.depth;
-                        on_info(&info);
-                        last_info_at = Instant::now();
-                    }
-
-                    let next_deadline = match (limits.soft_time_ms, limits.max_time_ms) {
-                        (Some(s), Some(h)) if elapsed_ms < s => Some(s.min(h)),
-                        (Some(s), None) if elapsed_ms < s => Some(s),
-                        (_, Some(h)) => Some(h),
-                        _ => None,
-                    };
-                    let sleep_ms = match next_deadline {
-                        Some(deadline) => deadline
-                            .saturating_sub(elapsed_ms)
-                            .clamp(1, COORDINATOR_POLL_MS),
-                        None => COORDINATOR_POLL_MS,
-                    };
-                    thread::sleep(Duration::from_millis(sleep_ms));
                 }
-            });
+
+                if ext_hit
+                    || hard_time_hit
+                    || soft_stop_hit
+                    || nodes_hit
+                    || depth_hit
+                    || root_done
+                {
+                    local_stop.store(true, Ordering::Release);
+                    ab_queue.notify_all();
+                    break;
+                }
+
+                let sel = stats.seldepth.load(Ordering::Relaxed);
+                let approx_d = compute_nominal_depth(cur_nodes, 0, sel).max(cur_ab_depth);
+                if last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
+                    || approx_d > last_reported_depth
+                {
+                    let info = self.build_search_info(
+                        root_id,
+                        root_pos,
+                        &root_history,
+                        cur_ab_depth,
+                        &stats,
+                        start,
+                    );
+                    last_reported_depth = info.depth;
+                    on_info(&info);
+                    last_info_at = Instant::now();
+                }
+
+                let next_deadline = match (limits.soft_time_ms, limits.max_time_ms) {
+                    (Some(s), Some(h)) if elapsed_ms < s => Some(s.min(h)),
+                    (Some(s), None) if elapsed_ms < s => Some(s),
+                    (_, Some(h)) => Some(h),
+                    _ => None,
+                };
+                let sleep_ms = match next_deadline {
+                    Some(deadline) => deadline
+                        .saturating_sub(elapsed_ms)
+                        .clamp(1, COORDINATOR_POLL_MS),
+                    None => COORDINATOR_POLL_MS,
+                };
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            local_stop.store(true, Ordering::Release);
+            ab_queue.notify_all();
+            self.worker_pool.wait_all();
         }
 
         let final_ab = root_ab_state
@@ -957,16 +1096,16 @@ impl HybridEngine {
 
         let threads = self.config.cpu_threads.clamp(1, 64);
         let max_depth = limits.max_depth.unwrap_or(64).clamp(1, 64) as u8;
-        let rev_hashes = reversible_history_hashes(root_history);
-        let local_stop = AtomicBool::new(false);
-        let total_nodes = AtomicU64::new(0);
-        let best_state = Mutex::new(AbOnlyBest {
+        let rev_hashes: Arc<[u64]> = Arc::from(reversible_history_hashes(root_history));
+        let local_stop = Arc::new(AtomicBool::new(false));
+        let total_nodes = Arc::new(AtomicU64::new(0));
+        let best_state = Arc::new(Mutex::new(AbOnlyBest {
             best_move: root_moves[0],
             score_cp: 0,
             depth: 0,
             is_mate: false,
             mate_plies: 0,
-        });
+        }));
 
         let build_info = |st: AbOnlyBest, nodes: u64| -> SearchInfo {
             let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1005,104 +1144,104 @@ impl HybridEngine {
             }
         };
 
-        thread::scope(|scope| {
-            for tid in 0..threads {
-                let nnue = Arc::clone(&self.nnue);
-                let tt = Arc::clone(&self.tt);
-                let tb = Arc::clone(&self.tb);
-                let ab_pool = &self.ab_pool;
-                let hashes_ref = &rev_hashes;
-                let best_ref = &best_state;
-                let nodes_ref = &total_nodes;
-                let local_stop_ref = &local_stop;
-                let ext_stop = Arc::clone(&stop);
+        let root_pos_copy = *root_pos;
+        for tid in 0..threads {
+            let nnue = Arc::clone(&self.nnue);
+            let tt = Arc::clone(&self.tt);
+            let tb = Arc::clone(&self.tb);
+            let ab_pool = Arc::clone(&self.ab_pool);
+            let hashes_ref = Arc::clone(&rev_hashes);
+            let best_ref = Arc::clone(&best_state);
+            let nodes_ref = Arc::clone(&total_nodes);
+            let local_stop_ref = Arc::clone(&local_stop);
+            let ext_stop = Arc::clone(&stop);
 
-                scope.spawn(move || {
-                    let mut searcher = acquire_searcher(ab_pool, &nnue, &tt, &tb, tid);
-                    let mut prev_nodes = 0u64;
-                    let worker_stop = AtomicBool::new(false);
-                    let start_d = 1u8.saturating_add((tid as u8) & 1).min(max_depth);
+            self.worker_pool.submit(move || {
+                let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
+                let mut prev_nodes = 0u64;
+                let worker_stop = AtomicBool::new(false);
+                let start_d = 1u8.saturating_add((tid as u8) & 1).min(max_depth);
 
-                    let _ = searcher.iterative_deepen_root(
-                        root_pos,
-                        hashes_ref,
-                        start_d,
-                        max_depth,
-                        local_stop_ref,
-                        &[],
-                        |probe| {
-                            let delta = probe.nodes.saturating_sub(prev_nodes);
-                            prev_nodes = probe.nodes;
-                            let cur_total =
-                                nodes_ref.fetch_add(delta, Ordering::Relaxed) + delta;
-                            if probe.best_move != Move::NONE {
-                                let mut guard = best_ref
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if probe.depth > guard.depth
-                                    || (probe.depth == guard.depth && tid == 0)
-                                    || (probe.is_mate && !guard.is_mate)
-                                {
-                                    *guard = AbOnlyBest {
-                                        best_move: probe.best_move,
-                                        score_cp: probe.score_cp,
-                                        depth: probe.depth,
-                                        is_mate: probe.is_mate,
-                                        mate_plies: probe.mate_plies,
-                                    };
-                                }
-                            }
-                            if ext_stop.load(Ordering::Relaxed)
-                                || limits.max_nodes.is_some_and(|n| cur_total >= n)
-                                || (probe.is_mate
-                                    && probe.depth >= 2
-                                    && (probe.mate_plies.unsigned_abs() as u8) <= probe.depth)
+                let _ = searcher.iterative_deepen_root(
+                    &root_pos_copy,
+                    &hashes_ref,
+                    start_d,
+                    max_depth,
+                    &local_stop_ref,
+                    &[],
+                    |probe| {
+                        let delta = probe.nodes.saturating_sub(prev_nodes);
+                        prev_nodes = probe.nodes;
+                        let cur_total = nodes_ref.fetch_add(delta, Ordering::Relaxed) + delta;
+                        if probe.best_move != Move::NONE {
+                            let mut guard = best_ref
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if probe.depth > guard.depth
+                                || (probe.depth == guard.depth && tid == 0)
+                                || (probe.is_mate && !guard.is_mate)
                             {
-                                worker_stop.store(true, Ordering::Release);
-                                local_stop_ref.store(true, Ordering::Release);
+                                *guard = AbOnlyBest {
+                                    best_move: probe.best_move,
+                                    score_cp: probe.score_cp,
+                                    depth: probe.depth,
+                                    is_mate: probe.is_mate,
+                                    mate_plies: probe.mate_plies,
+                                };
                             }
-                        },
-                    );
-                    if tid == 0 && !worker_stop.load(Ordering::Relaxed) {
-                        local_stop_ref.store(true, Ordering::Release);
-                    }
-                    release_searcher(ab_pool, searcher);
-                });
+                        }
+                        if ext_stop.load(Ordering::Relaxed)
+                            || limits.max_nodes.is_some_and(|n| cur_total >= n)
+                            || (probe.is_mate
+                                && probe.depth >= 2
+                                && (probe.mate_plies.unsigned_abs() as u8) <= probe.depth)
+                        {
+                            worker_stop.store(true, Ordering::Release);
+                            local_stop_ref.store(true, Ordering::Release);
+                        }
+                    },
+                );
+                if tid == 0 && !worker_stop.load(Ordering::Relaxed) {
+                    local_stop_ref.store(true, Ordering::Release);
+                }
+                release_searcher(&ab_pool, searcher);
+            });
+        }
+
+        let mut last_depth = 0u8;
+        let mut last_info_at = Instant::now();
+        let target_ms = limits.soft_time_ms.or(limits.max_time_ms);
+        loop {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let cur_nodes = total_nodes.load(Ordering::Relaxed);
+            let snap = *best_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if snap.depth > last_depth
+                || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
+            {
+                last_depth = snap.depth;
+                let info = build_info(snap, cur_nodes.max(1));
+                on_info(&info);
+                last_info_at = Instant::now();
             }
 
-            let mut last_depth = 0u8;
-            let mut last_info_at = Instant::now();
-            let target_ms = limits.soft_time_ms.or(limits.max_time_ms);
-            loop {
-                let elapsed_ms = start.elapsed().as_millis() as u64;
-                let cur_nodes = total_nodes.load(Ordering::Relaxed);
-                let snap = *best_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
+            let local_hit = local_stop.load(Ordering::Acquire);
+            let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
+            let soft_hit = target_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
+            let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
-                if snap.depth > last_depth
-                    || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
-                {
-                    last_depth = snap.depth;
-                    let info = build_info(snap, cur_nodes.max(1));
-                    on_info(&info);
-                    last_info_at = Instant::now();
-                }
-
-                let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
-                let local_hit = local_stop.load(Ordering::Acquire);
-                let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-                let soft_hit = target_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
-                let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
-                let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
-
-                if ext_hit || local_hit || hard_hit || soft_hit || nodes_hit || depth_hit {
-                    local_stop.store(true, Ordering::Release);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(COORDINATOR_POLL_MS));
+            if ext_hit || local_hit || hard_hit || soft_hit || nodes_hit || depth_hit {
+                local_stop.store(true, Ordering::Release);
+                break;
             }
-        });
+            thread::sleep(Duration::from_millis(COORDINATOR_POLL_MS));
+        }
+        local_stop.store(true, Ordering::Release);
+        self.worker_pool.wait_all();
 
         let final_snap = *best_state
             .lock()

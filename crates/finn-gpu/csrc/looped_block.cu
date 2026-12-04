@@ -371,6 +371,18 @@ __global__ void finn_ring_store_kernel(
     const __half* src = hidden + static_cast<size_t>(b) * elems;
     __half* dst = ring_cache + static_cast<size_t>(slot) * elems;
 
+    if (((elems & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0))
+    {
+        const int vec_n = elems >> 3;
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+        return;
+    }
+
     for (int i = threadIdx.x; i < elems; i += blockDim.x) {
         dst[i] = src[i];
     }
@@ -388,6 +400,18 @@ __global__ void finn_ring_gather_kernel(
     const uint32_t slot = slots[b] % ring_slots;
     const __half* src = ring_cache + static_cast<size_t>(slot) * elems;
     __half* dst = hidden + static_cast<size_t>(b) * elems;
+
+    if (((elems & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0))
+    {
+        const int vec_n = elems >> 3;
+        const float4* s4 = reinterpret_cast<const float4*>(src);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+        return;
+    }
 
     for (int i = threadIdx.x; i < elems; i += blockDim.x) {
         dst[i] = src[i];
