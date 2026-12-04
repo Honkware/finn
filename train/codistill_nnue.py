@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import math
+import time
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
@@ -49,6 +50,21 @@ def _load_transformer_from_ckpt(
     model.load_state_dict(cleaned, strict=True)
     model.eval()
     return model
+
+
+class _CodistillTeacherRunner(torch.nn.Module):
+    def __init__(self, net: LoopedSmolgenNet, *, use_tier2: bool) -> None:
+        super().__init__()
+        self.net = net
+        self.use_tier2 = use_tier2
+
+    def forward(self, planes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out1, loop_state = self.net.forward_tier1(planes)
+        out = self.net.forward_tier2(loop_state) if self.use_tier2 else out1
+        probs = torch.softmax(out.wdl_logits.float(), dim=-1)
+        win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
+        var_m = torch.exp(out.uncertainty_logvar.float().clamp(-8.0, 4.0)).clamp_min(1e-4)
+        return win_score, var_m
 
 
 def _encode_codistill_chunk(
@@ -110,6 +126,7 @@ def codistill_fens_to_nnue_npz(
     uncertainty_tau: float = 0.30,
     workers: int = 1,
     chunk_size: int = 8_192,
+    compile_models: bool = False,
 ) -> dict[str, float]:
     """Score FENs with one or more Transformer teachers and write blended SF+Transformer NNUE CSR .npz."""
     if len(fens) != len(sf_cps):
@@ -126,9 +143,14 @@ def codistill_fens_to_nnue_npz(
         raise ValueError("at least one teacher model is required")
 
     dev = torch.device(device)
+    runners: list[torch.nn.Module] = []
     for m in models:
         m.to(dev)
         m.eval()
+        runner: torch.nn.Module = _CodistillTeacherRunner(m, use_tier2=use_tier2)
+        if compile_models and dev.type == "cuda" and hasattr(torch, "compile"):
+            runner = torch.compile(runner, mode="default", dynamic=True)
+        runners.append(runner)
 
     csize = max(1, int(chunk_size))
     tasks = [
@@ -147,8 +169,14 @@ def codistill_fens_to_nnue_npz(
 
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    x_dtype = amp_dtype if use_amp else torch.float32
+    total_fens = len(fens)
+    done_pos = 0
+    next_log = 1_000_000
+    t_infer_start = time.monotonic()
 
     def _consume_encoded_chunk(chunk: dict[str, np.ndarray]) -> None:
+        nonlocal done_pos, next_log
         planes_arr = chunk.pop("planes")
         m_cnt = int(chunk["stm"].shape[0])
         if m_cnt == 0:
@@ -162,19 +190,15 @@ def codistill_fens_to_nnue_npz(
 
         for start in range(0, m_cnt, batch_size):
             sub = planes_arr[start : min(m_cnt, start + batch_size)]
-            x = torch.from_numpy(sub).to(dev, dtype=torch.float32, non_blocking=True)
+            x = torch.from_numpy(sub).to(dev, non_blocking=True).to(dtype=x_dtype)
             prec_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
             weighted_p_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
             with (
-                torch.no_grad(),
+                torch.inference_mode(),
                 torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp),
             ):
-                for m in models:
-                    out1, loop_state = m.forward_tier1(x)
-                    out = m.forward_tier2(loop_state) if use_tier2 else out1
-                    probs = torch.softmax(out.wdl_logits.float(), dim=-1)
-                    win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
-                    var_m = torch.exp(out.uncertainty_logvar.float().clamp(-8.0, 4.0)).clamp_min(1e-4)
+                for runner in runners:
+                    win_score, var_m = runner(x)
                     prec_m = 1.0 / var_m
                     prec_sum = prec_sum + prec_m
                     weighted_p_sum = weighted_p_sum + prec_m * win_score
@@ -183,6 +207,15 @@ def codistill_fens_to_nnue_npz(
             tf_wdl_scores.extend(tf_p.cpu().tolist())
             tf_vars.extend(tf_var.cpu().tolist())
         del planes_arr
+        done_pos += m_cnt
+        while done_pos >= next_log:
+            elapsed = max(1e-3, time.monotonic() - t_infer_start)
+            print(
+                f"[codistill] {done_pos:,}/{total_fens:,} ({100.0 * done_pos / max(1, total_fens):.1f}%) "
+                f"{done_pos / elapsed:,.0f} pos/s",
+                flush=True,
+            )
+            next_log += 1_000_000
 
     if workers > 1 and len(tasks) > 1:
         max_w = min(int(workers), len(tasks))
@@ -384,6 +417,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Disable static quiet-position filtering when reading Lichess Parquet",
     )
     parser.add_argument("--tier2", action="store_true", help="Use Tier-2 looped pass for teacher labels")
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Compile teacher forward passes with torch.compile on CUDA",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
 
@@ -418,6 +456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arch=args.arch,
         uncertainty_tau=args.uncertainty_tau,
         workers=args.workers,
+        compile_models=args.compile,
     )
     print(
         f"codistilled {int(stats['records'])} positions -> {args.out} "
