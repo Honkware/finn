@@ -523,24 +523,82 @@ __global__ void finn_output_heads_kernel(
     const __half* t_b = pol_to + static_cast<size_t>(b) * kBoardSquares * kPolDim;
     float* pol_b = out_policy + static_cast<size_t>(b) * kPolicySize;
 
-    __shared__ float s_pool[1024];
+    __shared__ alignas(16) float s_pool[1024];
     __shared__ alignas(16) float s_from[kBoardSquares * kPolDim];
     __shared__ alignas(16) float s_to[kBoardSquares * kPolDim];
     __shared__ alignas(16) float s_promo[3 * kPolDim];
     __shared__ float s_warp_reduce[8];
 
     const int pool_dim = d_model < 1024 ? d_model : 1024;
-    for (int d = tid; d < pool_dim; d += nthreads) {
-        float sum = 0.0f;
-        for (int sq = 0; sq < kBoardSquares; ++sq) {
-            sum += __half2float(x_b[sq * d_model + d]);
+    const float inv_sq = 1.0f / static_cast<float>(kBoardSquares);
+    const bool pool_vec4_ok = ((d_model & 7) == 0)
+        && ((pool_dim & 7) == 0)
+        && ((reinterpret_cast<uintptr_t>(x_b) & 15u) == 0);
+    if (pool_vec4_ok) {
+        const int vec_dim = pool_dim >> 3;
+        float4* s_pool_v4 = reinterpret_cast<float4*>(s_pool);
+        for (int v = tid; v < vec_dim; v += nthreads) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int sq = 0; sq < kBoardSquares; ++sq) {
+                const float4 x4 = reinterpret_cast<const float4*>(
+                    x_b + static_cast<size_t>(sq) * d_model
+                )[v];
+                const __half2* xh = reinterpret_cast<const __half2*>(&x4);
+                const float2 xf0 = __half22float2(xh[0]);
+                const float2 xf1 = __half22float2(xh[1]);
+                const float2 xf2 = __half22float2(xh[2]);
+                const float2 xf3 = __half22float2(xh[3]);
+                s0 += xf0.x; s1 += xf0.y;
+                s2 += xf1.x; s3 += xf1.y;
+                s4 += xf2.x; s5 += xf2.y;
+                s6 += xf3.x; s7 += xf3.y;
+            }
+            s_pool_v4[2 * v] = make_float4(s0 * inv_sq, s1 * inv_sq, s2 * inv_sq, s3 * inv_sq);
+            s_pool_v4[2 * v + 1] = make_float4(s4 * inv_sq, s5 * inv_sq, s6 * inv_sq, s7 * inv_sq);
         }
-        s_pool[d] = sum * (1.0f / static_cast<float>(kBoardSquares));
+    } else {
+        for (int d = tid; d < pool_dim; d += nthreads) {
+            float sum = 0.0f;
+            for (int sq = 0; sq < kBoardSquares; ++sq) {
+                sum += __half2float(x_b[sq * d_model + d]);
+            }
+            s_pool[d] = sum * inv_sq;
+        }
     }
 
-    for (int idx = tid; idx < kBoardSquares * kPolDim; idx += nthreads) {
-        s_from[idx] = __half2float(f_b[idx]);
-        s_to[idx] = __half2float(t_b[idx]);
+    constexpr int kPolElems = kBoardSquares * kPolDim;
+    const bool stage_vec4_ok = ((kPolElems & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(f_b) | reinterpret_cast<uintptr_t>(t_b)) & 15u) == 0);
+    if (stage_vec4_ok) {
+        constexpr int kPolVecs = kPolElems >> 3;
+        const float4* f_v4 = reinterpret_cast<const float4*>(f_b);
+        const float4* t_v4 = reinterpret_cast<const float4*>(t_b);
+        float4* sf_v4 = reinterpret_cast<float4*>(s_from);
+        float4* st_v4 = reinterpret_cast<float4*>(s_to);
+        for (int v = tid; v < kPolVecs; v += nthreads) {
+            const float4 fr = f_v4[v];
+            const float4 tr = t_v4[v];
+            const __half2* fh = reinterpret_cast<const __half2*>(&fr);
+            const __half2* th = reinterpret_cast<const __half2*>(&tr);
+            const float2 ff0 = __half22float2(fh[0]);
+            const float2 ff1 = __half22float2(fh[1]);
+            const float2 ff2 = __half22float2(fh[2]);
+            const float2 ff3 = __half22float2(fh[3]);
+            sf_v4[2 * v] = make_float4(ff0.x, ff0.y, ff1.x, ff1.y);
+            sf_v4[2 * v + 1] = make_float4(ff2.x, ff2.y, ff3.x, ff3.y);
+            const float2 tf0 = __half22float2(th[0]);
+            const float2 tf1 = __half22float2(th[1]);
+            const float2 tf2 = __half22float2(th[2]);
+            const float2 tf3 = __half22float2(th[3]);
+            st_v4[2 * v] = make_float4(tf0.x, tf0.y, tf1.x, tf1.y);
+            st_v4[2 * v + 1] = make_float4(tf2.x, tf2.y, tf3.x, tf3.y);
+        }
+    } else {
+        for (int idx = tid; idx < kPolElems; idx += nthreads) {
+            s_from[idx] = __half2float(f_b[idx]);
+            s_to[idx] = __half2float(t_b[idx]);
+        }
     }
     for (int idx = tid; idx < 3 * kPolDim; idx += nthreads) {
         s_promo[idx] = __half2float(policy_promo_w[idx]);
@@ -727,36 +785,75 @@ void run_transformer_block(
     const int d_ff = static_cast<int>(cfg.d_ff);
 
     launch_rmsnorm(arena.d_hidden, layer.ln1_gamma, arena.d_norm, tokens, d_model, stream);
-    finn_launch_smolgen_bias(
-        arena.cublas,
-        arena.d_norm,
-        layer.smol_compress,
-        layer.smol_fc1,
-        layer.smol_fc2,
-        w.smol_weight_gen,
-        arena.d_smol_comp,
-        arena.d_smol_mid,
-        arena.d_smol_gen,
-        arena.d_smolgen_bias,
-        batch,
-        d_model,
-        n_heads,
-        static_cast<int>(cfg.smolgen_hidden),
-        static_cast<int>(cfg.smolgen_gen_sz),
-        arena.use_fp16_acc,
-        stream
-    );
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_norm,
-        layer.qkv_w,
-        arena.d_qkv,
-        tokens,
-        d_model,
-        3 * d_model,
-        false,
-        arena.use_fp16_acc
-    );
+    const bool can_overlap =
+        arena.aux_stream && arena.aux_cublas && arena.ev_fork && arena.ev_join;
+    if (can_overlap) {
+        cudaEventRecord(arena.ev_fork, stream);
+        cudaStreamWaitEvent(arena.aux_stream, arena.ev_fork, 0);
+        finn_launch_smolgen_bias(
+            arena.aux_cublas,
+            arena.d_norm,
+            layer.smol_compress,
+            layer.smol_fc1,
+            layer.smol_fc2,
+            w.smol_weight_gen,
+            arena.d_smol_comp,
+            arena.d_smol_mid,
+            arena.d_smol_gen,
+            arena.d_smolgen_bias,
+            batch,
+            d_model,
+            n_heads,
+            static_cast<int>(cfg.smolgen_hidden),
+            static_cast<int>(cfg.smolgen_gen_sz),
+            arena.use_fp16_acc,
+            arena.aux_stream
+        );
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            layer.qkv_w,
+            arena.d_qkv,
+            tokens,
+            d_model,
+            3 * d_model,
+            false,
+            arena.use_fp16_acc
+        );
+        cudaEventRecord(arena.ev_join, arena.aux_stream);
+        cudaStreamWaitEvent(stream, arena.ev_join, 0);
+    } else {
+        finn_launch_smolgen_bias(
+            arena.cublas,
+            arena.d_norm,
+            layer.smol_compress,
+            layer.smol_fc1,
+            layer.smol_fc2,
+            w.smol_weight_gen,
+            arena.d_smol_comp,
+            arena.d_smol_mid,
+            arena.d_smol_gen,
+            arena.d_smolgen_bias,
+            batch,
+            d_model,
+            n_heads,
+            static_cast<int>(cfg.smolgen_hidden),
+            static_cast<int>(cfg.smolgen_gen_sz),
+            arena.use_fp16_acc,
+            stream
+        );
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            layer.qkv_w,
+            arena.d_qkv,
+            tokens,
+            d_model,
+            3 * d_model,
+            false,
+            arena.use_fp16_acc
+        );
+    }
     finn_launch_mha_64x64(
         arena.d_qkv, arena.d_smolgen_bias, arena.d_attn_out, batch, n_heads, d_head, stream
     );
@@ -811,28 +908,59 @@ void run_output_heads(
     const int d_model = static_cast<int>(cfg.d_model);
     const int tokens = batch * kBoardSquares;
     launch_rmsnorm(arena.d_hidden, w.final_ln_gamma, arena.d_norm, tokens, d_model, stream);
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_norm,
-        w.policy_from_w,
-        arena.d_pol_from,
-        tokens,
-        d_model,
-        FINN_POLICY_DIM,
-        false,
-        false
-    );
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_norm,
-        w.policy_to_w,
-        arena.d_pol_to,
-        tokens,
-        d_model,
-        FINN_POLICY_DIM,
-        false,
-        false
-    );
+    const bool can_overlap =
+        arena.aux_stream && arena.aux_cublas && arena.ev_fork && arena.ev_join;
+    if (can_overlap) {
+        cudaEventRecord(arena.ev_fork, stream);
+        cudaStreamWaitEvent(arena.aux_stream, arena.ev_fork, 0);
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            w.policy_from_w,
+            arena.d_pol_from,
+            tokens,
+            d_model,
+            FINN_POLICY_DIM,
+            false,
+            false
+        );
+        finn_gemm_f16_tc(
+            arena.aux_cublas,
+            arena.d_norm,
+            w.policy_to_w,
+            arena.d_pol_to,
+            tokens,
+            d_model,
+            FINN_POLICY_DIM,
+            false,
+            false
+        );
+        cudaEventRecord(arena.ev_join, arena.aux_stream);
+        cudaStreamWaitEvent(stream, arena.ev_join, 0);
+    } else {
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            w.policy_from_w,
+            arena.d_pol_from,
+            tokens,
+            d_model,
+            FINN_POLICY_DIM,
+            false,
+            false
+        );
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            w.policy_to_w,
+            arena.d_pol_to,
+            tokens,
+            d_model,
+            FINN_POLICY_DIM,
+            false,
+            false
+        );
+    }
     finn_output_heads_kernel<<<batch, 256, 0, stream>>>(
         arena.d_norm,
         arena.d_pol_from,

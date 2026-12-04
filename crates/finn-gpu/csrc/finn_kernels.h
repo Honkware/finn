@@ -205,6 +205,10 @@ struct FinnGpuArena {
     FinnEvalOut* d_evals;
     float* d_policy;
     cublasHandle_t cublas;
+    cublasHandle_t aux_cublas;
+    cudaStream_t aux_stream;
+    cudaEvent_t ev_fork;
+    cudaEvent_t ev_join;
     uint32_t ring_slots;
     bool use_fp16_acc;
 };

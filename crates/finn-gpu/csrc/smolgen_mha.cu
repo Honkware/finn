@@ -442,6 +442,12 @@ cublasStatus_t finn_launch_smolgen_bias(
 ) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
+    const __half alpha_h = __float2half(1.0f);
+    const __half beta_h = __float2half(0.0f);
+    const void* alpha_ptr = use_fp16_acc ? static_cast<const void*>(&alpha_h) : static_cast<const void*>(&alpha);
+    const void* beta_ptr = use_fp16_acc ? static_cast<const void*>(&beta_h) : static_cast<const void*>(&beta);
+    const cublasComputeType_t gemm_compute =
+        use_fp16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F_FAST_16F;
     const int tokens = batch * kBoardSquares;
     const int comp_len = kBoardSquares * kSmolCompressDim;
     const int head_gen = n_heads * smolgen_gen_sz;
@@ -456,18 +462,18 @@ cublasStatus_t finn_launch_smolgen_bias(
         kSmolCompressDim,
         tokens,
         d_model,
-        &alpha,
+        alpha_ptr,
         w_compress,
         CUDA_R_16F,
         kSmolCompressDim,
         hidden,
         CUDA_R_16F,
         d_model,
-        &beta,
+        beta_ptr,
         d_smol_comp,
         CUDA_R_16F,
         kSmolCompressDim,
-        CUBLAS_COMPUTE_32F,
+        gemm_compute,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -483,18 +489,18 @@ cublasStatus_t finn_launch_smolgen_bias(
         smolgen_hidden,
         batch,
         comp_len,
-        &alpha,
+        alpha_ptr,
         w_fc1,
         CUDA_R_16F,
         comp_len,
         d_smol_comp,
         CUDA_R_16F,
         comp_len,
-        &beta,
+        beta_ptr,
         d_smol_mid,
         CUDA_R_16F,
         smolgen_hidden,
-        CUBLAS_COMPUTE_32F,
+        gemm_compute,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -516,18 +522,18 @@ cublasStatus_t finn_launch_smolgen_bias(
         head_gen,
         batch,
         smolgen_hidden,
-        &alpha,
+        alpha_ptr,
         w_fc2,
         CUDA_R_16F,
         smolgen_hidden,
         d_smol_mid,
         CUDA_R_16F,
         smolgen_hidden,
-        &beta,
+        beta_ptr,
         d_smol_gen,
         CUDA_R_16F,
         head_gen,
-        CUBLAS_COMPUTE_32F,
+        gemm_compute,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
     if (st != CUBLAS_STATUS_SUCCESS) {

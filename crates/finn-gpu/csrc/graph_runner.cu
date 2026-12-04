@@ -39,6 +39,7 @@ struct GpuContext {
 
     __half* d_weight_slab = nullptr;
     void* d_cublas_ws = nullptr;
+    void* d_aux_cublas_ws = nullptr;
     FinnDeviceWeights weights{};
     FinnGpuArena arena{};
 
@@ -193,13 +194,32 @@ void destroy_gpu_context(GpuContext& ctx) {
     cudaFree(ctx.arena.d_policy);
     cudaFree(ctx.d_weight_slab);
     cudaFree(ctx.d_cublas_ws);
+    ctx.d_cublas_ws = nullptr;
+    cudaFree(ctx.d_aux_cublas_ws);
+    ctx.d_aux_cublas_ws = nullptr;
     if (ctx.arena.cublas) {
         cublasDestroy(ctx.arena.cublas);
         ctx.arena.cublas = nullptr;
     }
+    if (ctx.arena.aux_cublas) {
+        cublasDestroy(ctx.arena.aux_cublas);
+        ctx.arena.aux_cublas = nullptr;
+    }
+    if (ctx.arena.ev_fork) {
+        cudaEventDestroy(ctx.arena.ev_fork);
+        ctx.arena.ev_fork = nullptr;
+    }
+    if (ctx.arena.ev_join) {
+        cudaEventDestroy(ctx.arena.ev_join);
+        ctx.arena.ev_join = nullptr;
+    }
     if (ctx.stream) {
         cudaStreamDestroy(ctx.stream);
         ctx.stream = nullptr;
+    }
+    if (ctx.arena.aux_stream) {
+        cudaStreamDestroy(ctx.arena.aux_stream);
+        ctx.arena.aux_stream = nullptr;
     }
 }
 
@@ -306,6 +326,15 @@ int finn_cuda_init(
         cudaError_t err = cudaSetDevice(dev_id);
         if (err == cudaSuccess) err = finn_init_policy_table();
         if (err == cudaSuccess) err = cudaStreamCreateWithFlags(&ctx.stream, cudaStreamNonBlocking);
+        if (err == cudaSuccess) {
+            err = cudaStreamCreateWithFlags(&ctx.arena.aux_stream, cudaStreamNonBlocking);
+        }
+        if (err == cudaSuccess) {
+            err = cudaEventCreateWithFlags(&ctx.arena.ev_fork, cudaEventDisableTiming);
+        }
+        if (err == cudaSuccess) {
+            err = cudaEventCreateWithFlags(&ctx.arena.ev_join, cudaEventDisableTiming);
+        }
 
         for (int s = 0; s < 2 && err == cudaSuccess; ++s) {
             err = cudaHostAlloc(&ctx.h_planes[s], kMaxBatch * kPlaneStride, cudaHostAllocPortable);
@@ -339,6 +368,7 @@ int finn_cuda_init(
         }
 
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_planes, kMaxBatch * kPlaneStride);
+        if (err == cudaSuccess) err = cudaMemset(ctx.arena.d_planes, 0, kMaxBatch * kPlaneStride);
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_slots, kMaxBatch * sizeof(uint32_t));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_hidden, max_tokens * cfg->d_model * sizeof(__half));
         if (err == cudaSuccess) err = cudaMalloc(&ctx.arena.d_norm, max_tokens * cfg->d_model * sizeof(__half));
@@ -358,6 +388,8 @@ int finn_cuda_init(
         }
         constexpr size_t kCublasWsBytes = 32 * 1024 * 1024;
         if (err == cudaSuccess) err = cudaMalloc(&ctx.d_cublas_ws, kCublasWsBytes);
+        constexpr size_t kAuxCublasWsBytes = 16 * 1024 * 1024;
+        if (err == cudaSuccess) err = cudaMalloc(&ctx.d_aux_cublas_ws, kAuxCublasWsBytes);
         if (err == cudaSuccess) {
             err = cudaMalloc(
                 &ctx.arena.d_smolgen_bias,
@@ -394,7 +426,12 @@ int finn_cuda_init(
             if (cublasCreate(&ctx.arena.cublas) != CUBLAS_STATUS_SUCCESS ||
                 cublasSetStream(ctx.arena.cublas, ctx.stream) != CUBLAS_STATUS_SUCCESS ||
                 cublasSetMathMode(ctx.arena.cublas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS ||
-                cublasSetWorkspace(ctx.arena.cublas, ctx.d_cublas_ws, kCublasWsBytes) != CUBLAS_STATUS_SUCCESS) {
+                cublasSetWorkspace(ctx.arena.cublas, ctx.d_cublas_ws, kCublasWsBytes) != CUBLAS_STATUS_SUCCESS ||
+                cublasCreate(&ctx.arena.aux_cublas) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetStream(ctx.arena.aux_cublas, ctx.arena.aux_stream) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetMathMode(ctx.arena.aux_cublas, CUBLAS_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS ||
+                cublasSetWorkspace(ctx.arena.aux_cublas, ctx.d_aux_cublas_ws, kAuxCublasWsBytes) !=
+                    CUBLAS_STATUS_SUCCESS) {
                 err = cudaErrorUnknown;
             }
         }
@@ -460,13 +497,6 @@ int finn_cuda_eval_tier1(
             planes + static_cast<size_t>(offset) * kPlaneStride,
             static_cast<size_t>(chunk) * kPlaneStride
         );
-        if (chunk < bucket) {
-            std::memset(
-                ctx.h_planes[buf] + static_cast<size_t>(chunk) * kPlaneStride,
-                0,
-                static_cast<size_t>(bucket - chunk) * kPlaneStride
-            );
-        }
         const uint32_t base_slot = ctx.slot_cursor.fetch_add(static_cast<uint32_t>(chunk));
         for (int i = 0; i < bucket; ++i) {
             ctx.h_slots[buf][i] =
@@ -476,7 +506,7 @@ int finn_cuda_eval_tier1(
         err = cudaMemcpyAsync(
             ctx.arena.d_planes,
             ctx.h_planes[buf],
-            static_cast<size_t>(bucket) * kPlaneStride,
+            static_cast<size_t>(chunk) * kPlaneStride,
             cudaMemcpyHostToDevice,
             ctx.stream
         );
