@@ -423,6 +423,8 @@ class NnueTrainConfig:
     lr: float = 2e-3
     weight_decay: float = 1e-4
     wdl_scale: float = float(EVAL_SCALE)
+    ema_decay: float = 0.0
+    ema_every: int = 4
     seed: int = 42
     device: str = "cpu"
 
@@ -1272,9 +1274,13 @@ def pack_jsonl_to_nnue_npz(
     *,
     wdl_scale: float = float(EVAL_SCALE),
     max_samples: int | None = None,
+    arch: str = "v4",
 ) -> int:
-    """Convert JSONL NNUE samples (including Phase 4 disagreement logs) into a packed V1 CSR .npz shard."""
-    samples = load_jsonl_samples(jsonl_paths, max_samples=max_samples, king_buckets=1)
+    """Convert JSONL NNUE samples (including Phase 4 disagreement logs) into a packed CSR .npz shard."""
+    if arch not in ("v4", "v5"):
+        raise ValueError(f"unsupported arch {arch!r}; expected 'v4' or 'v5'")
+    kb = KING_BUCKETS_V5 if arch == "v5" else 1
+    samples = load_jsonl_samples(jsonl_paths, max_samples=max_samples, king_buckets=kb)
     if not samples:
         raise ValueError("no valid samples found in JSONL inputs")
 
@@ -1300,19 +1306,70 @@ def pack_jsonl_to_nnue_npz(
         cps[i] = float(wdl_scale * math.log(p / (1.0 - p)))
         weights[i] = float(s.weight)
 
+    payload: dict[str, np.ndarray] = {
+        "w_indices": np.asarray(w_idx_list, dtype=np.int16),
+        "w_offsets": w_offsets,
+        "b_indices": np.asarray(b_idx_list, dtype=np.int16),
+        "b_offsets": b_offsets,
+        "stm": stms,
+        "cp": cps,
+        "wdl": wdls,
+        "weight": weights,
+    }
+    if arch == "v5":
+        payload["feature_version"] = np.int32(5)
     out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_npz,
-        w_indices=np.asarray(w_idx_list, dtype=np.int16),
-        w_offsets=w_offsets,
-        b_indices=np.asarray(b_idx_list, dtype=np.int16),
-        b_offsets=b_offsets,
-        stm=stms,
-        cp=cps,
-        wdl=wdls,
-        weight=weights,
-    )
+    np.savez(out_npz, **payload)
     return len(samples)
+
+
+def _enable_cuda_tf32(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def _init_nnue_ema(
+    net: nn.Module,
+    ema_decay: float,
+) -> tuple[dict[str, Tensor], list[Tensor], list[Tensor], bool] | None:
+    if not (0.0 < ema_decay < 1.0):
+        return None
+    raw_state = net.state_dict()
+    ema_state = {k: v.detach().float().clone() for k, v in raw_state.items()}
+    float_dst: list[Tensor] = []
+    float_src: list[Tensor] = []
+    for k, dst_t in ema_state.items():
+        src_t = raw_state[k]
+        if src_t.is_floating_point():
+            float_dst.append(dst_t)
+            float_src.append(src_t)
+    src_all_f32 = all(t.dtype == torch.float32 for t in float_src)
+    return ema_state, float_dst, float_src, src_all_f32
+
+
+def _update_nnue_ema(
+    ema_bundle: tuple[dict[str, Tensor], list[Tensor], list[Tensor], bool],
+    *,
+    ema_decay: float,
+    global_step: int,
+    last_ema_step: int,
+) -> int:
+    _, float_dst, float_src, src_all_f32 = ema_bundle
+    if not float_dst:
+        return global_step + 1
+    steps_since = max(1, (global_step + 1) - last_ema_step)
+    eff_decay = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
+    alpha = 1.0 - (eff_decay**steps_since)
+    with torch.no_grad():
+        srcs = (
+            [t.detach() for t in float_src]
+            if src_all_f32
+            else [t.detach().float() for t in float_src]
+        )
+        torch._foreach_lerp_(float_dst, srcs, alpha)
+    return global_step + 1
 
 
 def _load_padded_nnue_shard(
@@ -1378,6 +1435,7 @@ def _train_nnue_streaming_shards(
     """Train on >25M multi-shard NNUE datasets by loading one shard at a time into GPU VRAM."""
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
+    _enable_cuda_tf32(device)
     if model is not None:
         net = model.to(device)
     elif king_buckets == KING_BUCKETS_V5:
@@ -1392,6 +1450,10 @@ def _train_nnue_streaming_shards(
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
+    ema_bundle = _init_nnue_ema(net, config.ema_decay)
+    ema_interval = max(1, int(config.ema_every))
+    global_step = 0
+    last_ema_step = 0
 
     total_n = sum(cnt for _, cnt in valid_paths)
     s0_path, s0_n = valid_paths[0]
@@ -1432,7 +1494,8 @@ def _train_nnue_streaming_shards(
         ep_loss_sum = 0.0
         ep_batches = 0
         shard_order = rng.permutation(len(valid_paths))
-        for si in shard_order:
+        n_shards_ep = len(shard_order)
+        for s_pos, si in enumerate(shard_order):
             spath, _ = valid_paths[int(si)]
             sp, np_arr, tp, wp = _load_padded_nnue_shard(spath, config.wdl_scale, king_buckets)
             if int(si) == 0 and n_val > 0:
@@ -1463,8 +1526,10 @@ def _train_nnue_streaming_shards(
             order = torch.randperm(
                 n_sh, generator=gen if fit_gpu else None, device=device if fit_gpu else "cpu"
             )
+            is_last_shard = s_pos + 1 == n_shards_ep
             for start in range(0, n_sh, batch_sz):
-                sel = order[start : min(n_sh, start + batch_sz)]
+                stop = min(n_sh, start + batch_sz)
+                sel = order[start:stop]
                 if fit_gpu:
                     sb = s_t[sel].long()
                     nb = n_t[sel].long()
@@ -1482,6 +1547,17 @@ def _train_nnue_streaming_shards(
                 optimizer.step()
                 scheduler.step()
                 net.clamp_quant_ranges()
+                is_ep_end = is_last_shard and stop == n_sh
+                if ema_bundle is not None and (
+                    (global_step + 1) % ema_interval == 0 or is_ep_end
+                ):
+                    last_ema_step = _update_nnue_ema(
+                        ema_bundle,
+                        ema_decay=config.ema_decay,
+                        global_step=global_step,
+                        last_ema_step=last_ema_step,
+                    )
+                global_step += 1
                 val = float(loss.detach().cpu().item())
                 losses.append(val)
                 ep_loss_sum += val
@@ -1495,6 +1571,11 @@ def _train_nnue_streaming_shards(
 
         if n_val > 0 and stm_val is not None and ntm_val is not None and targ_val is not None:
             net.eval()
+            live_state: dict[str, Tensor] | None = None
+            if ema_bundle is not None:
+                live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+                net.load_state_dict(ema_bundle[0])
+                net.clamp_quant_ranges()
             val_sq = 0.0
             with torch.no_grad():
                 for v0 in range(0, n_val, batch_sz):
@@ -1512,6 +1593,9 @@ def _train_nnue_streaming_shards(
             r_cp = net.evaluate_fen_cp(
                 "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
             )
+            if live_state is not None:
+                net.load_state_dict(live_state)
+                del live_state
             print(
                 f"[nnue ep {epoch:02d}/{epochs}] train_mse={ep_loss_sum / max(1, ep_batches):.6f} "
                 f"val_mse={val_mse:.6f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
@@ -1520,8 +1604,10 @@ def _train_nnue_streaming_shards(
 
     if best_state is not None:
         net.load_state_dict(best_state)
-        net.to(device)
-        net.clamp_quant_ranges()
+    elif ema_bundle is not None:
+        net.load_state_dict(ema_bundle[0])
+    net.to(device)
+    net.clamp_quant_ranges()
 
     return net, losses
 
@@ -1619,6 +1705,7 @@ def train_nnue_packed_npz(
 
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
+    _enable_cuda_tf32(device)
     if model is not None:
         net = model.to(device)
     elif king_buckets == KING_BUCKETS_V5:
@@ -1633,6 +1720,10 @@ def train_nnue_packed_npz(
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
+    ema_bundle = _init_nnue_ema(net, config.ema_decay)
+    ema_interval = max(1, int(config.ema_every))
+    global_step = 0
+    last_ema_step = 0
 
     batch_sz = min(config.batch_size, n_train)
     steps_per_epoch = max(1, (n_train + batch_sz - 1) // batch_sz)
@@ -1679,7 +1770,8 @@ def train_nnue_packed_npz(
         ep_loss_sum = 0.0
         ep_batches = 0
         for start in range(0, n_train, batch_sz):
-            sel = order[start : min(n_train, start + batch_sz)]
+            stop = min(n_train, start + batch_sz)
+            sel = order[start:stop]
             if resident_gpu:
                 s_b = stm_train[sel].long()
                 n_b = ntm_train[sel].long()
@@ -1698,6 +1790,16 @@ def train_nnue_packed_npz(
             optimizer.step()
             scheduler.step()
             net.clamp_quant_ranges()
+            if ema_bundle is not None and (
+                (global_step + 1) % ema_interval == 0 or stop == n_train
+            ):
+                last_ema_step = _update_nnue_ema(
+                    ema_bundle,
+                    ema_decay=config.ema_decay,
+                    global_step=global_step,
+                    last_ema_step=last_ema_step,
+                )
+            global_step += 1
             val = float(loss.detach().cpu().item())
             losses.append(val)
             ep_loss_sum += val
@@ -1705,6 +1807,11 @@ def train_nnue_packed_npz(
 
         if n_val > 0:
             net.eval()
+            live_state: dict[str, Tensor] | None = None
+            if ema_bundle is not None:
+                live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+                net.load_state_dict(ema_bundle[0])
+                net.clamp_quant_ranges()
             val_sq = 0.0
             with torch.no_grad():
                 for v0 in range(0, n_val, batch_sz):
@@ -1737,11 +1844,16 @@ def train_nnue_packed_npz(
                     f"val_mse={val_mse:.6f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
                     flush=True,
                 )
+            if live_state is not None:
+                net.load_state_dict(live_state)
+                del live_state
 
     if best_state is not None:
         net.load_state_dict(best_state)
-        net.to(device)
-        net.clamp_quant_ranges()
+    elif ema_bundle is not None:
+        net.load_state_dict(ema_bundle[0])
+    net.to(device)
+    net.clamp_quant_ranges()
 
     return net, losses
 
@@ -1752,12 +1864,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL or .npz shard paths")
     parser.add_argument("--out", type=Path, required=True, help="Output .fnnue file path")
+    parser.add_argument("--save-ckpt", type=Path, default=None, help="Optional .pt checkpoint output path")
     parser.add_argument("--arch", type=str, choices=("v4", "v5"), default="v4")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--ema-decay", type=float, default=0.0)
     parser.add_argument("--l1-size", type=int, default=None)
     parser.add_argument("--pairwise", action="store_true", help="Enable FNNUE004 Pairwise SCReLU")
     parser.add_argument("--buckets", type=int, choices=(1, OUTPUT_BUCKETS), default=1)
@@ -1772,6 +1886,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        ema_decay=args.ema_decay,
         seed=args.seed,
         device=args.device,
     )
@@ -1819,6 +1934,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{len(samples)} JSONL samples x {cfg.steps} steps "
             f"(arch={args.arch}, l1={l1_size}, pairwise={pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
         )
+
+    if args.save_ckpt is not None:
+        args.save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ckpt = args.save_ckpt.with_suffix(".pt.tmp")
+        torch.save(
+            {
+                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "arch": args.arch,
+                "l1_size": l1_size,
+                "king_buckets": king_buckets,
+                "num_buckets": num_buckets,
+            },
+            tmp_ckpt,
+        )
+        tmp_ckpt.replace(args.save_ckpt)
 
     out_path = export_fnnue(model, args.out)
     print(

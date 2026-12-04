@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 
 from train.co_train import encode_fen_planes
+from train.data_ingest import _is_quiet_position
 from train.models.looped_smolgen import LoopedSmolgenConfig, LoopedSmolgenNet
 from train.train_nnue import EVAL_SCALE, extract_fen_features, extract_fen_features_v5
 
@@ -48,6 +50,50 @@ def _load_transformer_from_ckpt(
     return model
 
 
+def _encode_codistill_chunk(
+    args: tuple[list[str], list[float], str],
+) -> dict[str, np.ndarray]:
+    """Encode a chunk of (fen, stm_cp) into NNUE sparse features and Transformer planes."""
+    chunk_fens, chunk_cps, arch = args
+    extract_fn = extract_fen_features_v5 if arch == "v5" else extract_fen_features
+    w_idx: list[int] = []
+    w_lens: list[int] = []
+    b_idx: list[int] = []
+    b_lens: list[int] = []
+    stms: list[int] = []
+    sf_cp_list: list[float] = []
+    planes_list: list[np.ndarray] = []
+
+    for fen, cp in zip(chunk_fens, chunk_cps, strict=True):
+        try:
+            wf, bf, stm = extract_fn(fen)
+            planes, _ = encode_fen_planes(fen)
+        except ValueError:
+            continue
+        w_idx.extend(wf)
+        w_lens.append(len(wf))
+        b_idx.extend(bf)
+        b_lens.append(len(bf))
+        stms.append(stm)
+        sf_cp_list.append(float(cp))
+        planes_list.append(planes)
+
+    if planes_list:
+        planes_arr = np.stack(planes_list, axis=0).astype(np.float16)
+    else:
+        planes_arr = np.empty((0, 112, 64), dtype=np.float16)
+
+    return {
+        "w_indices": np.asarray(w_idx, dtype=np.int16),
+        "w_lens": np.asarray(w_lens, dtype=np.int32),
+        "b_indices": np.asarray(b_idx, dtype=np.int16),
+        "b_lens": np.asarray(b_lens, dtype=np.int32),
+        "stm": np.asarray(stms, dtype=np.uint8),
+        "sf_cp": np.asarray(sf_cp_list, dtype=np.float32),
+        "planes": planes_arr,
+    }
+
+
 def codistill_fens_to_nnue_npz(
     fens: Sequence[str],
     sf_cps: Sequence[float],
@@ -61,6 +107,8 @@ def codistill_fens_to_nnue_npz(
     use_tier2: bool = False,
     arch: str = "v4",
     uncertainty_tau: float = 0.30,
+    workers: int = 1,
+    chunk_size: int = 16_384,
 ) -> dict[str, float]:
     """Score FENs with one or more Transformer teachers and write blended SF+Transformer NNUE CSR .npz."""
     if len(fens) != len(sf_cps):
@@ -81,68 +129,88 @@ def codistill_fens_to_nnue_npz(
         m.to(dev)
         m.eval()
 
-    valid_w_idx: list[int] = []
-    valid_b_idx: list[int] = []
-    w_offsets: list[int] = [0]
-    b_offsets: list[int] = [0]
-    stms: list[int] = []
-    sf_cp_list: list[float] = []
-    planes_batch: list[np.ndarray] = []
+    csize = max(1, int(chunk_size))
+    tasks = [
+        (list(fens[i : i + csize]), [float(c) for c in sf_cps[i : i + csize]], arch)
+        for i in range(0, len(fens), csize)
+    ]
+
+    w_idx_parts: list[np.ndarray] = []
+    w_len_parts: list[np.ndarray] = []
+    b_idx_parts: list[np.ndarray] = []
+    b_len_parts: list[np.ndarray] = []
+    stm_parts: list[np.ndarray] = []
+    sf_cp_parts: list[np.ndarray] = []
     tf_wdl_scores: list[float] = []
     tf_vars: list[float] = []
 
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    def _flush_batch() -> None:
-        if not planes_batch:
+    def _consume_encoded_chunk(chunk: dict[str, np.ndarray]) -> None:
+        planes_arr = chunk.pop("planes")
+        m_cnt = int(chunk["stm"].shape[0])
+        if m_cnt == 0:
             return
-        arr = np.stack(planes_batch, axis=0)
-        planes_batch.clear()
-        x = torch.from_numpy(arr).to(dev, dtype=torch.float32, non_blocking=True)
-        prec_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
-        weighted_p_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
-        with (
-            torch.no_grad(),
-            torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp),
-        ):
-            for m in models:
-                out1, loop_state = m.forward_tier1(x)
-                out = m.forward_tier2(loop_state) if use_tier2 else out1
-                probs = torch.softmax(out.wdl_logits.float(), dim=-1)
-                win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
-                var_m = torch.exp(out.uncertainty_logvar.float().clamp(-8.0, 4.0)).clamp_min(1e-4)
-                prec_m = 1.0 / var_m
-                prec_sum = prec_sum + prec_m
-                weighted_p_sum = weighted_p_sum + prec_m * win_score
-        tf_p = (weighted_p_sum / prec_sum).clamp(0.0, 1.0)
-        tf_var = 1.0 / prec_sum
-        tf_wdl_scores.extend(tf_p.cpu().tolist())
-        tf_vars.extend(tf_var.cpu().tolist())
+        w_idx_parts.append(chunk["w_indices"])
+        w_len_parts.append(chunk["w_lens"])
+        b_idx_parts.append(chunk["b_indices"])
+        b_len_parts.append(chunk["b_lens"])
+        stm_parts.append(chunk["stm"])
+        sf_cp_parts.append(chunk["sf_cp"])
 
-    extract_fn = extract_fen_features_v5 if arch == "v5" else extract_fen_features
-    for fen, cp in zip(fens, sf_cps):
-        try:
-            wf, bf, stm = extract_fn(fen)
-            planes, _ = encode_fen_planes(fen)
-        except ValueError:
-            continue
-        valid_w_idx.extend(wf)
-        valid_b_idx.extend(bf)
-        w_offsets.append(len(valid_w_idx))
-        b_offsets.append(len(valid_b_idx))
-        stms.append(stm)
-        sf_cp_list.append(float(cp))
-        planes_batch.append(planes)
-        if len(planes_batch) >= batch_size:
-            _flush_batch()
-    _flush_batch()
+        for start in range(0, m_cnt, batch_size):
+            sub = planes_arr[start : min(m_cnt, start + batch_size)]
+            x = torch.from_numpy(sub).to(dev, dtype=torch.float32, non_blocking=True)
+            prec_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
+            weighted_p_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
+            with (
+                torch.no_grad(),
+                torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp),
+            ):
+                for m in models:
+                    out1, loop_state = m.forward_tier1(x)
+                    out = m.forward_tier2(loop_state) if use_tier2 else out1
+                    probs = torch.softmax(out.wdl_logits.float(), dim=-1)
+                    win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
+                    var_m = torch.exp(out.uncertainty_logvar.float().clamp(-8.0, 4.0)).clamp_min(1e-4)
+                    prec_m = 1.0 / var_m
+                    prec_sum = prec_sum + prec_m
+                    weighted_p_sum = weighted_p_sum + prec_m * win_score
+            tf_p = (weighted_p_sum / prec_sum).clamp(0.0, 1.0)
+            tf_var = 1.0 / prec_sum
+            tf_wdl_scores.extend(tf_p.cpu().tolist())
+            tf_vars.extend(tf_var.cpu().tolist())
+        del planes_arr
 
-    n = len(stms)
-    if n == 0:
+    if workers > 1 and len(tasks) > 1:
+        max_w = min(int(workers), len(tasks))
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_w) as pool:
+            for enc in pool.map(_encode_codistill_chunk, tasks):
+                _consume_encoded_chunk(enc)
+    else:
+        for task in tasks:
+            _consume_encoded_chunk(_encode_codistill_chunk(task))
+
+    if not stm_parts:
         raise ValueError("no valid positions encoded for co-distillation")
 
-    sf_cp_arr = np.asarray(sf_cp_list, dtype=np.float32)
+    w_idx_arr = np.concatenate(w_idx_parts) if w_idx_parts else np.empty(0, dtype=np.int16)
+    b_idx_arr = np.concatenate(b_idx_parts) if b_idx_parts else np.empty(0, dtype=np.int16)
+    w_lens_all = np.concatenate(w_len_parts) if w_len_parts else np.empty(0, dtype=np.int32)
+    b_lens_all = np.concatenate(b_len_parts) if b_len_parts else np.empty(0, dtype=np.int32)
+    stms_arr = np.concatenate(stm_parts)
+    sf_cp_arr = np.concatenate(sf_cp_parts)
+    n = int(stms_arr.shape[0])
+
+    w_offsets = np.empty(n + 1, dtype=np.int64)
+    b_offsets = np.empty(n + 1, dtype=np.int64)
+    w_offsets[0] = 0
+    b_offsets[0] = 0
+    if n > 0:
+        np.cumsum(w_lens_all, out=w_offsets[1:])
+        np.cumsum(b_lens_all, out=b_offsets[1:])
+
     sf_wdl = (1.0 / (1.0 + np.exp(-np.clip(sf_cp_arr, -4000.0, 4000.0) / wdl_scale))).astype(
         np.float32
     )
@@ -163,11 +231,11 @@ def codistill_fens_to_nnue_npz(
     weights = np.clip(1.0 + 1.5 * disagree, 1.0, 2.5).astype(np.float32)
 
     payload: dict[str, np.ndarray] = {
-        "w_indices": np.asarray(valid_w_idx, dtype=np.int16),
-        "w_offsets": np.asarray(w_offsets, dtype=np.int64),
-        "b_indices": np.asarray(valid_b_idx, dtype=np.int16),
-        "b_offsets": np.asarray(b_offsets, dtype=np.int64),
-        "stm": np.asarray(stms, dtype=np.uint8),
+        "w_indices": w_idx_arr,
+        "w_offsets": w_offsets,
+        "b_indices": b_idx_arr,
+        "b_offsets": b_offsets,
+        "stm": stms_arr,
         "cp": blended_cp,
         "wdl": blended_wdl,
         "weight": weights,
@@ -192,27 +260,88 @@ def _load_quiet_fens_from_parquet(
     *,
     min_depth: int = 20,
     max_positions: int = 2_000_000,
+    quiet_only: bool = True,
 ) -> tuple[list[str], list[float]]:
     import pyarrow.parquet as pq
 
     fens: list[str] = []
     cps: list[float] = []
+
     for path in parquet_paths:
+        if len(fens) >= max_positions:
+            break
         pf = pq.ParquetFile(path)
-        for batch in pf.iter_batches(batch_size=65_536, columns=["fen", "cp", "mate", "depth"]):
+        cols = [c for c in ("fen", "cp", "mate", "depth", "line") if c in pf.schema.names]
+        cur_fen: str | None = None
+        cur_best_stm_cp = -1e9
+        cur_best_move = ""
+        cur_has_valid_cp = False
+
+        def emit() -> None:
+            if not cur_has_valid_cp or cur_fen is None or len(fens) >= max_positions:
+                return
+            if abs(cur_best_stm_cp) > 2500.0:
+                return
+            if quiet_only and not _is_quiet_position(cur_fen, cur_best_move):
+                return
+            fens.append(cur_fen)
+            cps.append(cur_best_stm_cp)
+
+        for batch in pf.iter_batches(batch_size=65_536, columns=cols):
+            if len(fens) >= max_positions:
+                break
             d = batch.to_pydict()
-            for fen, cp, mate, depth in zip(d["fen"], d["cp"], d["mate"], d["depth"]):
-                if depth is None or int(depth) < min_depth:
-                    continue
-                if mate is not None or cp is None:
-                    continue
-                cp_val = float(cp)
-                if not math.isfinite(cp_val) or abs(cp_val) > 2500.0:
-                    continue
-                fens.append(str(fen))
-                cps.append(cp_val)
+            fen_col = d["fen"]
+            cp_col = d.get("cp", [None] * len(fen_col))
+            mate_col = d.get("mate", [None] * len(fen_col))
+            depth_col = d.get("depth", [min_depth] * len(fen_col))
+            line_col = d.get("line", [""] * len(fen_col))
+
+            for raw_fen, cp_val, mate_val, depth_val, line_val in zip(
+                fen_col, cp_col, mate_col, depth_col, line_col
+            ):
                 if len(fens) >= max_positions:
-                    return fens, cps
+                    break
+                if depth_val is None or int(depth_val) < min_depth:
+                    continue
+                if mate_val is not None or cp_val is None:
+                    continue
+                white_cp = float(cp_val)
+                if not math.isfinite(white_cp):
+                    continue
+                fen_str = str(raw_fen)
+                parts = fen_str.split()
+                if len(parts) < 2:
+                    continue
+                is_black = parts[1] == "b"
+                stm_cp = -white_cp if is_black else white_cp
+                first_mv = ""
+                if line_val:
+                    toks = str(line_val).strip().split()
+                    if toks and 4 <= len(toks[0]) <= 5:
+                        first_mv = toks[0]
+
+                if fen_str != cur_fen:
+                    emit()
+                    if len(fens) >= max_positions:
+                        cur_fen = None
+                        cur_has_valid_cp = False
+                        break
+                    cur_fen = fen_str
+                    cur_best_stm_cp = stm_cp
+                    cur_best_move = first_mv
+                    cur_has_valid_cp = True
+                elif stm_cp > cur_best_stm_cp:
+                    cur_best_stm_cp = stm_cp
+                    if first_mv:
+                        cur_best_move = first_mv
+                elif not cur_best_move and first_mv:
+                    cur_best_move = first_mv
+
+        emit()
+        cur_fen = None
+        cur_has_valid_cp = False
+
     return fens, cps
 
 
@@ -235,6 +364,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-depth", type=int, default=20)
     parser.add_argument("--max-positions", type=int, default=2_000_000)
     parser.add_argument("--batch-size", type=int, default=1024)
+    parser.add_argument("--workers", type=int, default=1, help="Parallel CPU workers for feature/plane encoding")
+    parser.add_argument(
+        "--include-tactical",
+        action="store_true",
+        help="Disable static quiet-position filtering when reading Lichess Parquet",
+    )
     parser.add_argument("--tier2", action="store_true", help="Use Tier-2 looped pass for teacher labels")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
@@ -253,7 +388,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         for ckpt_p, cfg_name in zip(args.ckpt, cfg_names, strict=True)
     ]
     fens, cps = _load_quiet_fens_from_parquet(
-        args.parquet, min_depth=args.min_depth, max_positions=args.max_positions
+        args.parquet,
+        min_depth=args.min_depth,
+        max_positions=args.max_positions,
+        quiet_only=not args.include_tactical,
     )
     stats = codistill_fens_to_nnue_npz(
         fens,
@@ -266,6 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_tier2=args.tier2,
         arch=args.arch,
         uncertainty_tau=args.uncertainty_tau,
+        workers=args.workers,
     )
     print(
         f"codistilled {int(stats['records'])} positions -> {args.out} "

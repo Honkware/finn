@@ -17,7 +17,7 @@ import numpy as np
 
 from train.co_train import encode_fen_planes, uci_to_policy_index
 from train.models.looped_smolgen import BOARD_SQUARES, POLICY_SIZE
-from train.train_nnue import extract_fen_features
+from train.train_nnue import extract_fen_features, extract_fen_features_v5
 
 V6_RECORD_BYTES = 8356
 V6_VERSION = 6
@@ -598,12 +598,13 @@ def _is_quiet_position(fen: str, best_move_uci: str) -> bool:
 
 
 def _ingest_row_group_worker(
-    args: tuple[str, int, int, int, int, bool, bool, str | None],
+    args: tuple[str, int, int, int, int, bool, bool, str | None, str],
 ) -> dict[str, Any]:
     """Process one Parquet row group independently, writing Transformer shards directly to disk."""
     import pyarrow.parquet as pq
 
-    ppath_str, rg_idx, rg_num, quota, min_depth, want_nnue, quiet_nnue_only, tf_dir_str = args
+    ppath_str, rg_idx, rg_num, quota, min_depth, want_nnue, quiet_nnue_only, tf_dir_str, nnue_arch = args
+    extract_fn = extract_fen_features_v5 if nnue_arch == "v5" else extract_fen_features
     pf = pq.ParquetFile(ppath_str)
     cols = [c for c in ("fen", "cp", "mate", "depth", "line") if c in pf.schema.names]
 
@@ -636,7 +637,7 @@ def _ingest_row_group_worker(
                 or (abs(cur_best_stm_cp) < 2500.0 and _is_quiet_position(cur_fen, cur_best_move))
             )
             if is_quiet:
-                wf, bf, stm = extract_fen_features(cur_fen)
+                wf, bf, stm = extract_fn(cur_fen)
                 w_indices.extend(wf)
                 w_lens.append(len(wf))
                 b_indices.extend(bf)
@@ -741,10 +742,14 @@ def convert_lichess_parquet_to_shards(
     min_depth: int = 16,
     shard_size: int = 50_000,
     quiet_nnue_only: bool = True,
+    nnue_arch: str = "v4",
     workers: int = 1,
 ) -> dict[str, int]:
     """Convert HuggingFace Lichess/chess-position-evaluations Parquet files to NNUE and/or Transformer shards."""
     import pyarrow.parquet as pq
+
+    if nnue_arch not in ("v4", "v5"):
+        raise ValueError(f"unsupported nnue_arch {nnue_arch!r}; expected 'v4' or 'v5'")
 
     rg_plan: list[tuple[Path, int]] = []
     for ppath in parquet_paths:
@@ -775,6 +780,7 @@ def convert_lichess_parquet_to_shards(
                     nnue_out_npz is not None,
                     quiet_nnue_only,
                     str(transformer_out_dir) if transformer_out_dir is not None else None,
+                    nnue_arch,
                 )
             )
         w_parts: list[np.ndarray] = []
@@ -804,22 +810,24 @@ def convert_lichess_parquet_to_shards(
             b_idx_arr = np.concatenate(b_parts) if b_parts else np.empty(0, dtype=np.int16)
             w_lens_all = np.concatenate(w_len_parts) if w_len_parts else np.empty(0, dtype=np.int32)
             b_lens_all = np.concatenate(b_len_parts) if b_len_parts else np.empty(0, dtype=np.int32)
-            w_off = np.empty(len(w_lens_all) + 1, dtype=np.int32)
-            b_off = np.empty(len(b_lens_all) + 1, dtype=np.int32)
+            w_off = np.empty(len(w_lens_all) + 1, dtype=np.int64)
+            b_off = np.empty(len(b_lens_all) + 1, dtype=np.int64)
             w_off[0] = 0
             b_off[0] = 0
             if len(w_lens_all) > 0:
                 np.cumsum(w_lens_all, out=w_off[1:])
                 np.cumsum(b_lens_all, out=b_off[1:])
-            np.savez(
-                nnue_out_npz,
-                w_indices=w_idx_arr,
-                w_offsets=w_off,
-                b_indices=b_idx_arr,
-                b_offsets=b_off,
-                stm=np.concatenate(stm_parts) if stm_parts else np.empty(0, dtype=np.uint8),
-                cp=np.concatenate(cp_parts) if cp_parts else np.empty(0, dtype=np.float32),
-            )
+            payload: dict[str, np.ndarray] = {
+                "w_indices": w_idx_arr,
+                "w_offsets": w_off,
+                "b_indices": b_idx_arr,
+                "b_offsets": b_off,
+                "stm": np.concatenate(stm_parts) if stm_parts else np.empty(0, dtype=np.uint8),
+                "cp": np.concatenate(cp_parts) if cp_parts else np.empty(0, dtype=np.float32),
+            }
+            if nnue_arch == "v5":
+                payload["feature_version"] = np.int32(5)
+            np.savez(nnue_out_npz, **payload)
         return {"positions": total_kept, "nnue_positions": total_nnue, "transformer_shards": total_shards}
 
     w_indices: list[int] = []
@@ -865,6 +873,8 @@ def convert_lichess_parquet_to_shards(
     cur_best_move = ""
     cur_is_black = False
 
+    extract_fn = extract_fen_features_v5 if nnue_arch == "v5" else extract_fen_features
+
     def emit_unique_position(limit: int) -> None:
         nonlocal kept, nnue_kept
         if cur_fen is None or kept >= limit:
@@ -875,7 +885,7 @@ def convert_lichess_parquet_to_shards(
                 or (abs(cur_best_stm_cp) < 2500.0 and _is_quiet_position(cur_fen, cur_best_move))
             )
             if is_quiet:
-                wf, bf, stm = extract_fen_features(cur_fen)
+                wf, bf, stm = extract_fn(cur_fen)
                 w_indices.extend(wf)
                 w_offsets.append(len(w_indices))
                 b_indices.extend(bf)
@@ -971,15 +981,17 @@ def convert_lichess_parquet_to_shards(
     flush_tf()
     if nnue_out_npz is not None:
         nnue_out_npz.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(
-            nnue_out_npz,
-            w_indices=np.asarray(w_indices, dtype=np.int16),
-            w_offsets=np.asarray(w_offsets, dtype=np.int32),
-            b_indices=np.asarray(b_indices, dtype=np.int16),
-            b_offsets=np.asarray(b_offsets, dtype=np.int32),
-            stm=np.asarray(stms, dtype=np.uint8),
-            cp=np.asarray(cps, dtype=np.float32),
-        )
+        payload = {
+            "w_indices": np.asarray(w_indices, dtype=np.int16),
+            "w_offsets": np.asarray(w_offsets, dtype=np.int64),
+            "b_indices": np.asarray(b_indices, dtype=np.int16),
+            "b_offsets": np.asarray(b_offsets, dtype=np.int64),
+            "stm": np.asarray(stms, dtype=np.uint8),
+            "cp": np.asarray(cps, dtype=np.float32),
+        }
+        if nnue_arch == "v5":
+            payload["feature_version"] = np.int32(5)
+        np.savez(nnue_out_npz, **payload)
 
     return {"positions": kept, "nnue_positions": nnue_kept, "transformer_shards": tf_shards}
 
@@ -1005,6 +1017,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_li.add_argument("--transformer-out", type=Path, default=None)
     p_li.add_argument("--max-positions", type=int, default=500_000)
     p_li.add_argument("--min-depth", type=int, default=16)
+    p_li.add_argument("--nnue-arch", choices=("v4", "v5"), default="v4")
     p_li.add_argument("--workers", type=int, default=1)
 
     args = parser.parse_args(argv)
@@ -1027,6 +1040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             transformer_out_dir=args.transformer_out,
             max_positions=args.max_positions,
             min_depth=args.min_depth,
+            nnue_arch=args.nnue_arch,
             workers=args.workers,
         )
     print(f"data_ingest summary: {summary}")
