@@ -17,13 +17,26 @@ pub struct TimeBudget {
 
 const OVERHEAD_MS: u64 = 25;
 
-// Allocates a move budget using remaining clock, increment, and estimated moves
-// to go while retaining a strict overhead reserve to prevent time forfeits.
+// Allocates a move budget using remaining clock, increment, estimated moves
+// to go, and optional root uncertainty/policy entropy complexity scaling while
+// retaining a strict overhead reserve to prevent time forfeits.
+#[cfg(test)]
 pub fn allocate_time(
     clock: GoClock,
     is_white: bool,
     fullmove: u16,
     mlh_estimate: Option<f32>,
+) -> Option<TimeBudget> {
+    allocate_time_with_context(clock, is_white, fullmove, mlh_estimate, None, None)
+}
+
+pub fn allocate_time_with_context(
+    clock: GoClock,
+    is_white: bool,
+    fullmove: u16,
+    mlh_estimate: Option<f32>,
+    uncertainty: Option<f32>,
+    policy_entropy: Option<f32>,
 ) -> Option<TimeBudget> {
     if clock.infinite {
         return None;
@@ -64,10 +77,18 @@ pub fn allocate_time(
         f64::from(phase_moves.max(18))
     };
 
+    let u_term = uncertainty
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |u| ((u - 0.25) * 0.60).clamp(-0.15, 0.20));
+    let e_term = policy_entropy
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |e| ((e - 1.80) * 0.12).clamp(-0.12, 0.18));
+    let complexity = f64::from((1.0 + u_term + e_term).clamp(0.75, 1.35));
+
     let base = (usable as f64 / horizon) + (inc as f64 * 0.75);
     let max_hard = (usable as f64 * 0.45).max(1.0);
-    let soft = base.clamp(1.0, max_hard * 0.75) as u64;
-    let hard = (base * 2.2).clamp(soft as f64, max_hard) as u64;
+    let soft = (base * complexity).clamp(1.0, max_hard * 0.80) as u64;
+    let hard = (base * 2.2 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
 
     Some(TimeBudget {
         soft_ms: soft.max(1),
@@ -122,5 +143,28 @@ mod tests {
         let b = allocate_time(clock, false, 40, None).expect("budget");
         assert_eq!(b.soft_ms, 1);
         assert_eq!(b.hard_ms, 1);
+    }
+
+    #[test]
+    fn complexity_context_scales_budget_within_reserve() {
+        let clock = GoClock {
+            wtime_ms: Some(20_000),
+            winc_ms: 200,
+            ..Default::default()
+        };
+        let calm =
+            allocate_time_with_context(clock, true, 20, Some(40.0), Some(0.05), Some(0.80))
+                .expect("calm budget");
+        let complex =
+            allocate_time_with_context(clock, true, 20, Some(40.0), Some(0.65), Some(3.20))
+                .expect("complex budget");
+        assert!(
+            complex.soft_ms > calm.soft_ms,
+            "high uncertainty/entropy must allocate more soft time ({} vs {})",
+            complex.soft_ms,
+            calm.soft_ms
+        );
+        let max_usable_cap = ((20_000 - OVERHEAD_MS) as f64 * 0.45).round() as u64;
+        assert!(complex.hard_ms <= max_usable_cap);
     }
 }

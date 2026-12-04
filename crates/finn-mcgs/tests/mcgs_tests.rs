@@ -804,3 +804,152 @@ fn lcb_root_selection_and_calibrated_ab_rescue() {
     let choice3 = search.select_best_move(root).expect("best move");
     assert_eq!(choice3.mv, c4, "clear tactical advantage (+0.40 Q) must trigger AB rescue");
 }
+
+#[test]
+fn unexpanded_in_flight_leaf_deflects_batch_collisions() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.35, 0.40, 0.25], 0.15, 1.0, 30.0, &[e4, d4], &[0.90, 0.10]);
+    search.arena().node(root).visits.store(1000, Ordering::Relaxed);
+
+    let path1 = match search.select(root, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => path,
+        other => panic!("expected first selection Leaf, got {other:?}"),
+    };
+    let path2 = match search.select(root, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => path,
+        other => panic!("expected second selection Leaf, got {other:?}"),
+    };
+
+    assert_eq!(path1[0].edge_idx, 0, "first selection must take highest-prior edge e4");
+    assert_eq!(path2[0].edge_idx, 1, "second selection must deflect to d4 instead of colliding on unexpanded e4");
+
+    for path in [&path1, &path2] {
+        for step in path {
+            let parent = search.arena().node(step.parent);
+            search.arena().edges(parent)[step.edge_idx as usize]
+                .in_flight
+                .fetch_sub(1, Ordering::Relaxed);
+            search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn child_uncertainty_guides_exploration_and_ab_depth_damps_it() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.3, 0.4, 0.3], 0.25, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+    let root_node = search.arena().node(root);
+    root_node.visits.store(20, Ordering::Relaxed);
+
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+    let mut e4_replies = MoveList::new();
+    after_e4.generate_legal_moves(&mut e4_replies);
+    let e4_p = vec![1.0 / e4_p_len(&e4_replies) as f32; e4_replies.len()];
+    let (cid_e4, _) = search.arena().get_or_create_node(after_e4.hash).unwrap();
+    search.apply_eval(cid_e4, [0.2, 0.6, 0.2], 0.40, 1.0, 30.0, e4_replies.as_slice(), &e4_p);
+    search.arena().node(cid_e4).visits.store(10, Ordering::Relaxed);
+
+    let mut after_d4 = start;
+    after_d4.make_move(d4);
+    let mut d4_replies = MoveList::new();
+    after_d4.generate_legal_moves(&mut d4_replies);
+    let d4_p = vec![1.0 / e4_p_len(&d4_replies) as f32; d4_replies.len()];
+    let (cid_d4, _) = search.arena().get_or_create_node(after_d4.hash).unwrap();
+    search.apply_eval(cid_d4, [0.2, 0.6, 0.2], 0.80, 1.0, 30.0, d4_replies.as_slice(), &d4_p);
+    search.arena().node(cid_d4).visits.store(10, Ordering::Relaxed);
+
+    let edges = search.arena().edges(root_node);
+    edges[0].child.store(cid_e4.0, Ordering::Release);
+    edges[1].child.store(cid_d4.0, Ordering::Release);
+    edges[0].visits.store(10, Ordering::Relaxed);
+    edges[1].visits.store(10, Ordering::Relaxed);
+
+    let path1 = match search.select(root, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => path,
+        other => panic!("expected Leaf for high-sigma d4, got {other:?}"),
+    };
+    assert_eq!(path1[0].edge_idx, 1, "higher child uncertainty must guide exploration to d4");
+    for step in &path1 {
+        let parent = search.arena().node(step.parent);
+        search.arena().edges(parent)[step.edge_idx as usize]
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    // Damping d4 with a deep AB probe (depth 10) reduces its effective bonus below e4 (0.35 * 0.80 < 0.40).
+    search.apply_hard_clamp(cid_d4, BoundKind::HardClamp, 0, -10_000, 10_000, 0, 10, None, 0.0);
+    let path2 = match search.select(root, &start, &[]) {
+        SelectOutcome::Leaf { path, .. } => path,
+        other => panic!("expected Leaf after AB damping, got {other:?}"),
+    };
+    assert_eq!(path2[0].edge_idx, 0, "depth-10 AB probe must damp child uncertainty exploration on d4");
+    for step in &path2 {
+        let parent = search.arena().node(step.parent);
+        search.arena().edges(parent)[step.edge_idx as usize]
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn e4_p_len(list: &MoveList) -> usize {
+    list.len().max(1)
+}
+
+#[test]
+fn empirical_bayes_wdl_lcb_penalizes_high_variance_low_visit_move() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.4, 0.4, 0.2], 0.1, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+    let (cid_e4, _) = search.arena().get_or_create_node(after_e4.hash).unwrap();
+    let c_e4 = search.arena().node(cid_e4);
+    c_e4.visits.store(5000, Ordering::Relaxed);
+    c_e4.w_sum.store((5000.0 * 0.15 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_e4.d_sum.store((5000.0 * 0.60 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_e4.l_sum.store((5000.0 * 0.25 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_e4.uncertainty_bits.store(0.10f32.to_bits(), Ordering::Relaxed);
+
+    let mut after_d4 = start;
+    after_d4.make_move(d4);
+    let (cid_d4, _) = search.arena().get_or_create_node(after_d4.hash).unwrap();
+    let c_d4 = search.arena().node(cid_d4);
+    c_d4.visits.store(800, Ordering::Relaxed);
+    c_d4.w_sum.store((800.0 * 0.345 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.d_sum.store((800.0 * 0.200 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.l_sum.store((800.0 * 0.455 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.uncertainty_bits.store(0.50f32.to_bits(), Ordering::Relaxed);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].child.store(cid_e4.0, Ordering::Release);
+    edges[1].child.store(cid_d4.0, Ordering::Release);
+    edges[0].visits.store(5000, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((5000.0 * 0.100 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].visits.store(800, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((800.0 * 0.110 * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    let choice = search.select_best_move(root).expect("best move");
+    assert_eq!(choice.mv, e4, "low-variance 5000-visit consensus must beat noisy 800-visit +0.01 Q");
+
+    edges[1].q_edge_sum.store((800.0 * 0.180 * 1_000_000.0) as i64, Ordering::Relaxed);
+    let choice2 = search.select_best_move(root).expect("best move");
+    assert_eq!(choice2.mv, d4, "genuinely stronger 800-visit move at Q=+0.18 must still win");
+}

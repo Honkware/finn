@@ -25,6 +25,8 @@ fn run_uci_session(commands: &[&str]) -> Vec<String> {
             Some("readyok")
         } else if cmd.starts_with("go movetime")
             || cmd.starts_with("go wtime")
+            || cmd.starts_with("go depth")
+            || cmd.starts_with("go nodes")
             || *cmd == "stop"
         {
             Some("bestmove ")

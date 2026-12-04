@@ -14,8 +14,11 @@ const MAX_SELECT_PLY: usize = 512;
 pub struct McgsConfig {
     pub c_puct_base: f32,
     pub c_puct_init: f32,
+    pub c_puct_init_root: f32,
     pub uncertainty_weight: f32,
+    pub child_uncertainty_weight: f32,
     pub fpu_reduction: f32,
+    pub fpu_reduction_root: f32,
     pub virtual_loss: f32,
     pub minimax_blend_visits: u32,
     pub mlh_weight: f32,
@@ -26,12 +29,39 @@ impl Default for McgsConfig {
         Self {
             c_puct_base: 19_652.0,
             c_puct_init: 1.75,
+            c_puct_init_root: 2.15,
             uncertainty_weight: 0.50,
+            child_uncertainty_weight: 0.12,
             fpu_reduction: 0.33,
+            fpu_reduction_root: 0.25,
             virtual_loss: 1.0,
             minimax_blend_visits: 32,
             mlh_weight: 0.035,
         }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation MCGS leaf selection loops.
+#[derive(Clone, Debug)]
+pub struct SelectScratch {
+    history: Vec<Position>,
+    path_hashes: Vec<u64>,
+    move_buf: MoveList,
+}
+
+impl SelectScratch {
+    pub fn new() -> Self {
+        Self {
+            history: Vec::with_capacity(64),
+            path_hashes: Vec::with_capacity(64),
+            move_buf: MoveList::new(),
+        }
+    }
+}
+
+impl Default for SelectScratch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -153,14 +183,11 @@ impl McgsSearch {
         }
     }
 
-    /// Descends from `root` applying virtual losses and path-local GHI/repetition checks.
-    /// `game_history` may either exclude or end with `root_pos`.
-    pub fn select(
-        &self,
-        root: NodeId,
+    /// Precomputes the history slice needed for plane encoding and prior reversible game hashes.
+    pub fn prepare_select_history<'a>(
         root_pos: &Position,
-        game_history: &[Position],
-    ) -> SelectOutcome {
+        game_history: &'a [Position],
+    ) -> (&'a [Position], Vec<u64>) {
         let root_already_in_hist = game_history
             .last()
             .is_some_and(|p| p.hash == root_pos.hash);
@@ -184,18 +211,41 @@ impl McgsSearch {
         for p in prior_hist {
             game_hashes.push(p.hash);
         }
+        (encode_slice, game_hashes)
+    }
 
-        let mut history = Vec::with_capacity(encode_slice.len() + 32);
-        history.extend_from_slice(encode_slice);
-        history.push(*root_pos);
+    /// Descends from `root` applying virtual losses and path-local GHI/repetition checks.
+    /// `game_history` may either exclude or end with `root_pos`.
+    pub fn select(
+        &self,
+        root: NodeId,
+        root_pos: &Position,
+        game_history: &[Position],
+    ) -> SelectOutcome {
+        let (encode_slice, game_hashes) = Self::prepare_select_history(root_pos, game_history);
+        let mut scratch = SelectScratch::new();
+        self.select_with_scratch(root, root_pos, encode_slice, &game_hashes, &mut scratch)
+    }
 
-        let mut path_hashes = Vec::with_capacity(32);
-        path_hashes.push(root_pos.hash);
+    /// Zero-allocation selection variant reusing `scratch` across GPU batch gathers.
+    pub fn select_with_scratch(
+        &self,
+        root: NodeId,
+        root_pos: &Position,
+        encode_slice: &[Position],
+        game_hashes: &[u64],
+        scratch: &mut SelectScratch,
+    ) -> SelectOutcome {
+        scratch.history.clear();
+        scratch.history.extend_from_slice(encode_slice);
+        scratch.history.push(*root_pos);
+
+        scratch.path_hashes.clear();
+        scratch.path_hashes.push(root_pos.hash);
 
         let mut path = Vec::with_capacity(32);
         let mut curr_id = root;
         let mut curr_pos = *root_pos;
-        let mut move_buf = MoveList::new();
 
         for _ in 0..MAX_SELECT_PLY {
             let curr_node = self.arena.node(curr_id);
@@ -226,9 +276,9 @@ impl McgsSearch {
                         bound_ply: 0,
                     };
                 }
-                move_buf.clear();
-                curr_pos.generate_legal_moves(&mut move_buf);
-                if move_buf.is_empty() {
+                scratch.move_buf.clear();
+                curr_pos.generate_legal_moves(&mut scratch.move_buf);
+                if scratch.move_buf.is_empty() {
                     let (kind, q) = if curr_pos.in_check() {
                         (BoundKind::ProvedLoss, -1.0)
                     } else {
@@ -247,7 +297,7 @@ impl McgsSearch {
                     node: curr_id,
                     path,
                     pos: curr_pos,
-                    history,
+                    history: scratch.history.clone(),
                     needs_expand: true,
                 };
             }
@@ -269,7 +319,7 @@ impl McgsSearch {
                 };
             }
 
-            let best_idx = self.pick_puct_edge(curr_node, edges);
+            let best_idx = self.pick_puct_edge(curr_node, edges, path.is_empty());
             let edge = &edges[best_idx];
 
             let mut next_pos = curr_pos;
@@ -285,7 +335,7 @@ impl McgsSearch {
                             node: curr_id,
                             path,
                             pos: curr_pos,
-                            history,
+                            history: scratch.history.clone(),
                             needs_expand: false,
                         };
                     };
@@ -314,7 +364,11 @@ impl McgsSearch {
             });
 
             // Path-local repetition and 50-move guard: never mark shared DAG node ProvedDraw.
-            let path_reps = path_hashes.iter().filter(|&&h| h == next_pos.hash).count();
+            let path_reps = scratch
+                .path_hashes
+                .iter()
+                .filter(|&&h| h == next_pos.hash)
+                .count();
             let game_reps = game_hashes.iter().filter(|&&h| h == next_pos.hash).count();
             if path_reps >= 1 || (path_reps + game_reps) >= 2 {
                 return SelectOutcome::Terminal {
@@ -327,9 +381,9 @@ impl McgsSearch {
             }
             if next_pos.is_fifty_move_draw() {
                 if next_pos.in_check() {
-                    move_buf.clear();
-                    next_pos.generate_legal_moves(&mut move_buf);
-                    if move_buf.is_empty() {
+                    scratch.move_buf.clear();
+                    next_pos.generate_legal_moves(&mut scratch.move_buf);
+                    if scratch.move_buf.is_empty() {
                         mark_intrinsic_terminal(
                             self.arena.node(child_id),
                             BoundKind::ProvedLoss,
@@ -355,20 +409,20 @@ impl McgsSearch {
 
             curr_id = child_id;
             curr_pos = next_pos;
-            path_hashes.push(next_pos.hash);
-            history.push(next_pos);
+            scratch.path_hashes.push(next_pos.hash);
+            scratch.history.push(next_pos);
         }
 
         SelectOutcome::Leaf {
             node: curr_id,
             path,
             pos: curr_pos,
-            history,
+            history: scratch.history.clone(),
             needs_expand: false,
         }
     }
 
-    fn pick_puct_edge(&self, parent: &GraphNode, edges: &[GraphEdge]) -> usize {
+    fn pick_puct_edge(&self, parent: &GraphNode, edges: &[GraphEdge], is_root: bool) -> usize {
         // Immediate forced-mate selection: pick child with ProvedLoss and shortest bound_ply.
         let mut best_win_idx: Option<usize> = None;
         let mut best_win_ply = i16::MAX;
@@ -380,7 +434,7 @@ impl McgsSearch {
             let ev = edge.visits.load(Ordering::Relaxed);
             let eif = edge.in_flight.load(Ordering::Relaxed) as u32;
             n_sum = n_sum.saturating_add(ev.saturating_add(eif));
-            if ev > 0 {
+            if ev > 0 || eif > 0 {
                 visited_policy_sum += edge.prior();
             }
             let cid = edge.child_id();
@@ -402,19 +456,30 @@ impl McgsSearch {
 
         let n_total = parent.visits.load(Ordering::Relaxed).max(n_sum).max(1);
         let sigma = parent.uncertainty().clamp(0.0, 2.0);
+        let c_init = if is_root {
+            self.config.c_puct_init_root
+        } else {
+            self.config.c_puct_init
+        };
         let c_base = ((n_total as f32 + self.config.c_puct_base + 1.0) / self.config.c_puct_base)
             .ln()
-            + self.config.c_puct_init;
+            + c_init;
         let c_puct = c_base * (1.0 + self.config.uncertainty_weight * sigma);
         let sqrt_parent = (n_total as f32).sqrt();
 
         let parent_q = parent.effective_q(self.config.minimax_blend_visits);
         let parent_mlh = parent.mlh();
-        let fpu = (parent_q - self.config.fpu_reduction * visited_policy_sum.min(1.0).sqrt())
-            .clamp(-1.0, 1.0);
+        let fpu_red = if is_root {
+            self.config.fpu_reduction_root
+        } else {
+            self.config.fpu_reduction
+        };
+        let fpu = (parent_q - fpu_red * visited_policy_sum.min(1.0).sqrt()).clamp(-1.0, 1.0);
 
         let mut best_idx: Option<usize> = None;
         let mut best_score = f32::NEG_INFINITY;
+        let mut best_busy_idx: Option<usize> = None;
+        let mut best_busy_score = f32::NEG_INFINITY;
 
         // Fallback if every child is ProvedWin (forced loss for us): delay mate as long as possible.
         let mut best_loss_idx = 0usize;
@@ -480,14 +545,38 @@ impl McgsSearch {
             }
 
             let u = c_puct * prior * sqrt_parent / (1.0 + (ev + eif) as f32);
-            let score = q + u;
-            if score > best_score {
+            let child_sigma_bonus = if self.config.child_uncertainty_weight > 0.0
+                && let Some(child) = child_opt
+            {
+                let cs = child.uncertainty().clamp(0.0, 1.0);
+                if cs > 0.0 {
+                    let damp = if child.ab_depth.load(Ordering::Acquire) >= 8 {
+                        0.35
+                    } else {
+                        1.0
+                    };
+                    self.config.child_uncertainty_weight * damp * cs / ((ev + eif + 1) as f32).sqrt()
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let score = q + u + child_sigma_bonus;
+            let is_unexpanded_in_flight =
+                eif > 0 && (ev == 0 || child_opt.is_some_and(|c| !c.is_expanded()));
+            if is_unexpanded_in_flight {
+                if score > best_busy_score {
+                    best_busy_score = score;
+                    best_busy_idx = Some(i);
+                }
+            } else if score > best_score {
                 best_score = score;
                 best_idx = Some(i);
             }
         }
 
-        best_idx.unwrap_or(best_loss_idx)
+        best_idx.or(best_busy_idx).unwrap_or(best_loss_idx)
     }
 
     /// Computes edge value from parent's perspective, blending deeper transposed child Q
@@ -1020,6 +1109,7 @@ impl McgsSearch {
             visits: u32,
             q: f32,
             prior: f32,
+            var_eff: f32,
             bound_kind: BoundKind,
             bound_ply: i16,
             clamped_down: bool,
@@ -1130,6 +1220,19 @@ impl McgsSearch {
                 }
             };
 
+            let var_eff = if !immediate_draw
+                && let Some(child) = child_opt
+                && child.visits.load(Ordering::Relaxed) > 0
+            {
+                let [w, _d, l] = child.avg_wdl();
+                let q_c = w - l;
+                let var_wdl = (w + l - q_c * q_c).clamp(0.04, 1.0);
+                let s_ep = child.uncertainty().clamp(0.0, 0.75);
+                (var_wdl + 0.25 * s_ep * s_ep).clamp(0.04, 1.25)
+            } else {
+                0.25
+            };
+
             if visits > max_visits_non_losing {
                 max_visits_non_losing = visits;
             }
@@ -1143,6 +1246,7 @@ impl McgsSearch {
                 visits,
                 q,
                 prior,
+                var_eff,
                 bound_kind,
                 bound_ply,
                 clamped_down,
@@ -1196,7 +1300,8 @@ impl McgsSearch {
 
         let min_visits = ((ref_max_visits as f32) * 0.15).ceil().max(1.0) as u32;
         let lcb_score = |c: &Candidate| -> f32 {
-            let penalty = (0.15 / (c.visits.max(1) as f32).sqrt()).min(0.08);
+            let se = (c.var_eff / (c.visits.max(1) as f32)).sqrt();
+            let penalty = (1.65 * se).min(0.18);
             c.q - penalty
         };
         let mut chosen: Option<&Candidate> = None;

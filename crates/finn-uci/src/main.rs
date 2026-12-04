@@ -11,7 +11,7 @@ use finn_core::{Color, Move, Position, SyzygyTablebase};
 use finn_gpu::{EvalBackend, load_finn_weights};
 use finn_hybrid::{HybridConfig, HybridEngine, SearchInfo, SearchLimits, SearchMode};
 
-use crate::time::{GoClock, allocate_time};
+use crate::time::{GoClock, allocate_time_with_context};
 
 struct UciOptions {
     search_mode: SearchMode,
@@ -447,12 +447,20 @@ fn handle_go(state: &mut UciState, line: &str) {
     }
 
     let is_white = state.pos.side == Color::White;
-    let mlh_estimate = state
+    let time_ctx = state
         .engine
         .lock()
         .ok()
-        .and_then(|guard| guard.root_mlh_estimate(&state.pos));
-    let budget = allocate_time(clock, is_white, state.pos.fullmove, mlh_estimate);
+        .map(|guard| guard.root_time_context(&state.pos))
+        .unwrap_or_default();
+    let budget = allocate_time_with_context(
+        clock,
+        is_white,
+        state.pos.fullmove,
+        time_ctx.mlh,
+        time_ctx.uncertainty,
+        time_ctx.policy_entropy,
+    );
     let limits = SearchLimits {
         max_nodes,
         soft_time_ms: budget.map(|b| b.soft_ms),

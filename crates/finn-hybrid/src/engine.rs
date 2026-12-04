@@ -17,7 +17,7 @@ use finn_core::{
 use finn_gpu::{EvalBackend, EvalOut, PLANE_STRIDE};
 use finn_mcgs::{
     BP_SCALE, BoundKind, FLAG_TIER2_DONE, McgsSearch, NodeId, PRIOR_Q15_SCALE, PathStep,
-    SelectOutcome, UNPROBED_CP,
+    SelectOutcome, SelectScratch, UNPROBED_CP,
 };
 
 use crate::cache::{CACHE_TOP_K, NeuralCache};
@@ -37,6 +37,13 @@ const WATCHDOG_INITIAL_VISITS: u32 = 16;
 const WATCHDOG_MAX_DEPTH: u8 = 12;
 
 type DisagreeLogHandle = Arc<Mutex<BufWriter<File>>>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RootTimeContext {
+    pub mlh: Option<f32>,
+    pub uncertainty: Option<f32>,
+    pub policy_entropy: Option<f32>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SearchLimits {
@@ -402,6 +409,7 @@ pub struct HybridEngine {
     ab_pool: Arc<Mutex<Vec<TacticalSearcher>>>,
     worker_pool: WorkerPool,
     last_root_mlh: Option<f32>,
+    last_root_q: Option<f32>,
     disagree_log: Option<DisagreeLogHandle>,
     selfplay_log: Option<DisagreeLogHandle>,
 }
@@ -483,6 +491,7 @@ impl HybridEngine {
             ab_pool: Arc::new(Mutex::new(Vec::new())),
             worker_pool,
             last_root_mlh: None,
+            last_root_q: None,
             disagree_log,
             selfplay_log,
         }
@@ -500,20 +509,55 @@ impl HybridEngine {
         &self.cache
     }
 
-    pub fn root_mlh_estimate(&self, pos: &Position) -> Option<f32> {
+    pub fn root_time_context(&self, pos: &Position) -> RootTimeContext {
+        let mut ctx = RootTimeContext {
+            mlh: self.last_root_mlh,
+            ..RootTimeContext::default()
+        };
+        let mut node_has_mlh = false;
         if let Some(nid) = self.mcgs.arena().lookup_node(pos.hash) {
-            let mlh = self.mcgs.arena().node(nid).mlh();
+            let n = self.mcgs.arena().node(nid);
+            let mlh = n.mlh();
+            let unc = n.uncertainty();
+            let ent = n.policy_entropy();
             if mlh > 0.0 && mlh.is_finite() {
-                return Some(mlh);
+                ctx.mlh = Some(mlh);
+                node_has_mlh = true;
+            }
+            if unc > 0.0 && unc.is_finite() {
+                ctx.uncertainty = Some(unc);
+            }
+            if ent > 0.0 && ent.is_finite() {
+                ctx.policy_entropy = Some(ent);
             }
         }
-        if let Some(cached) = self.cache.probe(pos.hash) {
-            let mlh = cached.eval.mlh;
-            if mlh > 0.0 && mlh.is_finite() {
-                return Some(mlh);
+        if (!node_has_mlh || ctx.uncertainty.is_none() || ctx.policy_entropy.is_none())
+            && let Some(cached) = self.cache.probe(pos.hash)
+        {
+            if !node_has_mlh {
+                let mlh = cached.eval.mlh;
+                if mlh > 0.0 && mlh.is_finite() {
+                    ctx.mlh = Some(mlh);
+                }
+            }
+            if ctx.uncertainty.is_none() {
+                let unc = cached.eval.uncertainty;
+                if unc > 0.0 && unc.is_finite() {
+                    ctx.uncertainty = Some(unc);
+                }
+            }
+            if ctx.policy_entropy.is_none() {
+                let ent = cached.eval.policy_entropy;
+                if ent > 0.0 && ent.is_finite() {
+                    ctx.policy_entropy = Some(ent);
+                }
             }
         }
-        self.last_root_mlh
+        ctx
+    }
+
+    pub fn root_mlh_estimate(&self, pos: &Position) -> Option<f32> {
+        self.root_time_context(pos).mlh
     }
 
     pub fn clear(&mut self) {
@@ -527,6 +571,7 @@ impl HybridEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.last_root_mlh = None;
+        self.last_root_q = None;
     }
 
     pub fn search<F>(
@@ -930,9 +975,16 @@ impl HybridEngine {
                     let recent_window_ms = (soft_ms / 3).clamp(40, 250);
                     let recent_disagree = last_disagree_at_ms > 0
                         && elapsed_ms.saturating_sub(last_disagree_at_ms) <= recent_window_ms;
+                    let value_drop = self.last_root_q.is_some_and(|prev_q| {
+                        stability.total_visits >= 16 && stability.best_q < prev_q - 0.08
+                    });
 
                     if elapsed_ms < soft_ms {
-                        let min_prune_ms = (soft_ms * 35 / 100).max(1);
+                        let dominant = stability.best_visits
+                            >= stability.second_visits.max(1).saturating_mul(10)
+                            && stability.best_q >= stability.second_q + 0.05;
+                        let min_prune_pct = if dominant { 25 } else { 35 };
+                        let min_prune_ms = (soft_ms * min_prune_pct / 100).max(1);
                         if elapsed_ms >= min_prune_ms
                             && cur_nodes >= 32
                             && stability.total_visits > 0
@@ -943,7 +995,12 @@ impl HybridEngine {
                             let uncatchable = (stability.best_visits as u64)
                                 > (stability.second_visits as u64).saturating_add(rem_est);
                             let q_safe = stability.best_q >= stability.second_q - 0.02;
-                            if uncatchable && q_safe && !top2_disagree && !recent_disagree {
+                            if uncatchable
+                                && q_safe
+                                && !top2_disagree
+                                && !recent_disagree
+                                && !value_drop
+                            {
                                 soft_stop_hit = true;
                             }
                         }
@@ -953,8 +1010,11 @@ impl HybridEngine {
                             && elapsed_ms.saturating_sub(last_flip_at_ms) <= flip_window_ms;
                         let close_q = stability.second_visits > 0
                             && (stability.best_q - stability.second_q).abs() < 0.04;
-                        let unstable =
-                            flipped_recently || close_q || recent_disagree || top2_disagree;
+                        let unstable = flipped_recently
+                            || close_q
+                            || recent_disagree
+                            || top2_disagree
+                            || value_drop;
                         let can_extend =
                             limits.max_time_ms.is_some_and(|hard| elapsed_ms < hard);
                         if !unstable || !can_extend {
@@ -1177,6 +1237,7 @@ impl HybridEngine {
         on_info(&final_info);
         let ponder_move = final_info.pv.get(1).copied();
 
+        self.last_root_q = best_choice.map(|c| c.q);
         if let Some(log) = &self.selfplay_log {
             self.write_selfplay_record(
                 log,
@@ -1566,7 +1627,7 @@ impl HybridEngine {
             root_pos,
             legal_moves,
             &policy,
-            self.config.policy_temp,
+            self.config.policy_temp * self.config.root_policy_temp_mult,
             &mut priors,
         );
         self.mcgs.apply_eval(
@@ -2072,6 +2133,8 @@ fn gpu_feeder_worker(
     let mut move_list = MoveList::new();
     let mut priors_scratch = Vec::with_capacity(256);
     let mut qs_searcher = acquire_searcher(ab_pool, &nnue, &tt, tb, 0);
+    let (encode_slice, game_hashes) = McgsSearch::prepare_select_history(root_pos, root_history);
+    let mut select_scratch = SelectScratch::new();
 
     while !is_stopped(local_stop, external_stop) {
         if let Some(max_n) = limits.max_nodes
@@ -2109,11 +2172,16 @@ fn gpu_feeder_worker(
                     let logits = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
                     move_list.clear();
                     job.pos.generate_legal_moves(&mut move_list);
+                    let temp = if job.node_id == root_id {
+                        config.policy_temp * config.root_policy_temp_mult
+                    } else {
+                        config.policy_temp
+                    };
                     let top_priors = softmax_legal_policy(
                         &job.pos,
                         move_list.as_slice(),
                         logits,
-                        config.policy_temp,
+                        temp,
                         &mut priors_scratch,
                     );
                     apply_tier2_refinement(
@@ -2161,7 +2229,13 @@ fn gpu_feeder_worker(
                 break;
             }
 
-            match mcgs.select(root_id, root_pos, root_history) {
+            match mcgs.select_with_scratch(
+                root_id,
+                root_pos,
+                encode_slice,
+                &game_hashes,
+                &mut select_scratch,
+            ) {
                 SelectOutcome::Terminal {
                     node: _,
                     path,
