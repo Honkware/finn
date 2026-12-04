@@ -384,7 +384,7 @@ impl Accumulator {
                     }
                 }
 
-                if old_hang_all != new_hang_all {
+                if (old_hang_all | new_hang_all) != 0 {
                     let old_h = old_hang_all & entry.piece_bb[pidx];
                     let new_h = new_hang_all & pos.piece_bb[pidx];
                     if old_h != new_h {
@@ -414,7 +414,7 @@ impl Accumulator {
                     }
                 }
 
-                if old_def_all != new_def_all {
+                if (old_def_all | new_def_all) != 0 {
                     let old_d = old_def_all & entry.piece_bb[pidx];
                     let new_d = new_def_all & pos.piece_bb[pidx];
                     if old_d != new_d {
@@ -667,7 +667,7 @@ impl Accumulator {
             let old_def_all = prev.color_bb[ci] & old_opp_atk & old_own_atk;
             let new_def_all = next.color_bb[ci] & new_opp_atk & new_own_atk;
 
-            if old_hang_all != new_hang_all {
+            if (old_hang_all | new_hang_all) != 0 {
                 for piece in Piece::ALL {
                     let old_p = old_hang_all & prev.piece_bb[piece.index()];
                     let new_p = new_hang_all & next.piece_bb[piece.index()];
@@ -731,7 +731,7 @@ impl Accumulator {
                 }
             }
 
-            if old_def_all != new_def_all {
+            if (old_def_all | new_def_all) != 0 {
                 for piece in Piece::ALL {
                     let old_p = old_def_all & prev.piece_bb[piece.index()];
                     let new_p = new_def_all & next.piece_bb[piece.index()];
@@ -925,7 +925,7 @@ impl Accumulator {
             let old_def_all = prev.color_bb[ci] & old_opp_atk & old_own_atk;
             let new_def_all = next.color_bb[ci] & new_opp_atk & new_own_atk;
 
-            if old_hang_all != new_hang_all {
+            if (old_hang_all | new_hang_all) != 0 {
                 for piece in Piece::ALL {
                     let old_p = old_hang_all & prev.piece_bb[piece.index()];
                     let new_p = new_hang_all & next.piece_bb[piece.index()];
@@ -961,7 +961,7 @@ impl Accumulator {
                 }
             }
 
-            if old_def_all != new_def_all {
+            if (old_def_all | new_def_all) != 0 {
                 for piece in Piece::ALL {
                     let old_p = old_def_all & prev.piece_bb[piece.index()];
                     let new_p = new_def_all & next.piece_bb[piece.index()];

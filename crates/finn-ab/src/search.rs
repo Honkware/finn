@@ -54,7 +54,6 @@ pub struct TacticalSearcher {
     acc_stack: Vec<Accumulator>,
     acc_valid: [bool; MAX_PLY + 4],
     acc_step_move: [Move; MAX_PLY + 4],
-    acc_step_prev: Vec<Position>,
     acc_step_pos: Vec<Position>,
     killers: [[Move; 2]; MAX_PLY],
     countermoves: Box<[[Move; 64]; 12]>,
@@ -114,7 +113,6 @@ impl TacticalSearcher {
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
             acc_valid: [false; MAX_PLY + 4],
             acc_step_move: [Move::NONE; MAX_PLY + 4],
-            acc_step_prev: vec![Position::startpos(); MAX_PLY + 4],
             acc_step_pos: vec![Position::startpos(); MAX_PLY + 4],
             killers: [[Move::NONE; 2]; MAX_PLY],
             countermoves,
@@ -154,17 +152,17 @@ impl TacticalSearcher {
     }
 
     #[inline]
-    fn mark_acc_move(&mut self, child_ply: usize, prev: Position, mv: Move, next: Position) {
+    fn mark_acc_move(&mut self, child_ply: usize, mv: Move, next: Position) {
         self.acc_valid[child_ply] = false;
         self.acc_step_move[child_ply] = mv;
-        self.acc_step_prev[child_ply] = prev;
         self.acc_step_pos[child_ply] = next;
     }
 
     #[inline]
-    fn mark_acc_null(&mut self, child_ply: usize) {
+    fn mark_acc_null(&mut self, child_ply: usize, next: Position) {
         self.acc_valid[child_ply] = false;
         self.acc_step_move[child_ply] = Move::NONE;
+        self.acc_step_pos[child_ply] = next;
     }
 
     #[inline]
@@ -189,7 +187,7 @@ impl TacticalSearcher {
                     } else {
                         dst.update_from_cached(
                             src,
-                            &self.acc_step_prev[p + 1],
+                            &self.acc_step_pos[p],
                             mv,
                             &self.acc_step_pos[p + 1],
                             &self.weights,
@@ -232,6 +230,7 @@ impl TacticalSearcher {
         self.path_floor[0] = 0;
 
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
+        self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
         let stand_pat_cp =
             self.weights
@@ -312,6 +311,7 @@ impl TacticalSearcher {
         }
 
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
+        self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
 
         let target_depth = depth.max(1);
@@ -460,6 +460,7 @@ impl TacticalSearcher {
         }
 
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
+        self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
 
         let min_d = start_depth.max(1);
@@ -998,7 +999,8 @@ impl TacticalSearcher {
         {
             let r = 2 + u8::from(depth >= 6) + ((corrected_eval - beta) / 250).clamp(0, 2) as u8;
             let undo = pos.make_null_move();
-            self.mark_acc_null(ply + 1);
+            self.tt.prefetch(pos.hash);
+            self.mark_acc_null(ply + 1, *pos);
             self.double_exts[ply + 1] = self.double_exts[ply];
             self.path_floor[ply + 1] = ply + 1;
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
@@ -1061,9 +1063,9 @@ impl TacticalSearcher {
                 if static_exchange_eval(pos, mv) < see_threshold {
                     continue;
                 }
-                let prev = *pos;
                 let undo = pos.make_move(mv);
-                self.mark_acc_move(ply + 1, prev, mv, *pos);
+                self.tt.prefetch(pos.hash);
+                self.mark_acc_move(ply + 1, mv, *pos);
                 self.path_floor[ply + 1] = ply + 1;
                 self.move_piece12[ply + 1] = NO_PREV_PIECE;
                 self.move_to[ply + 1] = 0;
@@ -1261,7 +1263,6 @@ impl TacticalSearcher {
                 }
             }
 
-            let prev = *pos;
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
 
@@ -1292,21 +1293,23 @@ impl TacticalSearcher {
                         continue;
                     }
                     if depth <= 5
-                        && static_exchange_eval(&prev, mv) < -55 * (depth as i32) * (depth as i32)
+                        && static_exchange_eval(&self.acc_step_pos[ply], mv)
+                            < -55 * (depth as i32) * (depth as i32)
                     {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
                 } else if !mv.is_promotion()
                     && depth <= 6
-                    && static_exchange_eval(&prev, mv) < -85 * (depth as i32)
+                    && static_exchange_eval(&self.acc_step_pos[ply], mv) < -85 * (depth as i32)
                 {
                     pos.unmake_move(mv, undo);
                     continue;
                 }
             }
 
-            self.mark_acc_move(ply + 1, prev, mv, *pos);
+            self.tt.prefetch(pos.hash);
+            self.mark_acc_move(ply + 1, mv, *pos);
             self.double_exts[ply + 1] =
                 self.double_exts[ply].saturating_add(u8::from(extension == 2));
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
@@ -1690,9 +1693,9 @@ impl TacticalSearcher {
                 }
             }
 
-            let prev = *pos;
             let undo = pos.make_move(mv);
-            self.mark_acc_move(ply + 1, prev, mv, *pos);
+            self.tt.prefetch(pos.hash);
+            self.mark_acc_move(ply + 1, mv, *pos);
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
                 ply + 1
             } else {

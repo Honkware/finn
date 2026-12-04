@@ -21,7 +21,7 @@ pub const INPUT_PLANES: usize = 112;
 pub const BOARD_SQUARES: usize = 64;
 pub const PLANE_STRIDE: usize = INPUT_PLANES * BOARD_SQUARES;
 pub const POLICY_SIZE: usize = 1858;
-pub const GRAPH_BUCKETS: [usize; 5] = [32, 64, 128, 256, 512];
+pub const GRAPH_BUCKETS: [usize; 7] = [16, 32, 48, 64, 128, 256, 512];
 
 const RING_CAPACITY: usize = 4096;
 const PIECE_VALUES: [f32; 6] = [1.0, 3.1, 3.3, 5.0, 9.2, 0.0];
@@ -344,6 +344,17 @@ impl EvalBackend {
         }
     }
 
+    /// Returns true if `eval_tier2_refine` may read host `planes` as a fallback.
+    /// CUDA Tier-2 refinement reads hidden states directly from device ring memory.
+    #[inline]
+    pub fn tier2_needs_planes(&self) -> bool {
+        match self {
+            Self::Mock(_) => true,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+        }
+    }
+
     /// Returns the CUDA graph bucket size for a launch of `batch_len` items.
     /// Batches larger than 512 are dispatched as multiple 512-sized launches.
     pub fn bucket_for(batch_len: usize) -> usize {
@@ -559,10 +570,14 @@ mod tests {
 
     #[test]
     fn graph_bucket_selection_covers_edges() {
-        assert_eq!(EvalBackend::bucket_for(0), 32);
-        assert_eq!(EvalBackend::bucket_for(1), 32);
+        assert_eq!(EvalBackend::bucket_for(0), 16);
+        assert_eq!(EvalBackend::bucket_for(1), 16);
+        assert_eq!(EvalBackend::bucket_for(16), 16);
+        assert_eq!(EvalBackend::bucket_for(17), 32);
         assert_eq!(EvalBackend::bucket_for(32), 32);
-        assert_eq!(EvalBackend::bucket_for(33), 64);
+        assert_eq!(EvalBackend::bucket_for(33), 48);
+        assert_eq!(EvalBackend::bucket_for(48), 48);
+        assert_eq!(EvalBackend::bucket_for(49), 64);
         assert_eq!(EvalBackend::bucket_for(128), 128);
         assert_eq!(EvalBackend::bucket_for(255), 256);
         assert_eq!(EvalBackend::bucket_for(512), 512);

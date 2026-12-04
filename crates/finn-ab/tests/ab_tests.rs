@@ -647,4 +647,57 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
         );
         cached = next_cached;
     }
+
+    // Regression test: FNNUE004 (8 king buckets, L1=1536) with non-zero threat weights jumping
+    // between positions that share identical hanging/defended square masks with different piece types.
+    let l1 = 1536usize;
+    let num_feat = finn_ab::nnue::NUM_FEATURES_V3;
+    let mut ft_biases = vec![0i16; l1];
+    let mut ft_weights = vec![0i16; num_feat * l1];
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    for b in &mut ft_biases {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = ((s & 63) as i16) - 32;
+    }
+    for w in &mut ft_weights {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *w = ((s & 127) as i16) - 64;
+    }
+    let v4_weights = NnueWeights {
+        l1_size: l1,
+        king_buckets: finn_ab::nnue::KING_BUCKETS,
+        pairwise: true,
+        ft_biases: ft_biases.into_boxed_slice(),
+        ft_weights: ft_weights.into_boxed_slice(),
+        out_weights: vec![1i8; finn_ab::nnue::OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
+        out_biases: [0; finn_ab::nnue::OUTPUT_BUCKETS],
+    };
+
+    let mut finny_v4 = FinnyTable::new();
+    // Both positions have White's piece on e4 hanging to Black's rook on e8 and White's piece on d4
+    // defended by c3 and attacked by d8, so old_hang_all == new_hang_all and old_def_all == new_def_all
+    // while the piece types on e4 and d4 swap!
+    let p_a = Position::from_fen("3rr1k1/8/8/8/3PN3/2P5/8/4K3 w - - 0 1").unwrap();
+    let p_b = Position::from_fen("3rr1k1/8/8/8/3RQ3/2P5/8/4K3 w - - 0 1").unwrap();
+    for p in [&p_a, &p_b, &p_a] {
+        cached.refresh_cached(p, &v4_weights, &mut finny_v4);
+        fresh.refresh(p, &v4_weights);
+        assert_eq!(
+            cached.sides[0][..l1],
+            fresh.sides[0][..l1],
+            "FinnyTable White threat-mask regression mismatch on {}",
+            p.to_fen()
+        );
+        assert_eq!(
+            cached.sides[1][..l1],
+            fresh.sides[1][..l1],
+            "FinnyTable Black threat-mask regression mismatch on {}",
+            p.to_fen()
+        );
+    }
 }
+

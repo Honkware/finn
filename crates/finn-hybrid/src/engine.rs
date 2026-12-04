@@ -1088,12 +1088,17 @@ impl HybridEngine {
         let flags = root_node.flags.load(Ordering::Acquire);
         let decision = evaluate_triggers(&self.config, &eval, flags, false, None);
         if decision.promote_tier2 {
+            let job_planes = if self.backend.tier2_needs_planes() {
+                planes.to_vec()
+            } else {
+                Vec::new()
+            };
             tier2_queue.try_push(Tier2Job {
                 node_id: root_id,
                 pos: *root_pos,
                 path: Vec::new(),
                 hidden_slot: eval.hidden_slot,
-                planes: planes.to_vec(),
+                planes: job_planes,
             });
         }
 
@@ -1571,10 +1576,13 @@ fn gpu_feeder_worker(
         tier2_queue.drain_ready(min_t2_batch, max_batch, &mut t2_jobs);
         if !t2_jobs.is_empty() {
             let n = t2_jobs.len();
+            let need_planes = backend.tier2_needs_planes();
             for (i, job) in t2_jobs.iter().enumerate() {
                 t2_slots_buf[i] = job.hidden_slot;
-                planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE]
-                    .copy_from_slice(&job.planes);
+                if need_planes {
+                    planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE]
+                        .copy_from_slice(&job.planes);
+                }
             }
             if backend
                 .eval_tier2_refine(
@@ -1837,12 +1845,17 @@ fn gpu_feeder_worker(
 
             let decision = evaluate_triggers(config, &eval, flags, item.qs_spike, ref_cp);
             if decision.promote_tier2 {
+                let job_planes = if backend.tier2_needs_planes() {
+                    planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE].to_vec()
+                } else {
+                    Vec::new()
+                };
                 tier2_queue.try_push(Tier2Job {
                     node_id: item.node_id,
                     pos: item.pos,
                     path: item.path.clone(),
                     hidden_slot: eval.hidden_slot,
-                    planes: planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE].to_vec(),
+                    planes: job_planes,
                 });
             }
             if decision.trigger_ab {

@@ -119,6 +119,20 @@ impl TranspositionTable {
     }
 
     #[inline]
+    pub fn prefetch(&self, hash: u64) {
+        let idx = (hash as usize) & self.mask;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `idx <= self.mask < self.clusters.len()`, and `_mm_prefetch` is a non-faulting hint.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let ptr = self.clusters.as_ptr().add(idx).cast::<i8>();
+            _mm_prefetch(ptr, _MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = idx;
+    }
+
+    #[inline]
     pub fn probe(&self, hash: u64) -> Option<TtEntry> {
         let cluster = &self.clusters[(hash as usize) & self.mask];
         for slot in &cluster.slots {
