@@ -1147,6 +1147,288 @@ impl Position {
         }
     }
 
+    /// Generates all legal captures and promotions (disjoint complement of `generate_quiet_moves`).
+    pub fn generate_noisy_moves(&self, list: &mut MoveList) {
+        list.clear();
+        let us = self.side;
+        let them = us.flip();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_bb = self.color_bb[them.index()];
+        let occ = our_bb | enemy_bb;
+        let empty = !occ;
+        let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
+
+        let king_danger = self.king_danger_mask(ksq, occ);
+        let mut king_caps = king_attacks(ksq) & enemy_bb & !king_danger;
+        while king_caps != 0 {
+            let to = Square(king_caps.trailing_zeros() as u8);
+            list.push(Move::new(ksq, to, MoveKind::Capture));
+            king_caps &= king_caps - 1;
+        }
+
+        if self.checkers.count_ones() >= 2 {
+            return;
+        }
+
+        let check_mask = if self.checkers != 0 {
+            let checker_sq = Square(self.checkers.trailing_zeros() as u8);
+            self.checkers | between_bb(ksq, checker_sq)
+        } else {
+            !0u64
+        };
+
+        self.push_en_passant(ksq, occ, list);
+
+        let movable = if self.checkers != 0 { !self.pinned } else { !0u64 };
+
+        let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
+        let mut pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable;
+        while pawns != 0 {
+            let from = Square(pawns.trailing_zeros() as u8);
+            let from_bit = from.bit();
+            let pin_mask = if (self.pinned & from_bit) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let allowed = check_mask & pin_mask;
+            let is_promo = (from_bit & promo_rank) != 0;
+
+            if is_promo {
+                let step1 = if us == Color::White {
+                    Square(from.0 + 8)
+                } else {
+                    Square(from.0 - 8)
+                };
+                if (step1.bit() & empty & allowed) != 0 {
+                    list.push(Move::new(from, step1, MoveKind::PromoQ));
+                    list.push(Move::new(from, step1, MoveKind::PromoR));
+                    list.push(Move::new(from, step1, MoveKind::PromoB));
+                    list.push(Move::new(from, step1, MoveKind::PromoN));
+                }
+            }
+
+            let mut caps = pawn_attacks(us, from) & enemy_bb & allowed;
+            while caps != 0 {
+                let to = Square(caps.trailing_zeros() as u8);
+                if is_promo {
+                    list.push(Move::new(from, to, MoveKind::PromoCapQ));
+                    list.push(Move::new(from, to, MoveKind::PromoCapR));
+                    list.push(Move::new(from, to, MoveKind::PromoCapB));
+                    list.push(Move::new(from, to, MoveKind::PromoCapN));
+                } else {
+                    list.push(Move::new(from, to, MoveKind::Capture));
+                }
+                caps &= caps - 1;
+            }
+
+            pawns &= pawns - 1;
+        }
+
+        let cap_mask = enemy_bb & check_mask;
+        if cap_mask == 0 {
+            return;
+        }
+
+        let mut knights = our_bb & self.piece_bb[Piece::Knight.index()] & !self.pinned;
+        while knights != 0 {
+            let from = Square(knights.trailing_zeros() as u8);
+            let mut targets = knight_attacks(from) & cap_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Capture));
+                targets &= targets - 1;
+            }
+            knights &= knights - 1;
+        }
+
+        let our_q = our_bb & self.piece_bb[Piece::Queen.index()];
+        let mut bishops = ((our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q) & movable;
+        while bishops != 0 {
+            let from = Square(bishops.trailing_zeros() as u8);
+            let pin_mask = if (self.pinned & from.bit()) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let mut targets = bishop_attacks(from, occ) & cap_mask & pin_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Capture));
+                targets &= targets - 1;
+            }
+            bishops &= bishops - 1;
+        }
+
+        let mut rooks = ((our_bb & self.piece_bb[Piece::Rook.index()]) | our_q) & movable;
+        while rooks != 0 {
+            let from = Square(rooks.trailing_zeros() as u8);
+            let pin_mask = if (self.pinned & from.bit()) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let mut targets = rook_attacks(from, occ) & cap_mask & pin_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Capture));
+                targets &= targets - 1;
+            }
+            rooks &= rooks - 1;
+        }
+    }
+
+    /// Generates all legal non-capture, non-promotion moves (disjoint complement of `generate_noisy_moves`).
+    pub fn generate_quiet_moves(&self, list: &mut MoveList) {
+        list.clear();
+        let us = self.side;
+        let them = us.flip();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_bb = self.color_bb[them.index()];
+        let occ = our_bb | enemy_bb;
+        let empty = !occ;
+        let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
+
+        let king_danger = self.king_danger_mask(ksq, occ);
+        let mut king_quiets = king_attacks(ksq) & empty & !king_danger;
+        while king_quiets != 0 {
+            let to = Square(king_quiets.trailing_zeros() as u8);
+            list.push(Move::new(ksq, to, MoveKind::Quiet));
+            king_quiets &= king_quiets - 1;
+        }
+
+        if self.checkers.count_ones() >= 2 {
+            return;
+        }
+
+        let check_mask = if self.checkers != 0 {
+            let checker_sq = Square(self.checkers.trailing_zeros() as u8);
+            self.checkers | between_bb(ksq, checker_sq)
+        } else {
+            !0u64
+        };
+
+        if self.checkers == 0 {
+            let enemy_atk = self.threats[them.index()];
+            if us == Color::White {
+                if (self.castling & CASTLE_WK) != 0
+                    && (occ & 0x0000_0000_0000_0060) == 0
+                    && (enemy_atk & 0x0000_0000_0000_0060) == 0
+                {
+                    list.push(Move::new(Square(4), Square(6), MoveKind::CastleKing));
+                }
+                if (self.castling & CASTLE_WQ) != 0
+                    && (occ & 0x0000_0000_0000_000E) == 0
+                    && (enemy_atk & 0x0000_0000_0000_000C) == 0
+                {
+                    list.push(Move::new(Square(4), Square(2), MoveKind::CastleQueen));
+                }
+            } else {
+                if (self.castling & CASTLE_BK) != 0
+                    && (occ & 0x6000_0000_0000_0000) == 0
+                    && (enemy_atk & 0x6000_0000_0000_0000) == 0
+                {
+                    list.push(Move::new(Square(60), Square(62), MoveKind::CastleKing));
+                }
+                if (self.castling & CASTLE_BQ) != 0
+                    && (occ & 0x0E00_0000_0000_0000) == 0
+                    && (enemy_atk & 0x0C00_0000_0000_0000) == 0
+                {
+                    list.push(Move::new(Square(60), Square(58), MoveKind::CastleQueen));
+                }
+            }
+        }
+
+        let quiet_mask = empty & check_mask;
+        if quiet_mask == 0 {
+            return;
+        }
+
+        let movable = if self.checkers != 0 { !self.pinned } else { !0u64 };
+
+        let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
+        let double_rank = if us == Color::White { RANK_2 } else { RANK_7 };
+        let mut pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable & !promo_rank;
+        while pawns != 0 {
+            let from = Square(pawns.trailing_zeros() as u8);
+            let from_bit = from.bit();
+            let pin_mask = if (self.pinned & from_bit) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let step1 = if us == Color::White {
+                Square(from.0 + 8)
+            } else {
+                Square(from.0 - 8)
+            };
+            if (step1.bit() & empty) != 0 {
+                let allowed = quiet_mask & pin_mask;
+                if (step1.bit() & allowed) != 0 {
+                    list.push(Move::new(from, step1, MoveKind::Quiet));
+                }
+                if (from_bit & double_rank) != 0 {
+                    let step2 = if us == Color::White {
+                        Square(from.0 + 16)
+                    } else {
+                        Square(from.0 - 16)
+                    };
+                    if (step2.bit() & allowed) != 0 {
+                        list.push(Move::new(from, step2, MoveKind::DoublePawn));
+                    }
+                }
+            }
+            pawns &= pawns - 1;
+        }
+
+        let mut knights = our_bb & self.piece_bb[Piece::Knight.index()] & !self.pinned;
+        while knights != 0 {
+            let from = Square(knights.trailing_zeros() as u8);
+            let mut targets = knight_attacks(from) & quiet_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Quiet));
+                targets &= targets - 1;
+            }
+            knights &= knights - 1;
+        }
+
+        let our_q = our_bb & self.piece_bb[Piece::Queen.index()];
+        let mut bishops = ((our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q) & movable;
+        while bishops != 0 {
+            let from = Square(bishops.trailing_zeros() as u8);
+            let pin_mask = if (self.pinned & from.bit()) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let mut targets = bishop_attacks(from, occ) & quiet_mask & pin_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Quiet));
+                targets &= targets - 1;
+            }
+            bishops &= bishops - 1;
+        }
+
+        let mut rooks = ((our_bb & self.piece_bb[Piece::Rook.index()]) | our_q) & movable;
+        while rooks != 0 {
+            let from = Square(rooks.trailing_zeros() as u8);
+            let pin_mask = if (self.pinned & from.bit()) != 0 {
+                line_bb(ksq, from)
+            } else {
+                !0u64
+            };
+            let mut targets = rook_attacks(from, occ) & quiet_mask & pin_mask;
+            while targets != 0 {
+                let to = Square(targets.trailing_zeros() as u8);
+                list.push(Move::new(from, to, MoveKind::Quiet));
+                targets &= targets - 1;
+            }
+            rooks &= rooks - 1;
+        }
+    }
+
     /// Generates all evasions when in check; otherwise captures, promotions, and quiet checks.
     pub fn generate_tactical_moves(&self, list: &mut MoveList) {
         if self.in_check() {

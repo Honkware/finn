@@ -194,6 +194,40 @@ fn make_unmake_zobrist_threats_and_tactical_oracle_5000_plies() {
             continue;
         }
 
+        // Verify disjoint noisy/quiet partition matches generate_legal_moves on every ply.
+        {
+            let mut noisy = MoveList::new();
+            let mut quiet = MoveList::new();
+            pos.generate_noisy_moves(&mut noisy);
+            pos.generate_quiet_moves(&mut quiet);
+            let mut combined: Vec<u16> = Vec::with_capacity(noisy.len() + quiet.len());
+            for &mv in noisy.as_slice() {
+                assert!(
+                    mv.is_capture() || mv.is_promotion(),
+                    "non-noisy move {mv:?} in generate_noisy_moves on FEN {}",
+                    pos.to_fen()
+                );
+                combined.push(mv.0);
+            }
+            for &mv in quiet.as_slice() {
+                assert!(
+                    !mv.is_capture() && !mv.is_promotion(),
+                    "noisy move {mv:?} in generate_quiet_moves on FEN {}",
+                    pos.to_fen()
+                );
+                combined.push(mv.0);
+            }
+            let mut legal_raw: Vec<u16> = list.iter().map(|m| m.0).collect();
+            combined.sort_unstable();
+            legal_raw.sort_unstable();
+            assert_eq!(
+                combined,
+                legal_raw,
+                "noisy+quiet partition mismatch on FEN {}",
+                pos.to_fen()
+            );
+        }
+
         // Verify tactical movegen against full-legal-move oracle on every 10th ply.
         if total_plies.is_multiple_of(10) {
             pos.generate_tactical_moves(&mut tac);

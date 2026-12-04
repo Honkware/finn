@@ -65,6 +65,7 @@ pub struct TacticalSearcher {
     capture_hist: Box<[[[i16; 6]; 64]; 12]>,
     cont_hist: Box<[i16]>,
     cont_hist2: Box<[i16]>,
+    cont_hist4: Box<[i16]>,
     pawn_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
@@ -124,6 +125,7 @@ impl TacticalSearcher {
             capture_hist,
             cont_hist: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist2: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
+            cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             pawn_corr,
             non_pawn_corr,
             cont_corr,
@@ -739,6 +741,9 @@ impl TacticalSearcher {
         for entry in self.cont_hist2.iter_mut() {
             *entry >>= 2;
         }
+        for entry in self.cont_hist4.iter_mut() {
+            *entry >>= 2;
+        }
     }
 
     #[inline]
@@ -1134,57 +1139,194 @@ impl TacticalSearcher {
         } else {
             0
         };
+        let prev4_pc12 = if ply >= 4 {
+            self.move_piece12[ply - 3]
+        } else {
+            NO_PREV_PIECE
+        };
+        let prev4_to = if ply >= 4 {
+            self.move_to[ply - 3] as usize
+        } else {
+            0
+        };
+        let k0 = self.killers[ply][0];
+        let k1 = self.killers[ply][1];
+        let countermove = if prev_pc12 < 12 {
+            self.countermoves[prev_pc12 as usize][prev_to]
+        } else {
+            Move::NONE
+        };
+        let use_staged = !(ply == 0 && !self.root_priors.is_empty());
 
         let mut list = MoveList::new();
         let mut scores = [0i32; 256];
+        let mut bad_caps = [Move::NONE; 64];
+        let mut bad_cap_scores = [0i32; 64];
+        let mut bad_caps_len = 0usize;
         let mut tried_tt = Move::NONE;
+        let mut tried_special = [Move::NONE; 3];
+        let mut tried_special_len = 0usize;
+        let mut had_legal_move = false;
 
-        'stages: for stage in 0..2 {
-            let len = if stage == 0 {
-                if tt_move != Move::NONE && tt_move != excluded && pos.is_legal_move(tt_move) {
-                    list.clear();
-                    list.push(tt_move);
-                    tried_tt = tt_move;
-                    1
-                } else {
-                    continue;
-                }
-            } else {
-                pos.generate_legal_moves(&mut list);
-                if list.is_empty() {
-                    return if in_check {
-                        -MATE_SCORE + ply as i32
+        'stages: for stage in 0..5 {
+            if !use_staged && stage >= 2 {
+                break 'stages;
+            }
+            let len = match stage {
+                0 => {
+                    if tt_move != Move::NONE && tt_move != excluded && pos.is_legal_move(tt_move) {
+                        list.clear();
+                        list.push(tt_move);
+                        tried_tt = tt_move;
+                        had_legal_move = true;
+                        1
                     } else {
-                        0
-                    };
+                        continue;
+                    }
                 }
-                let n = list.len();
-                self.score_moves(pos, ply, list.as_slice(), Move::NONE, &mut scores[..n]);
-                n
+                1 => {
+                    if use_staged {
+                        pos.generate_noisy_moves(&mut list);
+                        if list.is_empty() {
+                            continue;
+                        }
+                        had_legal_move = true;
+                        let n = list.len();
+                        self.score_noisy_moves(pos, side_i, list.as_slice(), &mut scores[..n]);
+                        n
+                    } else {
+                        pos.generate_legal_moves(&mut list);
+                        if list.is_empty() {
+                            return if in_check {
+                                -MATE_SCORE + ply as i32
+                            } else {
+                                0
+                            };
+                        }
+                        had_legal_move = true;
+                        let n = list.len();
+                        self.score_moves(pos, ply, list.as_slice(), Move::NONE, &mut scores[..n]);
+                        n
+                    }
+                }
+                2 => {
+                    list.clear();
+                    for cand in [k0, k1, countermove] {
+                        if cand != Move::NONE
+                            && !cand.is_capture()
+                            && !cand.is_promotion()
+                            && cand != excluded
+                            && cand != tried_tt
+                            && !tried_special[..tried_special_len].contains(&cand)
+                            && pos.is_legal_move(cand)
+                        {
+                            list.push(cand);
+                            tried_special[tried_special_len] = cand;
+                            tried_special_len += 1;
+                            had_legal_move = true;
+                        }
+                    }
+                    if list.is_empty() {
+                        continue;
+                    }
+                    list.len()
+                }
+                3 => {
+                    pos.generate_quiet_moves(&mut list);
+                    if list.is_empty() {
+                        continue;
+                    }
+                    had_legal_move = true;
+                    let n = list.len();
+                    self.score_quiet_moves(
+                        pos,
+                        side_i,
+                        prev_pc12,
+                        prev_to,
+                        prev2_pc12,
+                        prev2_to,
+                        prev4_pc12,
+                        prev4_to,
+                        list.as_slice(),
+                        &mut scores[..n],
+                    );
+                    n
+                }
+                _ => {
+                    if bad_caps_len == 0 {
+                        continue;
+                    }
+                    list.clear();
+                    for i in 0..bad_caps_len {
+                        list.push(bad_caps[i]);
+                        scores[i] = bad_cap_scores[i];
+                    }
+                    bad_caps_len
+                }
             };
 
             let mut move_idx = 0usize;
             while move_idx < len {
-                let mv = if stage == 0 {
-                    list.as_slice()[0]
-                } else {
-                    pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
-                    let candidate = list.as_slice()[move_idx];
-                    if candidate != excluded
-                        && candidate != tried_tt
-                        && scores[move_idx] >= TACTICAL_UNCHECKED_THRESHOLD
-                        && !see_ge(pos, candidate, 0)
-                    {
-                        scores[move_idx] =
-                            BAD_CAPTURE_BASE + (scores[move_idx] - TACTICAL_UNCHECKED_BASE);
-                        continue;
+                let mv = match stage {
+                    0 | 2 => {
+                        let m = list.as_slice()[move_idx];
+                        move_idx += 1;
+                        m
                     }
-                    candidate
+                    1 if use_staged => {
+                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        let candidate = list.as_slice()[move_idx];
+                        let cand_score = scores[move_idx];
+                        move_idx += 1;
+                        if candidate == excluded || candidate == tried_tt {
+                            continue;
+                        }
+                        if bad_caps_len < bad_caps.len() && !see_ge(pos, candidate, 0) {
+                            bad_caps[bad_caps_len] = candidate;
+                            bad_cap_scores[bad_caps_len] =
+                                BAD_CAPTURE_BASE + (cand_score - TACTICAL_UNCHECKED_BASE);
+                            bad_caps_len += 1;
+                            continue;
+                        }
+                        candidate
+                    }
+                    1 => {
+                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        let candidate = list.as_slice()[move_idx];
+                        if candidate != excluded
+                            && candidate != tried_tt
+                            && scores[move_idx] >= TACTICAL_UNCHECKED_THRESHOLD
+                            && !see_ge(pos, candidate, 0)
+                        {
+                            scores[move_idx] =
+                                BAD_CAPTURE_BASE + (scores[move_idx] - TACTICAL_UNCHECKED_BASE);
+                            continue;
+                        }
+                        move_idx += 1;
+                        if candidate == excluded || candidate == tried_tt {
+                            continue;
+                        }
+                        candidate
+                    }
+                    3 => {
+                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        let candidate = list.as_slice()[move_idx];
+                        move_idx += 1;
+                        if candidate == excluded
+                            || candidate == tried_tt
+                            || tried_special[..tried_special_len].contains(&candidate)
+                        {
+                            continue;
+                        }
+                        candidate
+                    }
+                    _ => {
+                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        let candidate = list.as_slice()[move_idx];
+                        move_idx += 1;
+                        candidate
+                    }
                 };
-                move_idx += 1;
-                if mv == excluded || (stage == 1 && mv == tried_tt) {
-                    continue;
-                }
 
             let is_tactical = mv.is_capture() || mv.is_promotion();
             let moved_piece = pos
@@ -1226,7 +1368,17 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                main_h + cont_h + cont_h2
+                let cont_h4 = if prev4_pc12 < 12 {
+                    self.cont_hist4[cont_hist_idx(
+                        prev4_pc12 as usize,
+                        prev4_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
+                } else {
+                    0
+                };
+                main_h + cont_h + cont_h2 + cont_h4
             } else {
                 0
             };
@@ -1478,6 +1630,15 @@ impl TacticalSearcher {
                                 );
                                 update_hist_i16(&mut self.cont_hist2[idx2], bonus);
                             }
+                            if prev4_pc12 < 12 {
+                                let idx4 = cont_hist_idx(
+                                    prev4_pc12 as usize,
+                                    prev4_to,
+                                    cur_p6,
+                                    mv.to().index(),
+                                );
+                                update_hist_i16(&mut self.cont_hist4[idx4], bonus);
+                            }
 
                             for &(qmv, qp6) in &quiets_tried[..quiets_count] {
                                 let qh =
@@ -1501,6 +1662,15 @@ impl TacticalSearcher {
                                         qmv.to().index(),
                                     );
                                     update_hist_i16(&mut self.cont_hist2[idx2], -bonus);
+                                }
+                                if prev4_pc12 < 12 {
+                                    let idx4 = cont_hist_idx(
+                                        prev4_pc12 as usize,
+                                        prev4_to,
+                                        qp6 as usize,
+                                        qmv.to().index(),
+                                    );
+                                    update_hist_i16(&mut self.cont_hist4[idx4], -bonus);
                                 }
                             }
                         } else {
@@ -1537,6 +1707,12 @@ impl TacticalSearcher {
         if moves_searched == 0 {
             return if excluded != Move::NONE {
                 alpha
+            } else if !had_legal_move {
+                if in_check {
+                    -MATE_SCORE + ply as i32
+                } else {
+                    0
+                }
             } else {
                 best_score
             };
@@ -1765,6 +1941,92 @@ impl TacticalSearcher {
         best_score
     }
 
+    fn score_noisy_moves(
+        &self,
+        pos: &Position,
+        side_i: usize,
+        moves: &[Move],
+        out_scores: &mut [i32],
+    ) {
+        for (i, &mv) in moves.iter().enumerate() {
+            let mvv = score_tactical_move(pos, mv);
+            let mover_p6 = pos
+                .piece_on(mv.from())
+                .map(|(_, p)| p.index())
+                .unwrap_or(Piece::Pawn.index());
+            let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                Piece::Pawn.index()
+            } else if mv.is_capture() {
+                pos.piece_on(mv.to())
+                    .map(|(_, p)| p.index())
+                    .unwrap_or(Piece::Pawn.index())
+            } else {
+                Piece::Pawn.index()
+            };
+            let cap_h =
+                self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
+            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_quiet_moves(
+        &self,
+        pos: &Position,
+        side_i: usize,
+        prev_pc12: u8,
+        prev_to: usize,
+        prev2_pc12: u8,
+        prev2_to: usize,
+        prev4_pc12: u8,
+        prev4_to: usize,
+        moves: &[Move],
+        out_scores: &mut [i32],
+    ) {
+        let need_cur_p6 = prev_pc12 < 12 || prev2_pc12 < 12 || prev4_pc12 < 12;
+        for (i, &mv) in moves.iter().enumerate() {
+            let main_h = self.history[side_i][mv.from().index()][mv.to().index()];
+            let cur_p6 = if need_cur_p6 {
+                pos.piece_on(mv.from())
+                    .map(|(_, p)| p.index())
+                    .unwrap_or(Piece::Pawn.index())
+            } else {
+                0
+            };
+            let cont_h = if prev_pc12 < 12 {
+                self.cont_hist[cont_hist_idx(
+                    prev_pc12 as usize,
+                    prev_to,
+                    cur_p6,
+                    mv.to().index(),
+                )] as i32
+            } else {
+                0
+            };
+            let cont_h2 = if prev2_pc12 < 12 {
+                self.cont_hist2[cont_hist_idx(
+                    prev2_pc12 as usize,
+                    prev2_to,
+                    cur_p6,
+                    mv.to().index(),
+                )] as i32
+            } else {
+                0
+            };
+            let cont_h4 = if prev4_pc12 < 12 {
+                self.cont_hist4[cont_hist_idx(
+                    prev4_pc12 as usize,
+                    prev4_to,
+                    cur_p6,
+                    mv.to().index(),
+                )] as i32
+            } else {
+                0
+            };
+            out_scores[i] = (main_h + cont_h + cont_h2 + cont_h4).clamp(-400_000, 400_000);
+        }
+    }
+
     fn score_moves(
         &self,
         pos: &Position,
@@ -1788,12 +2050,23 @@ impl TacticalSearcher {
         } else {
             0
         };
+        let prev4_pc12 = if ply >= 4 {
+            self.move_piece12[ply - 3]
+        } else {
+            NO_PREV_PIECE
+        };
+        let prev4_to = if ply >= 4 {
+            self.move_to[ply - 3] as usize
+        } else {
+            0
+        };
         let countermove = if prev_pc12 < 12 {
             self.countermoves[prev_pc12 as usize][prev_to]
         } else {
             Move::NONE
         };
         let use_root_priors = ply == 0 && !self.root_priors.is_empty();
+        let need_cur_p6 = prev_pc12 < 12 || prev2_pc12 < 12 || prev4_pc12 < 12;
 
         for (i, &mv) in moves.iter().enumerate() {
             if mv == tt_move {
@@ -1827,7 +2100,7 @@ impl TacticalSearcher {
                 820_000
             } else {
                 let main_h = self.history[side_i][mv.from().index()][mv.to().index()];
-                let cur_p6 = if prev_pc12 < 12 || prev2_pc12 < 12 {
+                let cur_p6 = if need_cur_p6 {
                     pos.piece_on(mv.from())
                         .map(|(_, p)| p.index())
                         .unwrap_or(Piece::Pawn.index())
@@ -1854,7 +2127,17 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                (main_h + cont_h + cont_h2).clamp(-400_000, 400_000)
+                let cont_h4 = if prev4_pc12 < 12 {
+                    self.cont_hist4[cont_hist_idx(
+                        prev4_pc12 as usize,
+                        prev4_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
+                } else {
+                    0
+                };
+                (main_h + cont_h + cont_h2 + cont_h4).clamp(-400_000, 400_000)
             };
 
             if use_root_priors {
