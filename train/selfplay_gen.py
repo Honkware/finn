@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from train.co_train import encode_fen_planes, encode_history_fens_planes, uci_to_policy_index
-from train.data_ingest import cp_to_wdl_triplet, pack_sparse_policy
+from train.data_ingest import cp_to_wdl_triplet, pack_planes_bitpacked, pack_sparse_policy
 from train.models.looped_smolgen import POLICY_SIZE
 
 
@@ -24,8 +24,10 @@ def convert_selfplay_jsonl_to_npz(
     ab_blend: float = 0.35,
     sample_weight: float = 1.5,
     sparse_top_k: int = 0,
+    bitpack: bool = False,
+    disagree_boost: float = 1.5,
 ) -> dict[str, float]:
-    """Build soft-policy (planes, wdl, policy, mlh, weight) shard from Finn search records."""
+    """Build soft-policy (planes/bitpacked, wdl, policy, mlh, weight) shard from Finn search records."""
     planes_list: list[np.ndarray] = []
     wdl_list: list[np.ndarray] = []
     pol_list: list[np.ndarray] = []
@@ -76,17 +78,31 @@ def convert_selfplay_jsonl_to_npz(
                 if isinstance(wdl_raw, list) and len(wdl_raw) == 3:
                     search_wdl = np.asarray(wdl_raw, dtype=np.float32)
                     s_sum = float(search_wdl.sum())
-                    search_wdl = search_wdl / s_sum if s_sum > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                    search_wdl = (
+                        search_wdl / s_sum
+                        if s_sum > 1e-6
+                        else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                    )
                 else:
                     q_val = float(np.clip(rec.get("q", 0.0), -1.0, 1.0))
                     search_wdl = np.array(
                         [(1.0 + q_val) * 0.5, 0.0, (1.0 - q_val) * 0.5], dtype=np.float32
                     )
 
+                sample_w = float(sample_weight)
                 ab_cp = rec.get("ab_cp")
-                if ab_cp is not None and ab_blend > 0.0:
+                if ab_cp is not None and (ab_blend > 0.0 or disagree_boost > 0.0):
                     ab_wdl = np.asarray(cp_to_wdl_triplet(float(ab_cp)), dtype=np.float32)
-                    target_wdl = (1.0 - ab_blend) * search_wdl + ab_blend * ab_wdl
+                    target_wdl = (
+                        (1.0 - ab_blend) * search_wdl + ab_blend * ab_wdl
+                        if ab_blend > 0.0
+                        else search_wdl
+                    )
+                    if disagree_boost > 0.0:
+                        disagree = abs(
+                            float(search_wdl[0] - search_wdl[2]) - float(ab_wdl[0] - ab_wdl[2])
+                        )
+                        sample_w *= min(2.5, 1.0 + float(disagree_boost) * disagree)
                 else:
                     target_wdl = search_wdl
                 target_wdl = target_wdl / max(float(target_wdl.sum()), 1e-6)
@@ -101,19 +117,25 @@ def convert_selfplay_jsonl_to_npz(
                 wdl_list.append(target_wdl.astype(np.float32))
                 pol_list.append(pol)
                 mlh_list.append(mlh_val)
-                weights_list.append(float(sample_weight))
+                weights_list.append(sample_w)
 
     if not planes_list:
         return {"records": 0.0}
 
     output_npz.parent.mkdir(parents=True, exist_ok=True)
+    planes_all = np.stack(planes_list, axis=0)
     pol_dense = np.stack(pol_list, axis=0)
     payload: dict[str, np.ndarray] = {
-        "planes": np.stack(planes_list, axis=0),
         "wdl": np.stack(wdl_list, axis=0),
         "mlh": np.asarray(mlh_list, dtype=np.float32),
         "weight": np.asarray(weights_list, dtype=np.float32),
     }
+    if bitpack:
+        p_bits, p_tail = pack_planes_bitpacked(planes_all)
+        payload["planes_bits"] = p_bits
+        payload["planes_tail"] = p_tail
+    else:
+        payload["planes"] = planes_all
     if sparse_top_k > 0:
         pol_idx, pol_prob = pack_sparse_policy(pol_dense, top_k=sparse_top_k)
         payload["policy_idx"] = pol_idx
@@ -124,18 +146,23 @@ def convert_selfplay_jsonl_to_npz(
     return {
         "records": float(len(planes_list)),
         "mean_mlh": float(np.mean(mlh_list)),
+        "mean_weight": float(np.mean(weights_list)),
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Convert Finn FINN_SELFPLAY_LOG JSONL into RL .npz shards.")
+    parser = argparse.ArgumentParser(
+        description="Convert Finn FINN_SELFPLAY_LOG JSONL into RL .npz shards."
+    )
     parser.add_argument("--input", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--min-visits", type=int, default=16)
     parser.add_argument("--policy-temp", type=float, default=1.0)
     parser.add_argument("--ab-blend", type=float, default=0.35)
     parser.add_argument("--weight", type=float, default=1.5)
+    parser.add_argument("--disagree-boost", type=float, default=1.5)
     parser.add_argument("--sparse-top-k", type=int, default=32)
+    parser.add_argument("--bitpack", action="store_true")
     args = parser.parse_args(argv)
     stats = convert_selfplay_jsonl_to_npz(
         args.input,
@@ -145,6 +172,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ab_blend=args.ab_blend,
         sample_weight=args.weight,
         sparse_top_k=args.sparse_top_k,
+        bitpack=args.bitpack,
+        disagree_boost=args.disagree_boost,
     )
     print(f"selfplay_gen summary: {stats}")
     return 0

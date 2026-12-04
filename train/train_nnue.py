@@ -1326,6 +1326,12 @@ def _load_padded_nnue_shard(
         if stms_i.shape[0] == 0:
             empty_i16 = np.empty((0, 0), dtype=np.int16)
             return empty_i16, empty_i16, np.empty(0, dtype=np.float32), None
+        is_native_v5 = (
+            "feature_version" in data.files
+            and int(np.asarray(data["feature_version"]).item()) == 5
+        )
+        if is_native_v5 and king_buckets != KING_BUCKETS_V5:
+            raise ValueError(f"{path} is a native FNNUE005 shard and requires --arch v5")
         w_off = np.asarray(data["w_offsets"], dtype=np.int64)
         b_off = np.asarray(data["b_offsets"], dtype=np.int64)
         w_idx = np.asarray(data["w_indices"], dtype=np.int16)
@@ -1343,13 +1349,15 @@ def _load_padded_nnue_shard(
             else None
         )
 
+    pad_idx = NUM_FEATURES_V5 if is_native_v5 else NUM_FEATURES
     stm_p, ntm_p = _build_padded_feature_matrix(
-        w_idx, w_off, b_idx, b_off, stms_i, pad_idx=NUM_FEATURES
+        w_idx, w_off, b_idx, b_off, stms_i, pad_idx=pad_idx
     )
     del w_idx, b_idx, w_off, b_off, stms_i
     if king_buckets == KING_BUCKETS_V5:
-        stm_p = _reconstruct_v5_from_v1_padded(stm_p)
-        ntm_p = _reconstruct_v5_from_v1_padded(ntm_p)
+        if not is_native_v5:
+            stm_p = _reconstruct_v5_from_v1_padded(stm_p)
+            ntm_p = _reconstruct_v5_from_v1_padded(ntm_p)
     elif king_buckets == KING_BUCKETS:
         stm_p = _remap_padded_v1_to_v3(stm_p)
         ntm_p = _remap_padded_v1_to_v3(ntm_p)

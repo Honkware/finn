@@ -12,12 +12,13 @@ import torch
 
 from train.co_train import encode_fen_planes
 from train.models.looped_smolgen import LoopedSmolgenConfig, LoopedSmolgenNet
-from train.train_nnue import EVAL_SCALE, extract_fen_features
+from train.train_nnue import EVAL_SCALE, extract_fen_features, extract_fen_features_v5
 
 
 def _config_by_name(name: str) -> LoopedSmolgenConfig:
     builders = {
         "frontier": LoopedSmolgenConfig.frontier,
+        "looped_deep": LoopedSmolgenConfig.looped_deep,
         "medium": LoopedSmolgenConfig.medium,
         "micro": LoopedSmolgenConfig.micro,
     }
@@ -50,7 +51,7 @@ def _load_transformer_from_ckpt(
 def codistill_fens_to_nnue_npz(
     fens: Sequence[str],
     sf_cps: Sequence[float],
-    model: LoopedSmolgenNet,
+    model: LoopedSmolgenNet | Sequence[LoopedSmolgenNet],
     out_npz: Path,
     *,
     alpha: float = 0.25,
@@ -58,18 +59,27 @@ def codistill_fens_to_nnue_npz(
     wdl_scale: float = float(EVAL_SCALE),
     device: torch.device | str = "cpu",
     use_tier2: bool = False,
+    arch: str = "v4",
+    uncertainty_tau: float = 0.30,
 ) -> dict[str, float]:
-    """Score FENs with a trained Transformer and write a blended SF+Transformer NNUE CSR .npz shard."""
+    """Score FENs with one or more Transformer teachers and write blended SF+Transformer NNUE CSR .npz."""
     if len(fens) != len(sf_cps):
         raise ValueError("fens and sf_cps must have the same length")
     if not fens:
         raise ValueError("fens must be non-empty")
     if not (0.0 <= alpha <= 1.0):
         raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if arch not in ("v4", "v5"):
+        raise ValueError(f"unsupported NNUE arch {arch!r}; expected 'v4' or 'v5'")
+
+    models = [model] if isinstance(model, LoopedSmolgenNet) else list(model)
+    if not models:
+        raise ValueError("at least one teacher model is required")
 
     dev = torch.device(device)
-    model = model.to(dev)
-    model.eval()
+    for m in models:
+        m.to(dev)
+        m.eval()
 
     valid_w_idx: list[int] = []
     valid_b_idx: list[int] = []
@@ -79,6 +89,7 @@ def codistill_fens_to_nnue_npz(
     sf_cp_list: list[float] = []
     planes_batch: list[np.ndarray] = []
     tf_wdl_scores: list[float] = []
+    tf_vars: list[float] = []
 
     use_amp = dev.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
@@ -89,20 +100,30 @@ def codistill_fens_to_nnue_npz(
         arr = np.stack(planes_batch, axis=0)
         planes_batch.clear()
         x = torch.from_numpy(arr).to(dev, dtype=torch.float32, non_blocking=True)
-        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-            out1, loop_state = model.forward_tier1(x)
-            if use_tier2:
-                out2 = model.forward_tier2(loop_state)
-                wdl_logits = out2.wdl_logits
-            else:
-                wdl_logits = out1.wdl_logits
-            probs = torch.softmax(wdl_logits.float(), dim=-1)
-            win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
-        tf_wdl_scores.extend(win_score.cpu().tolist())
+        prec_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
+        weighted_p_sum = torch.zeros((x.shape[0],), device=dev, dtype=torch.float32)
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp),
+        ):
+            for m in models:
+                out1, loop_state = m.forward_tier1(x)
+                out = m.forward_tier2(loop_state) if use_tier2 else out1
+                probs = torch.softmax(out.wdl_logits.float(), dim=-1)
+                win_score = (probs[:, 0] + 0.5 * probs[:, 1]).clamp(0.0, 1.0)
+                var_m = torch.exp(out.uncertainty_logvar.float().clamp(-8.0, 4.0)).clamp_min(1e-4)
+                prec_m = 1.0 / var_m
+                prec_sum = prec_sum + prec_m
+                weighted_p_sum = weighted_p_sum + prec_m * win_score
+        tf_p = (weighted_p_sum / prec_sum).clamp(0.0, 1.0)
+        tf_var = 1.0 / prec_sum
+        tf_wdl_scores.extend(tf_p.cpu().tolist())
+        tf_vars.extend(tf_var.cpu().tolist())
 
+    extract_fn = extract_fen_features_v5 if arch == "v5" else extract_fen_features
     for fen, cp in zip(fens, sf_cps):
         try:
-            wf, bf, stm = extract_fen_features(fen)
+            wf, bf, stm = extract_fn(fen)
             planes, _ = encode_fen_planes(fen)
         except ValueError:
             continue
@@ -126,7 +147,14 @@ def codistill_fens_to_nnue_npz(
         np.float32
     )
     tf_wdl = np.asarray(tf_wdl_scores, dtype=np.float32)
-    blended_wdl = np.clip((1.0 - alpha) * sf_wdl + alpha * tf_wdl, 1e-4, 1.0 - 1e-4).astype(
+    tf_var_arr = np.asarray(tf_vars, dtype=np.float32)
+    if uncertainty_tau > 0.0:
+        tau2 = float(uncertainty_tau) ** 2
+        alpha_eff = (float(alpha) * (tau2 / (tau2 + tf_var_arr))).astype(np.float32)
+    else:
+        alpha_eff = np.full(n, float(alpha), dtype=np.float32)
+
+    blended_wdl = np.clip((1.0 - alpha_eff) * sf_wdl + alpha_eff * tf_wdl, 1e-4, 1.0 - 1e-4).astype(
         np.float32
     )
     blended_cp = (wdl_scale * np.log(blended_wdl / (1.0 - blended_wdl))).astype(np.float32)
@@ -134,23 +162,28 @@ def codistill_fens_to_nnue_npz(
     disagree = np.abs(sf_wdl - tf_wdl)
     weights = np.clip(1.0 + 1.5 * disagree, 1.0, 2.5).astype(np.float32)
 
+    payload: dict[str, np.ndarray] = {
+        "w_indices": np.asarray(valid_w_idx, dtype=np.int16),
+        "w_offsets": np.asarray(w_offsets, dtype=np.int64),
+        "b_indices": np.asarray(valid_b_idx, dtype=np.int16),
+        "b_offsets": np.asarray(b_offsets, dtype=np.int64),
+        "stm": np.asarray(stms, dtype=np.uint8),
+        "cp": blended_cp,
+        "wdl": blended_wdl,
+        "weight": weights,
+    }
+    if arch == "v5":
+        payload["feature_version"] = np.int32(5)
+
     out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        out_npz,
-        w_indices=np.asarray(valid_w_idx, dtype=np.int16),
-        w_offsets=np.asarray(w_offsets, dtype=np.int64),
-        b_indices=np.asarray(valid_b_idx, dtype=np.int16),
-        b_offsets=np.asarray(b_offsets, dtype=np.int64),
-        stm=np.asarray(stms, dtype=np.uint8),
-        cp=blended_cp,
-        wdl=blended_wdl,
-        weight=weights,
-    )
+    np.savez(out_npz, **payload)
     return {
         "records": float(n),
         "mean_abs_disagree": float(disagree.mean()),
         "mean_weight": float(weights.mean()),
         "alpha": float(alpha),
+        "mean_alpha_eff": float(alpha_eff.mean()),
+        "mean_tf_sigma": float(np.sqrt(tf_var_arr).mean()),
     }
 
 
@@ -185,13 +218,20 @@ def _load_quiet_fens_from_parquet(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Co-distill Frontier Transformer positional WDL with Stockfish depth-20+ cp into NNUE .npz."
+        description="Co-distill Transformer ensemble WDL with Stockfish depth-20+ cp into NNUE .npz."
     )
-    parser.add_argument("--ckpt", type=Path, required=True, help="Trained Transformer .pt checkpoint")
-    parser.add_argument("--config", type=str, default="frontier", help="Transformer config name")
+    parser.add_argument("--ckpt", nargs="+", type=Path, required=True, help="Trained Transformer .pt checkpoints")
+    parser.add_argument("--config", nargs="+", type=str, default=["frontier"], help="Transformer config names")
     parser.add_argument("--parquet", nargs="+", type=Path, required=True, help="Lichess Parquet files")
     parser.add_argument("--out", type=Path, required=True, help="Output packed NNUE .npz shard")
-    parser.add_argument("--alpha", type=float, default=0.25, help="Transformer WDL blend fraction")
+    parser.add_argument("--alpha", type=float, default=0.25, help="Maximum Transformer WDL blend fraction")
+    parser.add_argument("--arch", choices=("v4", "v5"), default="v4", help="Target NNUE feature architecture")
+    parser.add_argument(
+        "--uncertainty-tau",
+        type=float,
+        default=0.30,
+        help="Epistemic sigma scale for inverse-variance blend damping (0 disables)",
+    )
     parser.add_argument("--min-depth", type=int, default=20)
     parser.add_argument("--max-positions", type=int, default=2_000_000)
     parser.add_argument("--batch-size", type=int, default=1024)
@@ -199,25 +239,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args(argv)
 
+    cfg_names = list(args.config)
+    if len(cfg_names) == 1 and len(args.ckpt) > 1:
+        cfg_names = cfg_names * len(args.ckpt)
+    elif len(cfg_names) != len(args.ckpt):
+        raise ValueError(
+            f"--config count ({len(cfg_names)}) must match --ckpt count ({len(args.ckpt)}) or be 1"
+        )
+
     dev = torch.device(args.device)
-    model = _load_transformer_from_ckpt(args.ckpt, args.config, dev)
+    models = [
+        _load_transformer_from_ckpt(ckpt_p, cfg_name, dev)
+        for ckpt_p, cfg_name in zip(args.ckpt, cfg_names, strict=True)
+    ]
     fens, cps = _load_quiet_fens_from_parquet(
         args.parquet, min_depth=args.min_depth, max_positions=args.max_positions
     )
     stats = codistill_fens_to_nnue_npz(
         fens,
         cps,
-        model,
+        models,
         args.out,
         alpha=args.alpha,
         batch_size=args.batch_size,
         device=dev,
         use_tier2=args.tier2,
+        arch=args.arch,
+        uncertainty_tau=args.uncertainty_tau,
     )
     print(
         f"codistilled {int(stats['records'])} positions -> {args.out} "
-        f"(alpha={stats['alpha']:.2f}, mean_disagree={stats['mean_abs_disagree']:.4f}, "
-        f"mean_w={stats['mean_weight']:.3f})",
+        f"(arch={args.arch}, teachers={len(models)}, alpha={stats['alpha']:.2f}, "
+        f"alpha_eff={stats['mean_alpha_eff']:.3f}, tf_sigma={stats['mean_tf_sigma']:.3f}, "
+        f"mean_disagree={stats['mean_abs_disagree']:.4f}, mean_w={stats['mean_weight']:.3f})",
         flush=True,
     )
     return 0
