@@ -445,9 +445,9 @@ __global__ void finn_output_heads_kernel(
     float* pol_b = out_policy + static_cast<size_t>(b) * kPolicySize;
 
     __shared__ float s_pool[1024];
-    __shared__ float s_from[kBoardSquares * kPolDim];
-    __shared__ float s_to[kBoardSquares * kPolDim];
-    __shared__ float s_promo[3 * kPolDim];
+    __shared__ alignas(16) float s_from[kBoardSquares * kPolDim];
+    __shared__ alignas(16) float s_to[kBoardSquares * kPolDim];
+    __shared__ alignas(16) float s_promo[3 * kPolDim];
     __shared__ float s_warp_reduce[8];
 
     const int pool_dim = d_model < 1024 ? d_model : 1024;
@@ -470,6 +470,11 @@ __global__ void finn_output_heads_kernel(
 
     // Emit 1,858 canonical Lc0 move logits via __constant__ lookup table.
     const float pol_scale = rsqrtf(static_cast<float>(kPolDim));
+    const bool vec4_ok = ((kPolDim & 3) == 0) &&
+        (((reinterpret_cast<size_t>(s_from) |
+           reinterpret_cast<size_t>(s_to) |
+           reinterpret_cast<size_t>(s_promo)) & 15) == 0);
+    const int n4 = kPolDim >> 2;
     float local_max = -1e30f;
     for (int m = tid; m < kPolicySize; m += nthreads) {
         const uint16_t packed = kPolicyMoveTable[m];
@@ -479,17 +484,52 @@ __global__ void finn_output_heads_kernel(
         const float* f_row = s_from + from_sq * kPolDim;
         const float* t_row = s_to + to_sq * kPolDim;
         float logit = 0.0f;
-        for (int p = 0; p < kPolDim; ++p) {
-            logit += f_row[p] * t_row[p];
-        }
-        logit *= pol_scale;
-        if (promo != 0) {
-            const float* pr = s_promo + (promo - 1) * kPolDim;
-            float p_delta = 0.0f;
-            for (int p = 0; p < kPolDim; ++p) {
-                p_delta += pr[p] * t_row[p];
+        if (vec4_ok) {
+            const float4* f4 = reinterpret_cast<const float4*>(f_row);
+            const float4* t4 = reinterpret_cast<const float4*>(t_row);
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            float a3 = 0.0f;
+            for (int p = 0; p < n4; ++p) {
+                const float4 fv = f4[p];
+                const float4 tv = t4[p];
+                a0 = fmaf(fv.x, tv.x, a0);
+                a1 = fmaf(fv.y, tv.y, a1);
+                a2 = fmaf(fv.z, tv.z, a2);
+                a3 = fmaf(fv.w, tv.w, a3);
             }
-            logit += p_delta;
+            logit = ((a0 + a1) + (a2 + a3)) * pol_scale;
+            if (promo != 0) {
+                const float4* p4 = reinterpret_cast<const float4*>(
+                    s_promo + (promo - 1) * kPolDim);
+                float q0 = 0.0f;
+                float q1 = 0.0f;
+                float q2 = 0.0f;
+                float q3 = 0.0f;
+                for (int p = 0; p < n4; ++p) {
+                    const float4 pv = p4[p];
+                    const float4 tv = t4[p];
+                    q0 = fmaf(pv.x, tv.x, q0);
+                    q1 = fmaf(pv.y, tv.y, q1);
+                    q2 = fmaf(pv.z, tv.z, q2);
+                    q3 = fmaf(pv.w, tv.w, q3);
+                }
+                logit += (q0 + q1) + (q2 + q3);
+            }
+        } else {
+            for (int p = 0; p < kPolDim; ++p) {
+                logit += f_row[p] * t_row[p];
+            }
+            logit *= pol_scale;
+            if (promo != 0) {
+                const float* pr = s_promo + (promo - 1) * kPolDim;
+                float p_delta = 0.0f;
+                for (int p = 0; p < kPolDim; ++p) {
+                    p_delta += pr[p] * t_row[p];
+                }
+                logit += p_delta;
+            }
         }
         pol_b[m] = logit;
         local_max = fmaxf(local_max, logit);

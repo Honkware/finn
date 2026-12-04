@@ -279,9 +279,12 @@ impl Accumulator {
     pub fn refresh_side(&mut self, persp: Color, pos: &Position, weights: &NnueWeights) {
         let pi = persp.index();
         let l1 = weights.l1_size;
-        self.sides[pi][..l1].copy_from_slice(&weights.ft_biases[..l1]);
         let (kb, mirror) = side_king_state(pos, persp, weights.king_buckets);
         let threat_base = weights.threat_offset();
+        let mut adds = [0usize; DELTA_BATCH_CAP];
+        let mut n_add = 0usize;
+        let mut src_init: Option<&[i16]> = Some(&weights.ft_biases[..l1]);
+        let dst = &mut self.sides[pi][..l1];
 
         for c in [Color::White, Color::Black] {
             let ci = c.index();
@@ -292,27 +295,43 @@ impl Accumulator {
                 let mut bb = cp_bb;
                 while bb != 0 {
                     let sq = Square(bb.trailing_zeros() as u8);
-                    let f = half_k_ps_feature(persp, kb, mirror, c, piece, sq);
-                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
+                    adds[n_add] = half_k_ps_feature(persp, kb, mirror, c, piece, sq);
+                    n_add += 1;
+                    if n_add == DELTA_BATCH_CAP {
+                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                        n_add = 0;
+                    }
                     bb &= bb - 1;
                 }
 
                 let mut hanging = cp_bb & opp_atk & !own_atk;
                 while hanging != 0 {
                     let sq = Square(hanging.trailing_zeros() as u8);
-                    let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
-                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
+                    adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
+                    n_add += 1;
+                    if n_add == DELTA_BATCH_CAP {
+                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                        n_add = 0;
+                    }
                     hanging &= hanging - 1;
                 }
 
                 let mut defended = cp_bb & opp_atk & own_atk;
                 while defended != 0 {
                     let sq = Square(defended.trailing_zeros() as u8);
-                    let f = threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
-                    add_l1(&mut self.sides[pi][..l1], weights.ft_row(f));
+                    adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
+                    n_add += 1;
+                    if n_add == DELTA_BATCH_CAP {
+                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                        n_add = 0;
+                    }
                     defended &= defended - 1;
                 }
             }
+        }
+
+        if src_init.is_some() || n_add > 0 {
+            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
         }
     }
 
@@ -330,15 +349,22 @@ impl Accumulator {
         let threat_base = weights.threat_offset();
         let entry = &mut finny.entries[pi][kb][mirror as usize];
 
-        if !entry.initialized {
-            entry.acc[..l1].copy_from_slice(&weights.ft_biases[..l1]);
+        let mut src_init: Option<&[i16]> = if !entry.initialized {
             entry.color_bb = [0; 2];
             entry.piece_bb = [0; 6];
             entry.threats = [0; 2];
             entry.initialized = true;
-        }
+            Some(&weights.ft_biases[..l1])
+        } else {
+            None
+        };
 
         let acc = &mut entry.acc[..l1];
+        let mut subs = [0usize; DELTA_BATCH_CAP];
+        let mut adds = [0usize; DELTA_BATCH_CAP];
+        let mut n_sub = 0usize;
+        let mut n_add = 0usize;
+
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
@@ -360,26 +386,27 @@ impl Accumulator {
                 let new_cp = new_c & pos.piece_bb[pidx];
                 if old_cp != new_cp {
                     let mut rem = old_cp & !new_cp;
-                    let mut add = new_cp & !old_cp;
-                    while rem != 0 && add != 0 {
-                        let rsq = Square(rem.trailing_zeros() as u8);
-                        let asq = Square(add.trailing_zeros() as u8);
-                        let rf = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
-                        let af = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
-                        sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
-                        rem &= rem - 1;
-                        add &= add - 1;
-                    }
                     while rem != 0 {
                         let rsq = Square(rem.trailing_zeros() as u8);
-                        let rf = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
-                        sub_l1(acc, weights.ft_row(rf));
+                        subs[n_sub] = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
+                        n_sub += 1;
+                        if n_sub == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
                         rem &= rem - 1;
                     }
+                    let mut add = new_cp & !old_cp;
                     while add != 0 {
                         let asq = Square(add.trailing_zeros() as u8);
-                        let af = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
-                        add_l1(acc, weights.ft_row(af));
+                        adds[n_add] = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
                         add &= add - 1;
                     }
                 }
@@ -389,26 +416,27 @@ impl Accumulator {
                     let new_h = new_hang_all & pos.piece_bb[pidx];
                     if old_h != new_h {
                         let mut rem = old_h & !new_h;
-                        let mut add = new_h & !old_h;
-                        while rem != 0 && add != 0 {
-                            let rsq = Square(rem.trailing_zeros() as u8);
-                            let asq = Square(add.trailing_zeros() as u8);
-                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
-                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
-                            sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
-                            rem &= rem - 1;
-                            add &= add - 1;
-                        }
                         while rem != 0 {
                             let rsq = Square(rem.trailing_zeros() as u8);
-                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
-                            sub_l1(acc, weights.ft_row(rf));
+                            subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
+                            n_sub += 1;
+                            if n_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
                             rem &= rem - 1;
                         }
+                        let mut add = new_h & !old_h;
                         while add != 0 {
                             let asq = Square(add.trailing_zeros() as u8);
-                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
-                            add_l1(acc, weights.ft_row(af));
+                            adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
+                            n_add += 1;
+                            if n_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
                             add &= add - 1;
                         }
                     }
@@ -419,31 +447,36 @@ impl Accumulator {
                     let new_d = new_def_all & pos.piece_bb[pidx];
                     if old_d != new_d {
                         let mut rem = old_d & !new_d;
-                        let mut add = new_d & !old_d;
-                        while rem != 0 && add != 0 {
-                            let rsq = Square(rem.trailing_zeros() as u8);
-                            let asq = Square(add.trailing_zeros() as u8);
-                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
-                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
-                            sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
-                            rem &= rem - 1;
-                            add &= add - 1;
-                        }
                         while rem != 0 {
                             let rsq = Square(rem.trailing_zeros() as u8);
-                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
-                            sub_l1(acc, weights.ft_row(rf));
+                            subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
+                            n_sub += 1;
+                            if n_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
                             rem &= rem - 1;
                         }
+                        let mut add = new_d & !old_d;
                         while add != 0 {
                             let asq = Square(add.trailing_zeros() as u8);
-                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
-                            add_l1(acc, weights.ft_row(af));
+                            adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
+                            n_add += 1;
+                            if n_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
                             add &= add - 1;
                         }
                     }
                 }
             }
+        }
+
+        if src_init.is_some() || n_sub > 0 || n_add > 0 {
+            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
         }
 
         entry.color_bb = pos.color_bb;
@@ -503,13 +536,6 @@ impl Accumulator {
         weights: &NnueWeights,
         mut finny: Option<&mut FinnyTable>,
     ) {
-        let us = prev.side;
-        let them = us.flip();
-        let from = mv.from();
-        let to = mv.to();
-        let kind = mv.kind();
-        let l1 = weights.l1_size;
-
         let (w_kb_prev, w_mir_prev) = side_king_state(prev, Color::White, weights.king_buckets);
         let (w_kb_next, w_mir_next) = side_king_state(next, Color::White, weights.king_buckets);
         let (b_kb_prev, b_mir_prev) = side_king_state(prev, Color::Black, weights.king_buckets);
@@ -535,266 +561,19 @@ impl Accumulator {
             return;
         }
 
-        let (_, mover) = prev
-            .piece_on(from)
-            .expect("update_from missing source piece");
-        let placed = mv.promotion_piece().unwrap_or(mover);
-
-        let cap_opt = if kind == MoveKind::EnPassant {
-            let cap_sq = if us == Color::White {
-                Square(to.0 - 8)
-            } else {
-                Square(to.0 + 8)
-            };
-            Some((Piece::Pawn, cap_sq))
-        } else if mv.is_capture() {
-            prev.piece_on(to).map(|(_, p)| (p, to))
-        } else {
-            None
-        };
-
-        if !refresh_w {
-            let w_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
-            let w_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
-            if let Some((cap_piece, cap_sq)) = cap_opt {
-                let w_cap =
-                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, cap_sq);
-                sub2_add_l1_from(
-                    &mut self.sides[0][..l1],
-                    &src.sides[0][..l1],
-                    weights.ft_row(w_sub),
-                    weights.ft_row(w_cap),
-                    weights.ft_row(w_add),
-                );
-            } else {
-                sub_add_l1_from(
-                    &mut self.sides[0][..l1],
-                    &src.sides[0][..l1],
-                    weights.ft_row(w_sub),
-                    weights.ft_row(w_add),
-                );
-            }
-        }
-        if !refresh_b {
-            let b_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
-            let b_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
-            if let Some((cap_piece, cap_sq)) = cap_opt {
-                let b_cap =
-                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, cap_sq);
-                sub2_add_l1_from(
-                    &mut self.sides[1][..l1],
-                    &src.sides[1][..l1],
-                    weights.ft_row(b_sub),
-                    weights.ft_row(b_cap),
-                    weights.ft_row(b_add),
-                );
-            } else {
-                sub_add_l1_from(
-                    &mut self.sides[1][..l1],
-                    &src.sides[1][..l1],
-                    weights.ft_row(b_sub),
-                    weights.ft_row(b_add),
-                );
-            }
-        }
-
-        if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
-            let (r_from, r_to) = match (us, kind) {
-                (Color::White, MoveKind::CastleKing) => (Square(7), Square(5)),
-                (Color::White, MoveKind::CastleQueen) => (Square(0), Square(3)),
-                (Color::Black, MoveKind::CastleKing) => (Square(63), Square(61)),
-                _ => (Square(56), Square(59)),
-            };
-            if !refresh_w {
-                let wr_sub = half_k_ps_feature(
-                    Color::White,
-                    w_kb_next,
-                    w_mir_next,
-                    us,
-                    Piece::Rook,
-                    r_from,
-                );
-                let wr_add =
-                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
-                sub_add_l1(
-                    &mut self.sides[0][..l1],
-                    weights.ft_row(wr_sub),
-                    weights.ft_row(wr_add),
-                );
-            }
-            if !refresh_b {
-                let br_sub = half_k_ps_feature(
-                    Color::Black,
-                    b_kb_next,
-                    b_mir_next,
-                    us,
-                    Piece::Rook,
-                    r_from,
-                );
-                let br_add =
-                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
-                sub_add_l1(
-                    &mut self.sides[1][..l1],
-                    weights.ft_row(br_sub),
-                    weights.ft_row(br_add),
-                );
-            }
-        }
-
-        self.apply_threat_diff(prev, next, weights, refresh_w, refresh_b);
-    }
-
-    fn apply_threat_diff(
-        &mut self,
-        prev: &Position,
-        next: &Position,
-        weights: &NnueWeights,
-        refresh_w: bool,
-        refresh_b: bool,
-    ) {
-        let threat_base = weights.threat_offset();
-        let l1 = weights.l1_size;
-        for c in [Color::White, Color::Black] {
-            let ci = c.index();
-            let oi = c.flip().index();
-            let old_opp_atk = prev.threats[oi];
-            let old_own_atk = prev.threats[ci];
-            let new_opp_atk = next.threats[oi];
-            let new_own_atk = next.threats[ci];
-
-            let old_hang_all = prev.color_bb[ci] & old_opp_atk & !old_own_atk;
-            let new_hang_all = next.color_bb[ci] & new_opp_atk & !new_own_atk;
-            let old_def_all = prev.color_bb[ci] & old_opp_atk & old_own_atk;
-            let new_def_all = next.color_bb[ci] & new_opp_atk & new_own_atk;
-
-            if (old_hang_all | new_hang_all) != 0 {
-                for piece in Piece::ALL {
-                    let old_p = old_hang_all & prev.piece_bb[piece.index()];
-                    let new_p = new_hang_all & next.piece_bb[piece.index()];
-                    if old_p == new_p {
-                        continue;
-                    }
-                    let mut removed = old_p & !new_p;
-                    while removed != 0 {
-                        let sq = Square(removed.trailing_zeros() as u8);
-                        if !refresh_w {
-                            let wf = threat_feature_with_offset(
-                                threat_base,
-                                Color::White,
-                                c,
-                                piece,
-                                sq,
-                                false,
-                            );
-                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
-                        }
-                        if !refresh_b {
-                            let bf = threat_feature_with_offset(
-                                threat_base,
-                                Color::Black,
-                                c,
-                                piece,
-                                sq,
-                                false,
-                            );
-                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
-                        }
-                        removed &= removed - 1;
-                    }
-                    let mut added = new_p & !old_p;
-                    while added != 0 {
-                        let sq = Square(added.trailing_zeros() as u8);
-                        if !refresh_w {
-                            let wf = threat_feature_with_offset(
-                                threat_base,
-                                Color::White,
-                                c,
-                                piece,
-                                sq,
-                                false,
-                            );
-                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
-                        }
-                        if !refresh_b {
-                            let bf = threat_feature_with_offset(
-                                threat_base,
-                                Color::Black,
-                                c,
-                                piece,
-                                sq,
-                                false,
-                            );
-                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
-                        }
-                        added &= added - 1;
-                    }
-                }
-            }
-
-            if (old_def_all | new_def_all) != 0 {
-                for piece in Piece::ALL {
-                    let old_p = old_def_all & prev.piece_bb[piece.index()];
-                    let new_p = new_def_all & next.piece_bb[piece.index()];
-                    if old_p == new_p {
-                        continue;
-                    }
-                    let mut removed = old_p & !new_p;
-                    while removed != 0 {
-                        let sq = Square(removed.trailing_zeros() as u8);
-                        if !refresh_w {
-                            let wf = threat_feature_with_offset(
-                                threat_base,
-                                Color::White,
-                                c,
-                                piece,
-                                sq,
-                                true,
-                            );
-                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
-                        }
-                        if !refresh_b {
-                            let bf = threat_feature_with_offset(
-                                threat_base,
-                                Color::Black,
-                                c,
-                                piece,
-                                sq,
-                                true,
-                            );
-                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
-                        }
-                        removed &= removed - 1;
-                    }
-                    let mut added = new_p & !old_p;
-                    while added != 0 {
-                        let sq = Square(added.trailing_zeros() as u8);
-                        if !refresh_w {
-                            let wf = threat_feature_with_offset(
-                                threat_base,
-                                Color::White,
-                                c,
-                                piece,
-                                sq,
-                                true,
-                            );
-                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
-                        }
-                        if !refresh_b {
-                            let bf = threat_feature_with_offset(
-                                threat_base,
-                                Color::Black,
-                                c,
-                                piece,
-                                sq,
-                                true,
-                            );
-                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
-                        }
-                        added &= added - 1;
-                    }
-                }
-            }
-        }
+        self.apply_move_deltas(
+            Some(src),
+            prev,
+            mv,
+            next,
+            weights,
+            refresh_w,
+            refresh_b,
+            w_kb_next,
+            w_mir_next,
+            b_kb_next,
+            b_mir_next,
+        );
     }
 
     /// Incrementally updates both perspective accumulators across a legal move transition.
@@ -805,13 +584,6 @@ impl Accumulator {
         next: &Position,
         weights: &NnueWeights,
     ) {
-        let us = prev.side;
-        let them = us.flip();
-        let from = mv.from();
-        let to = mv.to();
-        let kind = mv.kind();
-        let l1 = weights.l1_size;
-
         let (w_kb_prev, w_mir_prev) = side_king_state(prev, Color::White, weights.king_buckets);
         let (w_kb_next, w_mir_next) = side_king_state(next, Color::White, weights.king_buckets);
         let (b_kb_prev, b_mir_prev) = side_king_state(prev, Color::Black, weights.king_buckets);
@@ -829,61 +601,97 @@ impl Accumulator {
             return;
         }
 
-        let (_, mover) = prev
-            .piece_on(from)
-            .expect("update_for_move missing source piece");
-        let placed = mv.promotion_piece().unwrap_or(mover);
+        self.apply_move_deltas(
+            None,
+            prev,
+            mv,
+            next,
+            weights,
+            refresh_w,
+            refresh_b,
+            w_kb_next,
+            w_mir_next,
+            b_kb_next,
+            b_mir_next,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_move_deltas(
+        &mut self,
+        src: Option<&Accumulator>,
+        prev: &Position,
+        mv: Move,
+        next: &Position,
+        weights: &NnueWeights,
+        refresh_w: bool,
+        refresh_b: bool,
+        w_kb_next: usize,
+        w_mir_next: bool,
+        b_kb_next: usize,
+        b_mir_next: bool,
+    ) {
+        let us = prev.side;
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let kind = mv.kind();
+        let l1 = weights.l1_size;
         let threat_base = weights.threat_offset();
 
-        // Update HalfK/HalfPS for the moving piece (fused sub+add).
-        if !refresh_w {
-            let w_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
-            let w_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
-            sub_add_l1(
-                &mut self.sides[0][..l1],
-                weights.ft_row(w_sub),
-                weights.ft_row(w_add),
-            );
-        }
-        if !refresh_b {
-            let b_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
-            let b_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
-            sub_add_l1(
-                &mut self.sides[1][..l1],
-                weights.ft_row(b_sub),
-                weights.ft_row(b_add),
-            );
-        }
+        let (_, mover) = prev
+            .piece_on(from)
+            .expect("apply_move_deltas missing source piece");
+        let placed = mv.promotion_piece().unwrap_or(mover);
 
-        // Remove captured piece feature if capture or en passant.
-        if kind == MoveKind::EnPassant {
+        let cap_opt = if kind == MoveKind::EnPassant {
             let cap_sq = if us == Color::White {
                 Square(to.0 - 8)
             } else {
                 Square(to.0 + 8)
             };
-            if !refresh_w {
-                let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, Piece::Pawn, cap_sq);
-                sub_l1(&mut self.sides[0][..l1], weights.ft_row(wc));
+            Some((Piece::Pawn, cap_sq))
+        } else if mv.is_capture() {
+            prev.piece_on(to).map(|(_, p)| (p, to))
+        } else {
+            None
+        };
+
+        let mut w_subs = [0usize; DELTA_BATCH_CAP];
+        let mut w_adds = [0usize; DELTA_BATCH_CAP];
+        let mut wn_sub = 0usize;
+        let mut wn_add = 0usize;
+        let mut w_src = src.map(|s| &s.sides[0][..l1]);
+
+        let mut b_subs = [0usize; DELTA_BATCH_CAP];
+        let mut b_adds = [0usize; DELTA_BATCH_CAP];
+        let mut bn_sub = 0usize;
+        let mut bn_add = 0usize;
+        let mut b_src = src.map(|s| &s.sides[1][..l1]);
+
+        if !refresh_w {
+            w_subs[wn_sub] = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
+            wn_sub += 1;
+            w_adds[wn_add] = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, placed, to);
+            wn_add += 1;
+            if let Some((cap_piece, cap_sq)) = cap_opt {
+                w_subs[wn_sub] =
+                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, cap_sq);
+                wn_sub += 1;
             }
-            if !refresh_b {
-                let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, Piece::Pawn, cap_sq);
-                sub_l1(&mut self.sides[1][..l1], weights.ft_row(bc));
-            }
-        } else if mv.is_capture()
-            && let Some((_, cap_piece)) = prev.piece_on(to)
-        {
-            if !refresh_w {
-                let wc = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, them, cap_piece, to);
-                sub_l1(&mut self.sides[0][..l1], weights.ft_row(wc));
-            }
-            if !refresh_b {
-                let bc = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, to);
-                sub_l1(&mut self.sides[1][..l1], weights.ft_row(bc));
+        }
+        if !refresh_b {
+            b_subs[bn_sub] = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, mover, from);
+            bn_sub += 1;
+            b_adds[bn_add] = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, placed, to);
+            bn_add += 1;
+            if let Some((cap_piece, cap_sq)) = cap_opt {
+                b_subs[bn_sub] =
+                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, them, cap_piece, cap_sq);
+                bn_sub += 1;
             }
         }
 
-        // Shift castling rook feature.
         if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
             let (r_from, r_to) = match (us, kind) {
                 (Color::White, MoveKind::CastleKing) => (Square(7), Square(5)),
@@ -892,26 +700,23 @@ impl Accumulator {
                 _ => (Square(56), Square(59)),
             };
             if !refresh_w {
-                let wr_sub = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_from);
-                let wr_add = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
-                sub_add_l1(
-                    &mut self.sides[0][..l1],
-                    weights.ft_row(wr_sub),
-                    weights.ft_row(wr_add),
-                );
+                w_subs[wn_sub] =
+                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_from);
+                wn_sub += 1;
+                w_adds[wn_add] =
+                    half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, Piece::Rook, r_to);
+                wn_add += 1;
             }
             if !refresh_b {
-                let br_sub = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_from);
-                let br_add = half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
-                sub_add_l1(
-                    &mut self.sides[1][..l1],
-                    weights.ft_row(br_sub),
-                    weights.ft_row(br_add),
-                );
+                b_subs[bn_sub] =
+                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_from);
+                bn_sub += 1;
+                b_adds[bn_add] =
+                    half_k_ps_feature(Color::Black, b_kb_next, b_mir_next, us, Piece::Rook, r_to);
+                bn_add += 1;
             }
         }
 
-        // Diff threat bitboards per (color, piece) so discovered and blocked attacks stay exact.
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
@@ -936,12 +741,36 @@ impl Accumulator {
                     while removed != 0 {
                         let sq = Square(removed.trailing_zeros() as u8);
                         if !refresh_w {
-                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                            w_subs[wn_sub] =
+                                threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                            wn_sub += 1;
+                            if wn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
+                                );
+                                wn_sub = 0;
+                                wn_add = 0;
+                            }
                         }
                         if !refresh_b {
-                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                            b_subs[bn_sub] =
+                                threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                            bn_sub += 1;
+                            if bn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
+                                );
+                                bn_sub = 0;
+                                bn_add = 0;
+                            }
                         }
                         removed &= removed - 1;
                     }
@@ -949,12 +778,36 @@ impl Accumulator {
                     while added != 0 {
                         let sq = Square(added.trailing_zeros() as u8);
                         if !refresh_w {
-                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                            w_adds[wn_add] =
+                                threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                            wn_add += 1;
+                            if wn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
+                                );
+                                wn_sub = 0;
+                                wn_add = 0;
+                            }
                         }
                         if !refresh_b {
-                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                            b_adds[bn_add] =
+                                threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                            bn_add += 1;
+                            if bn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
+                                );
+                                bn_sub = 0;
+                                bn_add = 0;
+                            }
                         }
                         added &= added - 1;
                     }
@@ -972,12 +825,36 @@ impl Accumulator {
                     while removed != 0 {
                         let sq = Square(removed.trailing_zeros() as u8);
                         if !refresh_w {
-                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                            sub_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                            w_subs[wn_sub] =
+                                threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                            wn_sub += 1;
+                            if wn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
+                                );
+                                wn_sub = 0;
+                                wn_add = 0;
+                            }
                         }
                         if !refresh_b {
-                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                            sub_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                            b_subs[bn_sub] =
+                                threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                            bn_sub += 1;
+                            if bn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
+                                );
+                                bn_sub = 0;
+                                bn_add = 0;
+                            }
                         }
                         removed &= removed - 1;
                     }
@@ -985,17 +862,60 @@ impl Accumulator {
                     while added != 0 {
                         let sq = Square(added.trailing_zeros() as u8);
                         if !refresh_w {
-                            let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                            add_l1(&mut self.sides[0][..l1], weights.ft_row(wf));
+                            w_adds[wn_add] =
+                                threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                            wn_add += 1;
+                            if wn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
+                                );
+                                wn_sub = 0;
+                                wn_add = 0;
+                            }
                         }
                         if !refresh_b {
-                            let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                            add_l1(&mut self.sides[1][..l1], weights.ft_row(bf));
+                            b_adds[bn_add] =
+                                threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                            bn_add += 1;
+                            if bn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
+                                );
+                                bn_sub = 0;
+                                bn_add = 0;
+                            }
                         }
                         added &= added - 1;
                     }
                 }
             }
+        }
+
+        if !refresh_w && (w_src.is_some() || wn_sub > 0 || wn_add > 0) {
+            apply_feature_deltas(
+                &mut self.sides[0][..l1],
+                w_src.take(),
+                &w_subs[..wn_sub],
+                &w_adds[..wn_add],
+                weights,
+            );
+        }
+        if !refresh_b && (b_src.is_some() || bn_sub > 0 || bn_add > 0) {
+            apply_feature_deltas(
+                &mut self.sides[1][..l1],
+                b_src.take(),
+                &b_subs[..bn_sub],
+                &b_adds[..bn_add],
+                weights,
+            );
         }
     }
 }
@@ -1529,6 +1449,8 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     (sum + bias) * (EVAL_SCALE as f32)
 }
 
+const DELTA_BATCH_CAP: usize = 16;
+
 #[inline]
 fn add_l1_scalar(dst: &mut [i16], src: &[i16]) {
     let n = dst.len();
@@ -1538,55 +1460,173 @@ fn add_l1_scalar(dst: &mut [i16], src: &[i16]) {
     }
 }
 
-#[inline]
-fn sub_l1_scalar(dst: &mut [i16], src: &[i16]) {
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    for i in 0..n {
-        dst[i] = dst[i].wrapping_sub(src[i]);
-    }
-}
-
-#[inline]
-fn sub_add_l1_scalar(dst: &mut [i16], sub: &[i16], add: &[i16]) {
-    let n = dst.len();
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    for i in 0..n {
-        dst[i] = dst[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
-    }
-}
-
-#[inline]
-fn sub_add_l1_from_scalar(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    for i in 0..n {
-        dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
-    }
-}
-
-#[inline]
-fn sub2_add_l1_from_scalar(
+fn apply_deltas_scalar(
     dst: &mut [i16],
-    src: &[i16],
-    sub1: &[i16],
-    sub2: &[i16],
-    add: &[i16],
+    src: Option<&[i16]>,
+    subs: &[usize],
+    adds: &[usize],
+    weights: &NnueWeights,
 ) {
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub1.len(), n);
-    debug_assert_eq!(sub2.len(), n);
-    debug_assert_eq!(add.len(), n);
-    for i in 0..n {
-        dst[i] = src[i]
-            .wrapping_sub(sub1[i])
-            .wrapping_sub(sub2[i])
-            .wrapping_add(add[i]);
+    if let Some(s) = src {
+        dst.copy_from_slice(s);
     }
+    for &f in subs {
+        let row = weights.ft_row(f);
+        for (d, &v) in dst.iter_mut().zip(row) {
+            *d = d.wrapping_sub(v);
+        }
+    }
+    for &f in adds {
+        let row = weights.ft_row(f);
+        for (d, &v) in dst.iter_mut().zip(row) {
+            *d = d.wrapping_add(v);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_deltas_avx2(
+    dst_ptr: *mut i16,
+    src_ptr: *const i16,
+    subs: &[*const i16],
+    adds: &[*const i16],
+    n: usize,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
+    };
+    debug_assert_eq!(n % 16, 0);
+    let mut i = 0usize;
+    // SAFETY: `n` is a multiple of 16 and every source/destination pointer spans at least `n` elements.
+    unsafe {
+        while i + 32 <= n {
+            let mut a0 = _mm256_loadu_si256(src_ptr.add(i).cast());
+            let mut a1 = _mm256_loadu_si256(src_ptr.add(i + 16).cast());
+            for &sp in subs {
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(sp.add(i).cast()));
+                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(sp.add(i + 16).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(ap.add(i).cast()));
+                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(ap.add(i + 16).cast()));
+            }
+            _mm256_storeu_si256(dst_ptr.add(i).cast(), a0);
+            _mm256_storeu_si256(dst_ptr.add(i + 16).cast(), a1);
+            i += 32;
+        }
+        if i < n {
+            let mut a0 = _mm256_loadu_si256(src_ptr.add(i).cast());
+            for &sp in subs {
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(sp.add(i).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(ap.add(i).cast()));
+            }
+            _mm256_storeu_si256(dst_ptr.add(i).cast(), a0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn apply_deltas_avx512(
+    dst_ptr: *mut i16,
+    src_ptr: *const i16,
+    subs: &[*const i16],
+    adds: &[*const i16],
+    n: usize,
+) {
+    use std::arch::x86_64::{
+        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
+    };
+    debug_assert_eq!(n % 32, 0);
+    let mut i = 0usize;
+    // SAFETY: `n` is a multiple of 32 and every source/destination pointer spans at least `n` elements.
+    unsafe {
+        while i + 64 <= n {
+            let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
+            let mut a1 = _mm512_loadu_si512(src_ptr.add(i + 32).cast());
+            for &sp in subs {
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(sp.add(i).cast()));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(sp.add(i + 32).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(ap.add(i).cast()));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(ap.add(i + 32).cast()));
+            }
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), a0);
+            _mm512_storeu_si512(dst_ptr.add(i + 32).cast(), a1);
+            i += 64;
+        }
+        if i < n {
+            let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
+            for &sp in subs {
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(sp.add(i).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(ap.add(i).cast()));
+            }
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), a0);
+        }
+    }
+}
+
+/// Applies up to `DELTA_BATCH_CAP` feature subtractions and additions to `dst` (initialized from
+/// `src` when `Some`, or in-place when `None`) in a single register-resident pass.
+#[inline]
+fn apply_feature_deltas(
+    dst: &mut [i16],
+    src: Option<&[i16]>,
+    subs: &[usize],
+    adds: &[usize],
+    weights: &NnueWeights,
+) {
+    debug_assert!(subs.len() <= DELTA_BATCH_CAP);
+    debug_assert!(adds.len() <= DELTA_BATCH_CAP);
+    let n = dst.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let use_avx512 = n.is_multiple_of(32)
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw");
+        let use_avx2 =
+            !use_avx512 && n.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx2");
+        if use_avx512 || use_avx2 {
+            let mut sub_ptrs = [std::ptr::null::<i16>(); DELTA_BATCH_CAP];
+            let mut add_ptrs = [std::ptr::null::<i16>(); DELTA_BATCH_CAP];
+            for (dst_p, &feat) in sub_ptrs.iter_mut().zip(subs) {
+                let row = weights.ft_row(feat);
+                debug_assert_eq!(row.len(), n);
+                *dst_p = row.as_ptr();
+            }
+            for (dst_p, &feat) in add_ptrs.iter_mut().zip(adds) {
+                let row = weights.ft_row(feat);
+                debug_assert_eq!(row.len(), n);
+                *dst_p = row.as_ptr();
+            }
+            let s_ptrs = &sub_ptrs[..subs.len()];
+            let a_ptrs = &add_ptrs[..adds.len()];
+            let dst_ptr = dst.as_mut_ptr();
+            let src_ptr = match src {
+                Some(s) => {
+                    debug_assert_eq!(s.len(), n);
+                    s.as_ptr()
+                }
+                None => dst_ptr.cast_const(),
+            };
+            // SAFETY: Pointers derive cleanly from validated slices of length `n`, and SIMD support was verified above.
+            unsafe {
+                if use_avx512 {
+                    apply_deltas_avx512(dst_ptr, src_ptr, s_ptrs, a_ptrs, n);
+                } else {
+                    apply_deltas_avx2(dst_ptr, src_ptr, s_ptrs, a_ptrs, n);
+                }
+            }
+            return;
+        }
+    }
+    apply_deltas_scalar(dst, src, subs, adds, weights);
 }
 
 #[inline]
@@ -1625,137 +1665,19 @@ fn pairwise_screlu_dot_scalar(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i
 }
 
 #[inline]
-fn add_l1(dst: &mut [i16], src: &[i16]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
-            unsafe {
-                add_l1_avx512(dst, src);
-            }
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
-            unsafe {
-                add_l1_avx2(dst, src);
-            }
-            return;
-        }
-    }
-    add_l1_scalar(dst, src);
-}
-
-#[inline]
-fn sub_l1(dst: &mut [i16], src: &[i16]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
-            unsafe {
-                sub_l1_avx512(dst, src);
-            }
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
-            unsafe {
-                sub_l1_avx2(dst, src);
-            }
-            return;
-        }
-    }
-    sub_l1_scalar(dst, src);
-}
-
-#[inline]
-fn sub_add_l1(dst: &mut [i16], sub: &[i16], add: &[i16]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
-            unsafe {
-                sub_add_l1_avx512(dst, sub, add);
-            }
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
-            unsafe {
-                sub_add_l1_avx2(dst, sub, add);
-            }
-            return;
-        }
-    }
-    sub_add_l1_scalar(dst, sub, add);
-}
-
-#[inline]
-fn sub_add_l1_from(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
-            unsafe {
-                sub_add_l1_from_avx512(dst, src, sub, add);
-            }
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
-            unsafe {
-                sub_add_l1_from_avx2(dst, src, sub, add);
-            }
-            return;
-        }
-    }
-    sub_add_l1_from_scalar(dst, src, sub, add);
-}
-
-#[inline]
-fn sub2_add_l1_from(dst: &mut [i16], src: &[i16], sub1: &[i16], sub2: &[i16], add: &[i16]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
-            unsafe {
-                sub2_add_l1_from_avx512(dst, src, sub1, sub2, add);
-            }
-            return;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
-            unsafe {
-                sub2_add_l1_from_avx2(dst, src, sub1, sub2, add);
-            }
-            return;
-        }
-    }
-    sub2_add_l1_from_scalar(dst, src, sub1, sub2, add);
-}
-
-#[inline]
 fn screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
+        let n = stm.len();
+        if n.is_multiple_of(32)
+            && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support and `n % 32 == 0`.
             return unsafe { screlu_dot_avx512(stm, w_stm, ntm, w_ntm) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
+        if n.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support and `n % 16 == 0`.
             return unsafe { screlu_dot_avx2(stm, w_stm, ntm, w_ntm) };
         }
     }
@@ -1766,154 +1688,20 @@ fn screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> 
 fn pairwise_screlu_dot_dispatch(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
+        let half = stm.len() / 2;
+        if half.is_multiple_of(32)
+            && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support.
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW support and `half % 32 == 0`.
             return unsafe { pairwise_screlu_dot_avx512(stm, w_stm, ntm, w_ntm) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 support.
+        if half.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 support and `half % 16 == 0`.
             return unsafe { pairwise_screlu_dot_avx2(stm, w_stm, ntm, w_ntm) };
         }
     }
     pairwise_screlu_dot_scalar(stm, w_stm, ntm, w_ntm)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn add_l1_avx2(dst: &mut [i16], src: &[i16]) {
-    use std::arch::x86_64::{_mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256};
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(n % 16, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 16 and both slices have length n.
-    unsafe {
-        while i < n {
-            let a = _mm256_loadu_si256(d_ptr.add(i).cast());
-            let b = _mm256_loadu_si256(s_ptr.add(i).cast());
-            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_add_epi16(a, b));
-            i += 16;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub_l1_avx2(dst: &mut [i16], src: &[i16]) {
-    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16};
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(n % 16, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 16 and both slices have length n.
-    unsafe {
-        while i < n {
-            let a = _mm256_loadu_si256(d_ptr.add(i).cast());
-            let b = _mm256_loadu_si256(s_ptr.add(i).cast());
-            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_sub_epi16(a, b));
-            i += 16;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub_add_l1_avx2(dst: &mut [i16], sub: &[i16], add: &[i16]) {
-    use std::arch::x86_64::{
-        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 16, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let sub_ptr = sub.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 16 and all three slices have length n.
-    unsafe {
-        while i < n {
-            let cur = _mm256_loadu_si256(d_ptr.add(i).cast());
-            let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
-            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
-            let res = _mm256_add_epi16(_mm256_sub_epi16(cur, s), a);
-            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
-            i += 16;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub_add_l1_from_avx2(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
-    use std::arch::x86_64::{
-        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 16, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let sub_ptr = sub.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 16 and all four slices have length n.
-    unsafe {
-        while i < n {
-            let base = _mm256_loadu_si256(s_ptr.add(i).cast());
-            let s = _mm256_loadu_si256(sub_ptr.add(i).cast());
-            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
-            let res = _mm256_add_epi16(_mm256_sub_epi16(base, s), a);
-            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
-            i += 16;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn sub2_add_l1_from_avx2(
-    dst: &mut [i16],
-    src: &[i16],
-    sub1: &[i16],
-    sub2: &[i16],
-    add: &[i16],
-) {
-    use std::arch::x86_64::{
-        _mm256_add_epi16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub1.len(), n);
-    debug_assert_eq!(sub2.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 16, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let sub1_ptr = sub1.as_ptr();
-    let sub2_ptr = sub2.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 16 and all five slices have length n.
-    unsafe {
-        while i < n {
-            let base = _mm256_loadu_si256(s_ptr.add(i).cast());
-            let s1 = _mm256_loadu_si256(sub1_ptr.add(i).cast());
-            let s2 = _mm256_loadu_si256(sub2_ptr.add(i).cast());
-            let a = _mm256_loadu_si256(add_ptr.add(i).cast());
-            let res = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(base, s1), s2), a);
-            _mm256_storeu_si256(d_ptr.add(i).cast(), res);
-            i += 16;
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1936,8 +1724,10 @@ unsafe fn screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) 
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa_vec = _mm256_set1_epi16(QA as i16);
-        let mut acc_stm = _mm256_setzero_si256();
-        let mut acc_ntm = _mm256_setzero_si256();
+        let mut acc_stm0 = _mm256_setzero_si256();
+        let mut acc_stm1 = _mm256_setzero_si256();
+        let mut acc_ntm0 = _mm256_setzero_si256();
+        let mut acc_ntm1 = _mm256_setzero_si256();
 
         let stm_ptr = stm.as_ptr();
         let ws_ptr = w_stm.as_ptr();
@@ -1945,24 +1735,37 @@ unsafe fn screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]) 
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < n {
-            let s_raw = _mm256_loadu_si256(stm_ptr.add(i).cast());
-            let s_v = _mm256_min_epi16(_mm256_max_epi16(s_raw, zero), qa_vec);
+        while i + 32 <= n {
+            let s0_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_ptr.add(i).cast()), zero), qa_vec);
+            let s0_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
+            acc_stm0 = _mm256_add_epi32(acc_stm0, _mm256_madd_epi16(_mm256_mullo_epi16(s0_v, s0_w), s0_v));
+
+            let n0_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_ptr.add(i).cast()), zero), qa_vec);
+            let n0_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
+            acc_ntm0 = _mm256_add_epi32(acc_ntm0, _mm256_madd_epi16(_mm256_mullo_epi16(n0_v, n0_w), n0_v));
+
+            let s1_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_ptr.add(i + 16).cast()), zero), qa_vec);
+            let s1_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i + 16).cast()));
+            acc_stm1 = _mm256_add_epi32(acc_stm1, _mm256_madd_epi16(_mm256_mullo_epi16(s1_v, s1_w), s1_v));
+
+            let n1_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_ptr.add(i + 16).cast()), zero), qa_vec);
+            let n1_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i + 16).cast()));
+            acc_ntm1 = _mm256_add_epi32(acc_ntm1, _mm256_madd_epi16(_mm256_mullo_epi16(n1_v, n1_w), n1_v));
+
+            i += 32;
+        }
+        if i < n {
+            let s_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_ptr.add(i).cast()), zero), qa_vec);
             let s_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
-            let s_vw = _mm256_mullo_epi16(s_v, s_w);
-            acc_stm = _mm256_add_epi32(acc_stm, _mm256_madd_epi16(s_vw, s_v));
+            acc_stm0 = _mm256_add_epi32(acc_stm0, _mm256_madd_epi16(_mm256_mullo_epi16(s_v, s_w), s_v));
 
-            let n_raw = _mm256_loadu_si256(ntm_ptr.add(i).cast());
-            let n_v = _mm256_min_epi16(_mm256_max_epi16(n_raw, zero), qa_vec);
+            let n_v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_ptr.add(i).cast()), zero), qa_vec);
             let n_w = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
-            let n_vw = _mm256_mullo_epi16(n_v, n_w);
-            acc_ntm = _mm256_add_epi32(acc_ntm, _mm256_madd_epi16(n_vw, n_v));
-
-            i += 16;
+            acc_ntm0 = _mm256_add_epi32(acc_ntm0, _mm256_madd_epi16(_mm256_mullo_epi16(n_v, n_w), n_v));
         }
 
-        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), acc_stm);
-        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), _mm256_add_epi32(acc_stm0, acc_stm1));
+        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), _mm256_add_epi32(acc_ntm0, acc_ntm1));
     }
 
     let mut total = 0i64;
@@ -1989,12 +1792,14 @@ unsafe fn pairwise_screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm
     debug_assert_eq!(half % 16, 0);
     let mut lanes_stm = [0i32; 8];
     let mut lanes_ntm = [0i32; 8];
-    // SAFETY: half is a multiple of 16; max |(v0*w)*v1| * 2 * (half/16) <= 792M < i32::MAX for L1<=1536.
+    // SAFETY: half is a multiple of 16; max |(v0*w)*v1| * 2 * (half/16) <= 1.07B < i32::MAX for L1<=2048.
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa_vec = _mm256_set1_epi16(QA as i16);
-        let mut acc_stm = _mm256_setzero_si256();
-        let mut acc_ntm = _mm256_setzero_si256();
+        let mut acc_stm0 = _mm256_setzero_si256();
+        let mut acc_stm1 = _mm256_setzero_si256();
+        let mut acc_ntm0 = _mm256_setzero_si256();
+        let mut acc_ntm1 = _mm256_setzero_si256();
 
         let stm_lo = stm.as_ptr();
         let stm_hi = stm.as_ptr().add(half);
@@ -2004,24 +1809,43 @@ unsafe fn pairwise_screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < half {
+        while i + 32 <= half {
+            let s00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i).cast()), zero), qa_vec);
+            let s01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i).cast()), zero), qa_vec);
+            let sw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
+            acc_stm0 = _mm256_add_epi32(acc_stm0, _mm256_madd_epi16(_mm256_mullo_epi16(s00, sw0), s01));
+
+            let n00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i).cast()), zero), qa_vec);
+            let nw0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
+            acc_ntm0 = _mm256_add_epi32(acc_ntm0, _mm256_madd_epi16(_mm256_mullo_epi16(n00, nw0), n01));
+
+            let s10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i + 16).cast()), zero), qa_vec);
+            let s11 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i + 16).cast()), zero), qa_vec);
+            let sw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i + 16).cast()));
+            acc_stm1 = _mm256_add_epi32(acc_stm1, _mm256_madd_epi16(_mm256_mullo_epi16(s10, sw1), s11));
+
+            let n10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i + 16).cast()), zero), qa_vec);
+            let n11 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i + 16).cast()), zero), qa_vec);
+            let nw1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i + 16).cast()));
+            acc_ntm1 = _mm256_add_epi32(acc_ntm1, _mm256_madd_epi16(_mm256_mullo_epi16(n10, nw1), n11));
+
+            i += 32;
+        }
+        if i < half {
             let s0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i).cast()), zero), qa_vec);
             let s1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i).cast()), zero), qa_vec);
             let sw = _mm256_cvtepi8_epi16(_mm_loadu_si128(ws_ptr.add(i).cast()));
-            let svw = _mm256_mullo_epi16(s0, sw);
-            acc_stm = _mm256_add_epi32(acc_stm, _mm256_madd_epi16(svw, s1));
+            acc_stm0 = _mm256_add_epi32(acc_stm0, _mm256_madd_epi16(_mm256_mullo_epi16(s0, sw), s1));
 
             let n0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i).cast()), zero), qa_vec);
             let n1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i).cast()), zero), qa_vec);
             let nw = _mm256_cvtepi8_epi16(_mm_loadu_si128(wn_ptr.add(i).cast()));
-            let nvw = _mm256_mullo_epi16(n0, nw);
-            acc_ntm = _mm256_add_epi32(acc_ntm, _mm256_madd_epi16(nvw, n1));
-
-            i += 16;
+            acc_ntm0 = _mm256_add_epi32(acc_ntm0, _mm256_madd_epi16(_mm256_mullo_epi16(n0, nw), n1));
         }
 
-        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), acc_stm);
-        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+        _mm256_storeu_si256(lanes_stm.as_mut_ptr().cast(), _mm256_add_epi32(acc_stm0, acc_stm1));
+        _mm256_storeu_si256(lanes_ntm.as_mut_ptr().cast(), _mm256_add_epi32(acc_ntm0, acc_ntm1));
     }
 
     let mut total = 0i64;
@@ -2029,142 +1853,6 @@ unsafe fn pairwise_screlu_dot_avx2(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm
         total += lanes_stm[k] as i64 + lanes_ntm[k] as i64;
     }
     total
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn add_l1_avx512(dst: &mut [i16], src: &[i16]) {
-    use std::arch::x86_64::{_mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512};
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(n % 32, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 32 and both slices have length n.
-    unsafe {
-        while i < n {
-            let a = _mm512_loadu_si512(d_ptr.add(i).cast());
-            let b = _mm512_loadu_si512(s_ptr.add(i).cast());
-            _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_add_epi16(a, b));
-            i += 32;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub_l1_avx512(dst: &mut [i16], src: &[i16]) {
-    use std::arch::x86_64::{_mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16};
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(n % 32, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 32 and both slices have length n.
-    unsafe {
-        while i < n {
-            let a = _mm512_loadu_si512(d_ptr.add(i).cast());
-            let b = _mm512_loadu_si512(s_ptr.add(i).cast());
-            _mm512_storeu_si512(d_ptr.add(i).cast(), _mm512_sub_epi16(a, b));
-            i += 32;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub_add_l1_avx512(dst: &mut [i16], sub: &[i16], add: &[i16]) {
-    use std::arch::x86_64::{
-        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 32, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let sub_ptr = sub.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 32 and all three slices have length n.
-    unsafe {
-        while i < n {
-            let cur = _mm512_loadu_si512(d_ptr.add(i).cast());
-            let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
-            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
-            let res = _mm512_add_epi16(_mm512_sub_epi16(cur, s), a);
-            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
-            i += 32;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub_add_l1_from_avx512(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
-    use std::arch::x86_64::{
-        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 32, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let sub_ptr = sub.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 32 and all four slices have length n.
-    unsafe {
-        while i < n {
-            let base = _mm512_loadu_si512(s_ptr.add(i).cast());
-            let s = _mm512_loadu_si512(sub_ptr.add(i).cast());
-            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
-            let res = _mm512_add_epi16(_mm512_sub_epi16(base, s), a);
-            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
-            i += 32;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn sub2_add_l1_from_avx512(
-    dst: &mut [i16],
-    src: &[i16],
-    sub1: &[i16],
-    sub2: &[i16],
-    add: &[i16],
-) {
-    use std::arch::x86_64::{
-        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
-    };
-    let n = dst.len();
-    debug_assert_eq!(src.len(), n);
-    debug_assert_eq!(sub1.len(), n);
-    debug_assert_eq!(sub2.len(), n);
-    debug_assert_eq!(add.len(), n);
-    debug_assert_eq!(n % 32, 0);
-    let d_ptr = dst.as_mut_ptr();
-    let s_ptr = src.as_ptr();
-    let sub1_ptr = sub1.as_ptr();
-    let sub2_ptr = sub2.as_ptr();
-    let add_ptr = add.as_ptr();
-    let mut i = 0usize;
-    // SAFETY: n is a multiple of 32 and all five slices have length n.
-    unsafe {
-        while i < n {
-            let base = _mm512_loadu_si512(s_ptr.add(i).cast());
-            let s1 = _mm512_loadu_si512(sub1_ptr.add(i).cast());
-            let s2 = _mm512_loadu_si512(sub2_ptr.add(i).cast());
-            let a = _mm512_loadu_si512(add_ptr.add(i).cast());
-            let res = _mm512_add_epi16(_mm512_sub_epi16(_mm512_sub_epi16(base, s1), s2), a);
-            _mm512_storeu_si512(d_ptr.add(i).cast(), res);
-            i += 32;
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2187,8 +1875,10 @@ unsafe fn screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]
     unsafe {
         let zero = _mm512_setzero_si512();
         let qa_vec = _mm512_set1_epi16(QA as i16);
-        let mut acc_stm = _mm512_setzero_si512();
-        let mut acc_ntm = _mm512_setzero_si512();
+        let mut acc_stm0 = _mm512_setzero_si512();
+        let mut acc_stm1 = _mm512_setzero_si512();
+        let mut acc_ntm0 = _mm512_setzero_si512();
+        let mut acc_ntm1 = _mm512_setzero_si512();
 
         let stm_ptr = stm.as_ptr();
         let ws_ptr = w_stm.as_ptr();
@@ -2196,24 +1886,37 @@ unsafe fn screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_ntm: &[i8]
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < n {
-            let s_raw = _mm512_loadu_si512(stm_ptr.add(i).cast());
-            let s_v = _mm512_min_epi16(_mm512_max_epi16(s_raw, zero), qa_vec);
+        while i + 64 <= n {
+            let s0_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_ptr.add(i).cast()), zero), qa_vec);
+            let s0_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
+            acc_stm0 = _mm512_add_epi32(acc_stm0, _mm512_madd_epi16(_mm512_mullo_epi16(s0_v, s0_w), s0_v));
+
+            let n0_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_ptr.add(i).cast()), zero), qa_vec);
+            let n0_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
+            acc_ntm0 = _mm512_add_epi32(acc_ntm0, _mm512_madd_epi16(_mm512_mullo_epi16(n0_v, n0_w), n0_v));
+
+            let s1_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_ptr.add(i + 32).cast()), zero), qa_vec);
+            let s1_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i + 32).cast()));
+            acc_stm1 = _mm512_add_epi32(acc_stm1, _mm512_madd_epi16(_mm512_mullo_epi16(s1_v, s1_w), s1_v));
+
+            let n1_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_ptr.add(i + 32).cast()), zero), qa_vec);
+            let n1_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i + 32).cast()));
+            acc_ntm1 = _mm512_add_epi32(acc_ntm1, _mm512_madd_epi16(_mm512_mullo_epi16(n1_v, n1_w), n1_v));
+
+            i += 64;
+        }
+        if i < n {
+            let s_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_ptr.add(i).cast()), zero), qa_vec);
             let s_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
-            let s_vw = _mm512_mullo_epi16(s_v, s_w);
-            acc_stm = _mm512_add_epi32(acc_stm, _mm512_madd_epi16(s_vw, s_v));
+            acc_stm0 = _mm512_add_epi32(acc_stm0, _mm512_madd_epi16(_mm512_mullo_epi16(s_v, s_w), s_v));
 
-            let n_raw = _mm512_loadu_si512(ntm_ptr.add(i).cast());
-            let n_v = _mm512_min_epi16(_mm512_max_epi16(n_raw, zero), qa_vec);
+            let n_v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_ptr.add(i).cast()), zero), qa_vec);
             let n_w = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
-            let n_vw = _mm512_mullo_epi16(n_v, n_w);
-            acc_ntm = _mm512_add_epi32(acc_ntm, _mm512_madd_epi16(n_vw, n_v));
-
-            i += 32;
+            acc_ntm0 = _mm512_add_epi32(acc_ntm0, _mm512_madd_epi16(_mm512_mullo_epi16(n_v, n_w), n_v));
         }
 
-        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), acc_stm);
-        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), _mm512_add_epi32(acc_stm0, acc_stm1));
+        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), _mm512_add_epi32(acc_ntm0, acc_ntm1));
     }
 
     let mut total = 0i64;
@@ -2240,12 +1943,14 @@ unsafe fn pairwise_screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_n
     debug_assert_eq!(half % 32, 0);
     let mut lanes_stm = [0i32; 16];
     let mut lanes_ntm = [0i32; 16];
-    // SAFETY: half is a multiple of 32; max lane sum <= 396M < i32::MAX for L1<=1536.
+    // SAFETY: half is a multiple of 32; max |(v0*w)*v1| * 2 * (half/32) <= 532M < i32::MAX for L1<=2048.
     unsafe {
         let zero = _mm512_setzero_si512();
         let qa_vec = _mm512_set1_epi16(QA as i16);
-        let mut acc_stm = _mm512_setzero_si512();
-        let mut acc_ntm = _mm512_setzero_si512();
+        let mut acc_stm0 = _mm512_setzero_si512();
+        let mut acc_stm1 = _mm512_setzero_si512();
+        let mut acc_ntm0 = _mm512_setzero_si512();
+        let mut acc_ntm1 = _mm512_setzero_si512();
 
         let stm_lo = stm.as_ptr();
         let stm_hi = stm.as_ptr().add(half);
@@ -2255,24 +1960,43 @@ unsafe fn pairwise_screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_n
         let wn_ptr = w_ntm.as_ptr();
 
         let mut i = 0usize;
-        while i < half {
+        while i + 64 <= half {
+            let s00 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
+            let s01 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
+            let sw0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
+            acc_stm0 = _mm512_add_epi32(acc_stm0, _mm512_madd_epi16(_mm512_mullo_epi16(s00, sw0), s01));
+
+            let n00 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n01 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
+            let nw0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
+            acc_ntm0 = _mm512_add_epi32(acc_ntm0, _mm512_madd_epi16(_mm512_mullo_epi16(n00, nw0), n01));
+
+            let s10 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i + 32).cast()), zero), qa_vec);
+            let s11 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i + 32).cast()), zero), qa_vec);
+            let sw1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i + 32).cast()));
+            acc_stm1 = _mm512_add_epi32(acc_stm1, _mm512_madd_epi16(_mm512_mullo_epi16(s10, sw1), s11));
+
+            let n10 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i + 32).cast()), zero), qa_vec);
+            let n11 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i + 32).cast()), zero), qa_vec);
+            let nw1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i + 32).cast()));
+            acc_ntm1 = _mm512_add_epi32(acc_ntm1, _mm512_madd_epi16(_mm512_mullo_epi16(n10, nw1), n11));
+
+            i += 64;
+        }
+        if i < half {
             let s0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
             let s1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
             let sw = _mm512_cvtepi8_epi16(_mm256_loadu_si256(ws_ptr.add(i).cast()));
-            let svw = _mm512_mullo_epi16(s0, sw);
-            acc_stm = _mm512_add_epi32(acc_stm, _mm512_madd_epi16(svw, s1));
+            acc_stm0 = _mm512_add_epi32(acc_stm0, _mm512_madd_epi16(_mm512_mullo_epi16(s0, sw), s1));
 
             let n0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
             let n1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
             let nw = _mm512_cvtepi8_epi16(_mm256_loadu_si256(wn_ptr.add(i).cast()));
-            let nvw = _mm512_mullo_epi16(n0, nw);
-            acc_ntm = _mm512_add_epi32(acc_ntm, _mm512_madd_epi16(nvw, n1));
-
-            i += 32;
+            acc_ntm0 = _mm512_add_epi32(acc_ntm0, _mm512_madd_epi16(_mm512_mullo_epi16(n0, nw), n1));
         }
 
-        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), acc_stm);
-        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), acc_ntm);
+        _mm512_storeu_si512(lanes_stm.as_mut_ptr().cast(), _mm512_add_epi32(acc_stm0, acc_stm1));
+        _mm512_storeu_si512(lanes_ntm.as_mut_ptr().cast(), _mm512_add_epi32(acc_ntm0, acc_ntm1));
     }
 
     let mut total = 0i64;
@@ -2702,6 +2426,111 @@ mod v3_tests {
         assert!(loaded.pairwise);
         assert_eq!(loaded.l1_size, l1);
         assert_eq!(loaded, weights);
+    }
+
+    #[test]
+    fn fnnue_v4_finny_cached_refresh_matches_fresh_across_multi_ply_crossings() {
+        let l1 = L1_MAX;
+        let out_w = l1 / 2;
+        let mut weights = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS,
+            pairwise: true,
+            ft_biases: vec![0i16; l1].into_boxed_slice(),
+            ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
+            out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
+            out_biases: [0; OUTPUT_BUCKETS],
+        };
+        for (i, v) in weights.ft_biases.iter_mut().enumerate() {
+            *v = ((i * 13) % 79) as i16 - 35;
+        }
+        for f in 0..NUM_FEATURES_V3 {
+            let row = weights.ft_row_mut(f);
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = (((f * 23 + k * 9) % 59) as i16) - 29;
+            }
+        }
+        for b in 0..OUTPUT_BUCKETS {
+            for s in 0..2 {
+                for (k, v) in weights.out_slice_mut(b, s).iter_mut().enumerate() {
+                    *v = (((b * 29 + s * 17 + k * 7) % 43) as i8) - 21;
+                }
+            }
+            weights.out_biases[b] = (b as i32) * 41 - 90;
+        }
+
+        let start = Position::from_fen(
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+        )
+        .expect("valid start FEN");
+        let mut finny = FinnyTable::new();
+        let mut cur_acc = Accumulator::default();
+        cur_acc.refresh_cached(&start, &weights, &mut finny);
+
+        let mut fresh_start = Accumulator::default();
+        fresh_start.refresh(&start, &weights);
+        assert_eq!(cur_acc, fresh_start);
+
+        let sequence = [
+            "e1e2", // White king step to rank 1 (king-bucket transition)
+            "e8c8", // Black queenside castle (rook + mirror transition)
+            "e2d1", // White king to d1 (crosses horizontal mirror and returns to rank 0)
+            "c8b8", // Black king step across king bucket
+            "c4e6", // Bishop capture altering hanging/defended threat sets
+            "f7e6", // Pawn recapture opening discovered attacks
+            "d1e2", // White king hitting cached Finny slot (rank 1, mirror 1)
+            "b8c8", // Black king hitting cached Finny slot (bucket 1, mirror 0)
+            "e2e1", // White king returning to initial cached Finny slot
+        ];
+        let mut pos = start;
+        for uci in sequence {
+            let mut moves = MoveList::new();
+            pos.generate_legal_moves(&mut moves);
+            let mv = moves
+                .as_slice()
+                .iter()
+                .copied()
+                .find(|m| m.to_uci() == uci)
+                .unwrap_or_else(|| panic!("missing expected legal move {uci}"));
+            let mut next = pos;
+            next.make_move(mv);
+
+            let mut next_acc = Accumulator::default();
+            next_acc.update_from_cached(&cur_acc, &pos, mv, &next, &weights, &mut finny);
+
+            let mut fresh = Accumulator::default();
+            fresh.refresh(&next, &weights);
+            assert_eq!(next_acc, fresh, "Finny cached mismatch after {uci}");
+            assert_eq!(
+                weights.evaluate_bucket(&next_acc, next.side, next.occupancy().count_ones()),
+                eval_scalar_i32(&next, &weights),
+                "SIMD vs scalar eval mismatch after {uci}"
+            );
+
+            pos = next;
+            cur_acc = next_acc;
+        }
+
+        // Also test promotion + en passant via direct refresh_cached slot hits.
+        for fen in [
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "3r2k1/1P3ppp/8/8/8/8/5PPP/6K1 w - - 0 1",
+        ] {
+            let p = Position::from_fen(fen).expect("valid edge FEN");
+            let mut base = Accumulator::default();
+            base.refresh_cached(&p, &weights, &mut finny);
+            let mut moves = MoveList::new();
+            p.generate_legal_moves(&mut moves);
+            for &mv in moves.as_slice() {
+                let mut next = p;
+                next.make_move(mv);
+                let mut inc = Accumulator::default();
+                inc.update_from_cached(&base, &p, mv, &next, &weights, &mut finny);
+                let mut fresh = Accumulator::default();
+                fresh.refresh(&next, &weights);
+                assert_eq!(inc, fresh, "Finny edge mismatch on {fen} {}", mv.to_uci());
+            }
+        }
     }
 }
 
