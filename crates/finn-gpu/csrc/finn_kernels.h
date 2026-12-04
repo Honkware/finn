@@ -163,6 +163,12 @@ static_assert(sizeof(FinnEvalOut) == 32, "FinnEvalOut ABI must match Rust EvalOu
 #else
 #define FINN_HAS_CUDA_FP8 0
 #endif
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && FINN_HAS_CUDA_FP8
+#define FINN_HAS_CUDA_FP4 1
+#define FINN_NVFP4_ACT_GLOBAL_SCALE 0.125f
+#else
+#define FINN_HAS_CUDA_FP4 0
+#endif
 
 struct FinnLayerWeights {
     const __half* ln1_gamma;
@@ -187,6 +193,22 @@ struct FinnLayerWeights {
     cublasLtMatmulDesc_t out_desc;
     cublasLtMatmulDesc_t ffn_gu_desc;
     cublasLtMatmulDesc_t ffn_dn_desc;
+    const uint8_t* qkv_w_fp4;
+    const uint8_t* out_w_fp4;
+    const uint8_t* ffn_gu_w_fp4;
+    const uint8_t* ffn_dn_w_fp4;
+    const uint8_t* qkv_sf_fp4;
+    const uint8_t* out_sf_fp4;
+    const uint8_t* ffn_gu_sf_fp4;
+    const uint8_t* ffn_dn_sf_fp4;
+    float qkv_alpha_fp4;
+    float out_alpha_fp4;
+    float ffn_gu_alpha_fp4;
+    float ffn_dn_alpha_fp4;
+    cublasLtMatmulDesc_t qkv_desc_fp4;
+    cublasLtMatmulDesc_t out_desc_fp4;
+    cublasLtMatmulDesc_t ffn_gu_desc_fp4;
+    cublasLtMatmulDesc_t ffn_dn_desc_fp4;
 };
 
 struct FinnDeviceWeights {
@@ -248,10 +270,14 @@ struct FinnGpuArena {
     float* d_act_amax;
     float* d_act_scale;
     const FinnFp8BucketPlans* fp8_buckets;
+    uint8_t* d_fp4_act;
+    uint8_t* d_fp4_act_sf;
+    const FinnFp8BucketPlans* fp4_buckets;
     cudaStream_t aux_stream;
     cudaEvent_t ev_fork;
     cudaEvent_t ev_join;
     uint32_t ring_slots;
+    int fp4_mode;
     bool use_fp16_acc;
     bool use_fp8;
 };
@@ -266,6 +292,19 @@ void finn_quantize_fp16_to_fp8_e4m3(
     int num_elems,
     cudaStream_t stream
 );
+
+#if FINN_HAS_CUDA_FP4
+void finn_quantize_fp16_to_nvfp4_4over6(
+    const __half* src,
+    uint8_t* dst_fp4,
+    uint8_t* dst_sf_swizzled,
+    float* d_amax,
+    float* h_global_scale_out,
+    int rows,
+    int cols,
+    cudaStream_t stream
+);
+#endif
 
 cublasStatus_t finn_launch_smolgen_bias(
     cublasHandle_t cublas,
