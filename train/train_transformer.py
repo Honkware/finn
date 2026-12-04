@@ -726,7 +726,11 @@ def train_stage1(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
-    parser.add_argument("--config", choices=("micro", "medium", "frontier"), default="micro")
+    parser.add_argument(
+        "--config",
+        choices=("micro", "medium", "looped_deep", "frontier"),
+        default="micro",
+    )
     parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
     parser.add_argument("--smoke", action="store_true", help="Run synthetic smoke training")
     parser.add_argument("--steps", type=int, default=10)
@@ -783,6 +787,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.config == "frontier":
         cfg = LoopedSmolgenConfig.frontier()
+    elif args.config == "looped_deep":
+        cfg = LoopedSmolgenConfig.looped_deep()
     elif args.config == "medium":
         cfg = LoopedSmolgenConfig.medium()
     else:

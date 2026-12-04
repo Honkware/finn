@@ -74,6 +74,22 @@ class LoopedSmolgenConfig:
         )
 
     @classmethod
+    def looped_deep(cls) -> LoopedSmolgenConfig:
+        """~31M unique parameters: high-recurrence L2-resident preset (18 layers Tier-1, 26 Tier-2)."""
+        return cls(
+            d_model=512,
+            n_heads=16,
+            d_ff=1536,
+            n_prelude=1,
+            n_loop_layers=4,
+            k_tier1=4,
+            k_tier2=6,
+            n_coda=1,
+            smolgen_hidden=256,
+            smolgen_gen_sz=256,
+        )
+
+    @classmethod
     def medium(cls) -> LoopedSmolgenConfig:
         """~26M unique parameters: fast high-kn/s backbone for rapid Colab training and SPRT."""
         return cls(
