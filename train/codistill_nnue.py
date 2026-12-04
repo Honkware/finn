@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import math
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -79,9 +80,9 @@ def _encode_codistill_chunk(
         planes_list.append(planes)
 
     if planes_list:
-        planes_arr = np.stack(planes_list, axis=0).astype(np.float16)
+        planes_arr = np.stack(planes_list, axis=0)
     else:
-        planes_arr = np.empty((0, 112, 64), dtype=np.float16)
+        planes_arr = np.empty((0, 112, 64), dtype=np.uint8)
 
     return {
         "w_indices": np.asarray(w_idx, dtype=np.int16),
@@ -108,7 +109,7 @@ def codistill_fens_to_nnue_npz(
     arch: str = "v4",
     uncertainty_tau: float = 0.30,
     workers: int = 1,
-    chunk_size: int = 16_384,
+    chunk_size: int = 8_192,
 ) -> dict[str, float]:
     """Score FENs with one or more Transformer teachers and write blended SF+Transformer NNUE CSR .npz."""
     if len(fens) != len(sf_cps):
@@ -185,9 +186,21 @@ def codistill_fens_to_nnue_npz(
 
     if workers > 1 and len(tasks) > 1:
         max_w = min(int(workers), len(tasks))
+        max_in_flight = max_w * 2
+        in_flight: deque[concurrent.futures.Future[dict[str, np.ndarray]]] = deque()
+        task_iter = iter(tasks)
         with concurrent.futures.ProcessPoolExecutor(max_workers=max_w) as pool:
-            for enc in pool.map(_encode_codistill_chunk, tasks):
-                _consume_encoded_chunk(enc)
+            for _ in range(max_in_flight):
+                t = next(task_iter, None)
+                if t is None:
+                    break
+                in_flight.append(pool.submit(_encode_codistill_chunk, t))
+            while in_flight:
+                fut = in_flight.popleft()
+                nxt = next(task_iter, None)
+                if nxt is not None:
+                    in_flight.append(pool.submit(_encode_codistill_chunk, nxt))
+                _consume_encoded_chunk(fut.result())
     else:
         for task in tasks:
             _consume_encoded_chunk(_encode_codistill_chunk(task))
