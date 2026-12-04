@@ -766,3 +766,41 @@ fn mlh_utility_prefers_fast_wins_and_stubborn_losses() {
     }
 }
 
+#[test]
+fn lcb_root_selection_and_calibrated_ab_rescue() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+    let c4 = Move::from_uci(&start, "c2c4").unwrap();
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.5, 0.3, 0.2], 0.0, 0.5, 30.0, &[e4, d4, c4], &[0.5, 0.3, 0.2]);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    // e4: 400 visits at Q = +0.200 (strong consensus)
+    edges[0].visits.store(400, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((400.0 * 0.200 * 1_000_000.0) as i64, Ordering::Relaxed);
+    // d4: 64 visits (16% of max, mature) at Q = +0.205 (noisy tiny edge -> LCB must still pick e4)
+    edges[1].visits.store(64, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((64.0 * 0.205 * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    let choice = search.select_best_move(root).expect("best move");
+    assert_eq!(choice.mv, e4, "LCB must protect 400-visit consensus against noisy 64-visit +0.005 Q");
+
+    // c4: 0 visits, AB-clamped at Q = +0.38 (+0.18 above e4, NOT > +0.28 and e4 NOT clamped down)
+    // must NOT override 400-visit un-clamped MCGS consensus due to small calibration drift.
+    let mut after_c4 = start;
+    after_c4.make_move(c4);
+    let (cid, _) = search.arena().get_or_create_node(after_c4.hash).unwrap();
+    edges[2].child.store(cid.0, Ordering::Release);
+    search.apply_hard_clamp(cid, BoundKind::HardClamp, 0, -4_200, -3_400, -140, 8, None, 0.0);
+
+    let choice2 = search.select_best_move(root).expect("best move");
+    assert_eq!(choice2.mv, e4, "small calibration offset (+0.18 Q) must not override un-clamped GPU consensus");
+
+    // If c4 shows a genuine tactical win (Q = +0.60, +0.40 above e4), rescue must trigger.
+    search.apply_hard_clamp(cid, BoundKind::HardClamp, 0, -6_500, -5_500, -250, 9, None, 0.0);
+    let choice3 = search.select_best_move(root).expect("best move");
+    assert_eq!(choice3.mv, c4, "clear tactical advantage (+0.40 Q) must trigger AB rescue");
+}

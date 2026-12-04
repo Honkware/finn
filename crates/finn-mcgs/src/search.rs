@@ -170,13 +170,23 @@ impl McgsSearch {
             game_history
         };
 
+        let encode_slice = if prior_hist.len() <= 16 {
+            prior_hist
+        } else {
+            let mut start = prior_hist.len().saturating_sub(7);
+            while start > 0 && prior_hist[start].halfmove > 0 {
+                start -= 1;
+            }
+            &prior_hist[start..]
+        };
+
         let mut game_hashes = Vec::with_capacity(prior_hist.len());
         for p in prior_hist {
             game_hashes.push(p.hash);
         }
 
-        let mut history = Vec::with_capacity(prior_hist.len() + 32);
-        history.extend_from_slice(prior_hist);
+        let mut history = Vec::with_capacity(encode_slice.len() + 32);
+        history.extend_from_slice(encode_slice);
         history.push(*root_pos);
 
         let mut path_hashes = Vec::with_capacity(32);
@@ -1164,6 +1174,10 @@ impl McgsSearch {
         }
 
         let min_visits = ((ref_max_visits as f32) * 0.15).ceil().max(1.0) as u32;
+        let lcb_score = |c: &Candidate| -> f32 {
+            let penalty = (0.15 / (c.visits.max(1) as f32).sqrt()).min(0.08);
+            c.q - penalty
+        };
         let mut chosen: Option<&Candidate> = None;
         for cand in &candidates {
             if cand.visits < min_visits {
@@ -1172,8 +1186,10 @@ impl McgsSearch {
             let replace = match chosen {
                 None => true,
                 Some(prev) => {
-                    if (cand.q - prev.q).abs() > 1e-5 {
-                        cand.q > prev.q
+                    let cand_lcb = lcb_score(cand);
+                    let prev_lcb = lcb_score(prev);
+                    if (cand_lcb - prev_lcb).abs() > 1e-5 {
+                        cand_lcb > prev_lcb
                     } else if cand.visits != prev.visits {
                         cand.visits > prev.visits
                     } else {
@@ -1186,14 +1202,16 @@ impl McgsSearch {
             }
         }
 
-        // Allow an AB-verified move with fewer visits to rescue a clamped blunder or clear
-        // tactical deficit (> 0.12 Q, ~42 cp) while letting mature MCGS decide quiet lines.
+        // Allow an AB-verified move with fewer visits to rescue a clamped blunder, an
+        // apples-to-apples verified deficit (> 0.15 Q), or a clear tactical swing (> 0.28 Q)
+        // without letting small NNUE-vs-transformer calibration offsets override GPU consensus.
         if let Some(ab_cand) = best_ab {
             let rescue = match chosen {
                 None => true,
                 Some(prev) => {
                     (prev.clamped_down && ab_cand.q > prev.q + 1e-4)
-                        || ab_cand.q > prev.q + 0.12
+                        || (prev.ab_verified && ab_cand.q > prev.q + 0.15)
+                        || (!prev.ab_verified && ab_cand.q > prev.q + 0.28)
                 }
             };
             if rescue {

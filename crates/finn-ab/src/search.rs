@@ -147,6 +147,10 @@ impl TacticalSearcher {
         self
     }
 
+    pub fn set_thread_idx(&mut self, idx: usize) {
+        self.smp_thread_idx = idx;
+    }
+
     #[inline]
     fn mark_acc_move(&mut self, child_ply: usize, prev: Position, mv: Move, next: Position) {
         self.acc_valid[child_ply] = false;
@@ -271,7 +275,6 @@ impl TacticalSearcher {
         priors: &[(Move, f32)],
     ) -> TacticalProbe {
         let mut board = *pos;
-        self.tt.new_search();
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
         self.static_evals = [EVAL_NONE; MAX_PLY + 4];

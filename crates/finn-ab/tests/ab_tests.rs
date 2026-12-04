@@ -562,3 +562,34 @@ fn game6_rf1_tactic_found_at_depth6() {
     assert!(p6.score_cp > 200, "d6 Rf1 must be clearly winning, got {p6:?}");
 }
 
+#[test]
+fn four_way_tt_cluster_and_non_thrashing_probe() {
+    let tt = Arc::new(TranspositionTable::new(1));
+    let cluster_count = tt.len() / 4;
+    let stride = cluster_count as u64;
+    let base_hash = 0x1234_5678_9ABC_0007u64;
+
+    // 4 distinct keys landing in the exact same cluster must all coexist simultaneously.
+    for i in 0..4u64 {
+        let h = base_hash.wrapping_add(i.wrapping_mul(stride));
+        tt.store(h, Move(10 + i as u16), 100 + i as i32 * 50, 8 + i as u8, finn_ab::ProbeBound::Exact, 40);
+    }
+    for i in 0..4u64 {
+        let h = base_hash.wrapping_add(i.wrapping_mul(stride));
+        let entry = tt.probe(h).expect("all 4 colliding cluster entries must coexist");
+        assert_eq!(entry.score, 100 + i as i16 * 50);
+        assert_eq!(entry.depth, 8 + i as u8);
+    }
+
+    // Running probe_tactical must NOT increment TT generation and invalidate deep entries.
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let mut s = TacticalSearcher::new(weights, Arc::clone(&tt));
+    let stop = AtomicBool::new(false);
+    let pos = Position::startpos();
+    let _ = s.probe_tactical(&pos, 3, 2_000, &stop);
+    // A depth-0 store on the same key must NOT overwrite our depth-11 entry of the same generation.
+    let deep_hash = base_hash.wrapping_add(3u64.wrapping_mul(stride));
+    tt.store(deep_hash, Move(99), -500, 0, finn_ab::ProbeBound::Upper, 0);
+    let kept = tt.probe(deep_hash).expect("deep entry preserved");
+    assert_eq!(kept.depth, 11, "probe_tactical must not advance TT generation and allow depth-0 overwrite");
+}
