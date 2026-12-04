@@ -47,7 +47,7 @@ impl Default for HybridConfig {
             cache_mb: 32,
             max_batch_size: 64,
             policy_temp: 1.0,
-            root_policy_temp_mult: 1.15,
+            root_policy_temp_mult: 1.0,
             tier2_uncertainty_tau: 0.42,
             tier2_entropy_tau: 2.8,
             tier2_target_ratio: 0.12,
@@ -102,9 +102,9 @@ pub fn should_promote_tier2_voi(
     node_flags: u8,
     bound_kind: BoundKind,
     ab_depth: u8,
-    voi: f32,
-    tier2_ratio: f32,
-    ply: usize,
+    _voi: f32,
+    _tier2_ratio: f32,
+    _ply: usize,
 ) -> bool {
     if (node_flags & FLAG_TIER2_DONE) != 0
         || bound_kind.is_proved()
@@ -112,13 +112,7 @@ pub fn should_promote_tier2_voi(
     {
         return false;
     }
-    let target_ratio = config.tier2_target_ratio.clamp(0.0, 1.0);
-    let static_trigger = eval.uncertainty >= config.tier2_uncertainty_tau
-        || eval.policy_entropy >= config.tier2_entropy_tau;
-    if static_trigger && (ply <= 2 || tier2_ratio <= target_ratio * 2.5) {
-        return true;
-    }
-    tier2_ratio < target_ratio && ply <= 6 && voi >= 0.08
+    eval.uncertainty >= config.tier2_uncertainty_tau || eval.policy_entropy >= config.tier2_entropy_tau
 }
 
 /// Inverse-variance Bayesian posterior blend between GPU Q and CPU alpha-beta score.

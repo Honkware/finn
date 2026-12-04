@@ -1160,11 +1160,13 @@ impl HybridEngine {
                     || (mcgs_choice.q - TacticalSearcher::cp_to_wdl_q(final_ab.score_cp)).abs()
                         >= self.config.disagree_tau;
 
+                let mut mcgs_ab_depth = 0u8;
                 let fused_mcgs_q = if !mcgs_choice.child.is_none() {
                     let cn = arena.node(mcgs_choice.child);
                     let cp = cn.ab_eval_cp.load(Ordering::Relaxed);
                     let d = cn.ab_depth.load(Ordering::Acquire);
                     if cp != UNPROBED_CP {
+                        mcgs_ab_depth = d;
                         fuse_gpu_ab_q(
                             mcgs_choice.q,
                             cn.uncertainty().max(0.08),
@@ -1209,13 +1211,12 @@ impl HybridEngine {
                     volatile,
                 );
 
-                let endgame_handoff =
-                    total_pieces <= 10 && final_ab.depth >= 14 && fused_ab_q > fused_mcgs_q + 0.02;
-                let close_tiebreak = final_ab.depth >= 12
-                    && (mcgs_choice.q - ab_edge_q).abs() < 0.06
+                let endgame_handoff = total_pieces <= 8
+                    && final_ab.depth >= 16
+                    && mcgs_ab_depth >= 10
                     && fused_ab_q > fused_mcgs_q + 0.04;
 
-                if endgame_handoff || close_tiebreak {
+                if endgame_handoff {
                     best_move = final_ab.best_move;
                     let tt_pv = self.extract_tt_pv(root_pos, best_move, 24);
                     final_info.pv = if tt_pv.is_empty() {

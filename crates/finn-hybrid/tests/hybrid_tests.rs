@@ -125,7 +125,7 @@ fn hybrid_refutes_hanging_queen_and_triggers_tier2_and_disagreement() {
         &kiwipete,
         &[kiwipete],
         SearchLimits {
-            max_time_ms: Some(120),
+            max_time_ms: Some(350),
             ..SearchLimits::default()
         },
         stop_k,

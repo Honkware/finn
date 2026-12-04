@@ -29,11 +29,11 @@ impl Default for McgsConfig {
         Self {
             c_puct_base: 19_652.0,
             c_puct_init: 1.75,
-            c_puct_init_root: 2.15,
+            c_puct_init_root: 1.75,
             uncertainty_weight: 0.50,
-            child_uncertainty_weight: 0.12,
+            child_uncertainty_weight: 0.0,
             fpu_reduction: 0.33,
-            fpu_reduction_root: 0.25,
+            fpu_reduction_root: 0.33,
             virtual_loss: 1.0,
             minimax_blend_visits: 32,
             mlh_weight: 0.035,
@@ -1301,7 +1301,7 @@ impl McgsSearch {
         let min_visits = ((ref_max_visits as f32) * 0.15).ceil().max(1.0) as u32;
         let lcb_score = |c: &Candidate| -> f32 {
             let se = (c.var_eff / (c.visits.max(1) as f32)).sqrt();
-            let penalty = (1.65 * se).min(0.18);
+            let penalty = (0.85 * se).min(0.08);
             c.q - penalty
         };
         let mut chosen: Option<&Candidate> = None;

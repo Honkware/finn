@@ -449,8 +449,9 @@ def fit_bayesian_polish(
             .item()
         )
 
+    het_uncal = _joint_het_nll(0.0, zero_b, 1.0)
     best_pol_t = _fit_temp_1d(_joint_pol_ce)
-    best_wdl_t = _fit_temp_1d(_joint_wdl_ce_t)
+    best_wdl_t = max(0.85, min(1.15, _fit_temp_1d(_joint_wdl_ce_t)))
 
     scaled_t1_wdl = (best_out["t1_wdl"] / best_wdl_t).detach()
     scaled_t2_wdl = (best_out["t2_wdl"] / best_wdl_t).detach() if has_tier2 else None
@@ -489,6 +490,15 @@ def fit_bayesian_polish(
             best_wdl_bias_t = zero_b
             final_wdl_ce = wdl_ce_no_bias
 
+    het_after_wdl = _joint_het_nll(0.0, best_wdl_bias_t, best_wdl_t)
+    if het_after_wdl > het_uncal + 0.02:
+        best_wdl_t = 1.0
+        best_wdl_bias = [0.0, 0.0, 0.0]
+        best_wdl_bias_t = zero_b
+        final_wdl_ce = w1 * _wdl_ce(best_out["t1_wdl"]) + (
+            w2 * _wdl_ce(best_out["t2_wdl"]) if has_tier2 else 0.0
+        )
+
     p1_cal = F.softmax(best_out["t1_wdl"] / best_wdl_t + best_wdl_bias_t, dim=-1)
     q1_cal = p1_cal[:, 0] - p1_cal[:, 2]
     mle_ratio = w1 * float((torch.exp(-best_out["t1_lv"]) * (q1_cal - q_target).pow(2)).mean().item())
@@ -499,11 +509,11 @@ def fit_bayesian_polish(
             (torch.exp(-best_out["t2_lv"]) * (q2_cal - q_target).pow(2)).mean().item()
         )
     raw_delta_lv = math.log(max(1e-6, mle_ratio))
-    best_delta_lv = max(-2.0, min(2.0, raw_delta_lv))
+    best_delta_lv = max(-0.50, min(0.50, raw_delta_lv))
 
     het_zero = _joint_het_nll(0.0, best_wdl_bias_t, best_wdl_t)
     het_cal = _joint_het_nll(best_delta_lv, best_wdl_bias_t, best_wdl_t)
-    if het_cal > het_zero:
+    if not (het_cal < het_zero - 1e-5 and het_cal <= het_uncal + 1e-5):
         best_delta_lv = 0.0
         het_cal = het_zero
 
@@ -594,6 +604,7 @@ def soup_checkpoints(
     mlh_bias: float = 0.0,
     fit_polish_data: Path | None = None,
     polish_samples: int = 4096,
+    no_head_polish: bool = False,
     seed: int = 42,
     out_ckpt: Path | None = None,
     output_finn: Path | None = None,
@@ -661,12 +672,21 @@ def soup_checkpoints(
             seed=seed,
         )
         norm_w = [float(x) for x in polish_info["weights"]]  # type: ignore[attr-defined]
-        active_pol_t = float(polish_info["policy_temp"])  # type: ignore[arg-type]
-        active_wdl_t = float(polish_info["wdl_temp"])  # type: ignore[arg-type]
-        active_delta_lv = float(polish_info["delta_logvar"])  # type: ignore[arg-type]
-        active_delta_wdl_bias = [float(x) for x in polish_info["delta_wdl_bias"]]  # type: ignore[attr-defined]
-        active_mlh_scale = float(polish_info["mlh_scale"])  # type: ignore[arg-type]
-        active_mlh_bias = float(polish_info["mlh_bias"])  # type: ignore[arg-type]
+        if not no_head_polish:
+            active_pol_t = float(polish_info["policy_temp"])  # type: ignore[arg-type]
+            active_wdl_t = float(polish_info["wdl_temp"])  # type: ignore[arg-type]
+            active_delta_lv = float(polish_info["delta_logvar"])  # type: ignore[arg-type]
+            active_delta_wdl_bias = [float(x) for x in polish_info["delta_wdl_bias"]]  # type: ignore[attr-defined]
+            active_mlh_scale = float(polish_info["mlh_scale"])  # type: ignore[arg-type]
+            active_mlh_bias = float(polish_info["mlh_bias"])  # type: ignore[arg-type]
+
+    if no_head_polish:
+        active_pol_t = 1.0
+        active_wdl_t = 1.0
+        active_delta_lv = 0.0
+        active_delta_wdl_bias = [0.0, 0.0, 0.0]
+        active_mlh_scale = 1.0
+        active_mlh_bias = 0.0
 
     avg_f32 = _blend_state_dicts_f32(states, norm_w, symmetric_stm=symmetric_stm)
     avg_f32 = fold_bayesian_calibration(
@@ -748,6 +768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--symmetric-stm", action="store_true")
     ap.add_argument("--fit-polish-data", type=Path, default=None)
     ap.add_argument("--polish-samples", type=int, default=4096)
+    ap.add_argument("--no-head-polish", action="store_true")
     ap.add_argument("--policy-temp", type=float, default=1.0)
     ap.add_argument("--wdl-temp", type=float, default=1.0)
     ap.add_argument("--delta-logvar", type=float, default=0.0)
@@ -781,6 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mlh_bias=args.mlh_bias,
         fit_polish_data=args.fit_polish_data,
         polish_samples=args.polish_samples,
+        no_head_polish=args.no_head_polish,
         seed=args.seed,
         out_ckpt=args.out_ckpt,
         output_finn=args.output_finn,

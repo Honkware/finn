@@ -135,6 +135,7 @@ fn config_from_options(opts: &UciOptions) -> HybridConfig {
         ..HybridConfig::default()
     };
     cfg.mcgs.c_puct_init = (opts.c_puct_pct as f32 / 100.0).clamp(0.5, 4.0);
+    cfg.mcgs.c_puct_init_root = cfg.mcgs.c_puct_init;
     cfg
 }
 

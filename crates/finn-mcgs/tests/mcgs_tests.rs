@@ -845,7 +845,13 @@ fn child_uncertainty_guides_exploration_and_ab_depth_damps_it() {
     let e4 = Move::from_uci(&start, "e2e4").unwrap();
     let d4 = Move::from_uci(&start, "d2d4").unwrap();
 
-    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let search = McgsSearch::with_mb(
+        16,
+        McgsConfig {
+            child_uncertainty_weight: 0.12,
+            ..McgsConfig::default()
+        },
+    );
     let root = search.get_or_create_root(&start).unwrap();
     search.apply_eval(root, [0.3, 0.4, 0.3], 0.25, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
     let root_node = search.arena().node(root);
