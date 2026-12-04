@@ -68,7 +68,9 @@ pub struct TacticalSearcher {
     cont_hist4: Box<[i16]>,
     pawn_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
+    minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
+    cont_corr2: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
@@ -98,10 +100,18 @@ impl TacticalSearcher {
                 .into_boxed_slice()
                 .try_into()
                 .expect("non_pawn_corr side count");
+        let minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
+            .into_boxed_slice()
+            .try_into()
+            .expect("minor_corr side count");
         let cont_corr: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
             .into_boxed_slice()
             .try_into()
             .expect("cont_corr piece count");
+        let cont_corr2: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
+            .into_boxed_slice()
+            .try_into()
+            .expect("cont_corr2 piece count");
         let capture_hist: Box<[[[i16; 6]; 64]; 12]> = vec![[[0i16; 6]; 64]; 12]
             .into_boxed_slice()
             .try_into()
@@ -128,7 +138,9 @@ impl TacticalSearcher {
             cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             pawn_corr,
             non_pawn_corr,
+            minor_corr,
             cont_corr,
+            cont_corr2,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
@@ -756,6 +768,38 @@ impl TacticalSearcher {
     }
 
     #[inline]
+    fn corrected_static_eval(&self, pos: &Position, ply: usize, raw_eval: i32) -> i32 {
+        let side_i = pos.side.index();
+        let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+        let np_w_idx = non_pawn_corr_idx(pos, Color::White);
+        let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
+        let minor_idx = minor_corr_idx(pos);
+        let prev_pc1 = self.move_piece12[ply];
+        let cont_c1 = if prev_pc1 < 12 {
+            (self.cont_corr[prev_pc1 as usize][self.move_to[ply] as usize] as i32) / 384
+        } else {
+            0
+        };
+        let cont_c2 = if ply >= 2 {
+            let prev_pc2 = self.move_piece12[ply - 1];
+            if prev_pc2 < 12 {
+                (self.cont_corr2[prev_pc2 as usize][self.move_to[ply - 1] as usize] as i32) / 448
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256
+            + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
+            + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
+            + (self.minor_corr[side_i][minor_idx] as i32) / 320
+            + cont_c1
+            + cont_c2;
+        (raw_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+    }
+
+    #[inline]
     fn is_repetition(&self, hash: u64, ply: usize) -> bool {
         let floor = self.path_floor[ply];
         let mut i = ply;
@@ -916,6 +960,7 @@ impl TacticalSearcher {
         let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
         let np_w_idx = non_pawn_corr_idx(pos, Color::White);
         let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
+        let minor_idx = minor_corr_idx(pos);
         let raw_static_eval = if in_check {
             EVAL_NONE
         } else if let Some(entry) = tt_hit
@@ -928,17 +973,7 @@ impl TacticalSearcher {
         let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
-            let prev_pc_here = self.move_piece12[ply];
-            let cont_c = if prev_pc_here < 12 {
-                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
-            } else {
-                0
-            };
-            let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256
-                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
-                + cont_c;
-            (raw_static_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+            self.corrected_static_eval(pos, ply, raw_static_eval)
         };
         self.static_evals[ply] = corrected_eval;
 
@@ -1523,6 +1558,12 @@ impl TacticalSearcher {
                         }
                         if ply == 0 {
                             qr -= 1;
+                            if !self.root_priors.is_empty()
+                                && moves_searched >= 6
+                                && self.root_prior(mv) < 0.01
+                            {
+                                qr += 1;
+                            }
                         } else if !improving && ply >= 2 {
                             qr += 1;
                         }
@@ -1539,6 +1580,13 @@ impl TacticalSearcher {
                         let mut cr = base_r / 2;
                         if is_pv {
                             cr -= 1;
+                        }
+                        if ply == 0
+                            && !self.root_priors.is_empty()
+                            && moves_searched >= 6
+                            && self.root_prior(mv) < 0.01
+                        {
+                            cr += 1;
                         }
                         if cut_node {
                             cr += 1;
@@ -1746,12 +1794,21 @@ impl TacticalSearcher {
                 let np_weight = (weight * 3 / 4).max(1);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
+                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], residual, np_weight);
                 if prev_pc12 < 12 {
                     let c_weight = (weight / 2).max(1);
                     update_corr_entry(
                         &mut self.cont_corr[prev_pc12 as usize][prev_to],
                         residual,
                         c_weight,
+                    );
+                }
+                if prev2_pc12 < 12 {
+                    let c2_weight = (weight / 3).max(1);
+                    update_corr_entry(
+                        &mut self.cont_corr2[prev2_pc12 as usize][prev2_to],
+                        residual,
+                        c2_weight,
                     );
                 }
             }
@@ -1823,15 +1880,17 @@ impl TacticalSearcher {
             };
         }
 
+        let mut raw_stand_pat = EVAL_NONE;
         let mut stand_pat = -MATE_SCORE + ply as i32;
         if !in_check {
-            stand_pat = if let Some(entry) = tt_hit
+            raw_stand_pat = if let Some(entry) = tt_hit
                 && entry.static_eval != TT_EVAL_NONE
             {
                 entry.static_eval as i32
             } else {
                 self.evaluate_ply(pos, ply)
             };
+            stand_pat = self.corrected_static_eval(pos, ply, raw_stand_pat);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -1855,11 +1914,28 @@ impl TacticalSearcher {
 
         let len = list.len();
         let mut scores = [0i32; 256];
+        let side_i = pos.side.index();
         for (i, &mv) in list.as_slice().iter().enumerate() {
             scores[i] = if mv == tt_move {
                 2_000_000
             } else {
-                score_tactical_move(pos, mv)
+                let mut s = score_tactical_move(pos, mv);
+                if mv.is_capture() {
+                    let mover_p6 = pos
+                        .piece_on(mv.from())
+                        .map(|(_, p)| p.index())
+                        .unwrap_or(Piece::Pawn.index());
+                    let cur_pc12 = side_i * 6 + mover_p6;
+                    let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                        Piece::Pawn.index()
+                    } else {
+                        pos.piece_on(mv.to())
+                            .map(|(_, p)| p.index())
+                            .unwrap_or(Piece::Pawn.index())
+                    };
+                    s += (self.capture_hist[cur_pc12][mv.to().index()][victim_p6] as i32) / 16;
+                }
+                s
             };
         }
 
@@ -1888,6 +1964,11 @@ impl TacticalSearcher {
                 }
             }
 
+            let moved_p6 = pos
+                .piece_on(mv.from())
+                .map(|(_, p)| p.index())
+                .unwrap_or(Piece::Pawn.index());
+            let cur_pc12 = (side_i * 6 + moved_p6) as u8;
             let undo = pos.make_move(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
@@ -1896,6 +1977,8 @@ impl TacticalSearcher {
             } else {
                 self.path_floor[ply]
             };
+            self.move_piece12[ply + 1] = cur_pc12;
+            self.move_to[ply + 1] = mv.to().index() as u8;
 
             let score = -self.qsearch(pos, ply + 1, qs_ply + 1, -beta, -alpha, stop);
             pos.unmake_move(mv, undo);
@@ -1927,7 +2010,7 @@ impl TacticalSearcher {
             } else {
                 ProbeBound::Upper
             };
-            let eval_to_store = if in_check { EVAL_NONE } else { stand_pat };
+            let eval_to_store = if in_check { EVAL_NONE } else { raw_stand_pat };
             self.tt.store(
                 pos.hash,
                 best_move,
@@ -2465,6 +2548,25 @@ fn non_pawn_corr_idx(pos: &Position, color: Color) -> usize {
         ^ r.wrapping_mul(0x94D0_49BB_1331_11EB)
         ^ q.wrapping_mul(0xD6E8_FEB8_6659_FD93)
         ^ k.wrapping_mul(0xA5A3_564E_27F8_862D);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
+}
+
+#[inline]
+fn minor_corr_idx(pos: &Position) -> usize {
+    let wn = pos.color_bb[0] & pos.piece_bb[Piece::Knight.index()];
+    let wb = pos.color_bb[0] & pos.piece_bb[Piece::Bishop.index()];
+    let wk = pos.color_bb[0] & pos.piece_bb[Piece::King.index()];
+    let bn = pos.color_bb[1] & pos.piece_bb[Piece::Knight.index()];
+    let bb = pos.color_bb[1] & pos.piece_bb[Piece::Bishop.index()];
+    let bk = pos.color_bb[1] & pos.piece_bb[Piece::King.index()];
+    let mut h = wn.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ wb.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ wk.wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ bn.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ bb.wrapping_mul(0xA5A3_564E_27F8_862D)
+        ^ bk.wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
