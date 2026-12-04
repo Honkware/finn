@@ -22,8 +22,8 @@ use finn_mcgs::{
 
 use crate::cache::{CACHE_TOP_K, NeuralCache};
 use crate::trigger::{
-    HybridConfig, clamp_bounds_from_probe, clamp_cp_i16, evaluate_triggers, mate_plies_to_moves,
-    q_to_cp, wdl_to_permille,
+    HybridConfig, SearchMode, clamp_bounds_from_probe, clamp_cp_i16, evaluate_triggers,
+    mate_plies_to_moves, q_to_cp, wdl_to_permille,
 };
 
 const AB_QUEUE_CAPACITY: usize = 256;
@@ -508,6 +508,18 @@ impl HybridEngine {
 
         self.tt.new_search();
 
+        if self.config.search_mode == SearchMode::AbOnly {
+            return self.search_ab_only(
+                root_pos,
+                &root_history,
+                root_moves.as_slice(),
+                limits,
+                stop,
+                start,
+                on_info,
+            );
+        }
+
         let num_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let max_batch = self.config.max_batch_size.clamp(1, 512);
         let tier2_queues: Vec<Tier2Queue> = (0..num_gpus)
@@ -918,6 +930,226 @@ impl HybridEngine {
             ponder_move,
             info: final_info,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_ab_only<F>(
+        &self,
+        root_pos: &Position,
+        root_history: &[Position],
+        root_moves: &[Move],
+        limits: SearchLimits,
+        stop: Arc<AtomicBool>,
+        start: Instant,
+        mut on_info: F,
+    ) -> SearchResult
+    where
+        F: FnMut(&SearchInfo),
+    {
+        #[derive(Clone, Copy)]
+        struct AbOnlyBest {
+            best_move: Move,
+            score_cp: i32,
+            depth: u8,
+            is_mate: bool,
+            mate_plies: i16,
+        }
+
+        let threads = self.config.cpu_threads.clamp(1, 64);
+        let max_depth = limits.max_depth.unwrap_or(64).clamp(1, 64) as u8;
+        let rev_hashes = reversible_history_hashes(root_history);
+        let local_stop = AtomicBool::new(false);
+        let total_nodes = AtomicU64::new(0);
+        let best_state = Mutex::new(AbOnlyBest {
+            best_move: root_moves[0],
+            score_cp: 0,
+            depth: 0,
+            is_mate: false,
+            mate_plies: 0,
+        });
+
+        let build_info = |st: AbOnlyBest, nodes: u64| -> SearchInfo {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let pv = self.extract_tt_pv(root_pos, st.best_move, 24);
+            let q = TacticalSearcher::cp_to_wdl_q(st.score_cp);
+            let (mate_moves, wdl_permille) = if st.is_mate {
+                let is_win = st.score_cp > 0;
+                let m = mate_plies_to_moves(st.mate_plies, is_win);
+                let wdl = if is_win { [1000, 0, 0] } else { [0, 0, 1000] };
+                (Some(m), wdl)
+            } else {
+                let w = ((1.0 + q) * 0.5).clamp(0.0, 1.0);
+                let l = ((1.0 - q) * 0.5).clamp(0.0, 1.0);
+                let d = (1.0 - (w - l).abs()).clamp(0.0, 1.0) * 0.5;
+                let s = (w + d + l).max(1e-6);
+                (None, wdl_to_permille([w / s, d / s, l / s]))
+            };
+            let d = (st.depth as u32).max(1);
+            let sel = d.max(pv.len() as u32);
+            let nps = nodes.saturating_mul(1000) / elapsed_ms.max(1);
+            SearchInfo {
+                depth: d,
+                seldepth: sel,
+                score_cp: st.score_cp,
+                mate_moves,
+                wdl_permille,
+                nodes,
+                nps,
+                pv,
+                stats: SearchStats {
+                    nodes,
+                    seldepth: sel,
+                    elapsed_ms,
+                    ..SearchStats::default()
+                },
+            }
+        };
+
+        thread::scope(|scope| {
+            for tid in 0..threads {
+                let nnue = Arc::clone(&self.nnue);
+                let tt = Arc::clone(&self.tt);
+                let tb = Arc::clone(&self.tb);
+                let ab_pool = &self.ab_pool;
+                let hashes_ref = &rev_hashes;
+                let best_ref = &best_state;
+                let nodes_ref = &total_nodes;
+                let local_stop_ref = &local_stop;
+                let ext_stop = Arc::clone(&stop);
+
+                scope.spawn(move || {
+                    let mut searcher = acquire_searcher(ab_pool, &nnue, &tt, &tb, tid);
+                    let mut prev_nodes = 0u64;
+                    let worker_stop = AtomicBool::new(false);
+                    let start_d = 1u8.saturating_add((tid as u8) & 1).min(max_depth);
+
+                    let _ = searcher.iterative_deepen_root(
+                        root_pos,
+                        hashes_ref,
+                        start_d,
+                        max_depth,
+                        local_stop_ref,
+                        &[],
+                        |probe| {
+                            let delta = probe.nodes.saturating_sub(prev_nodes);
+                            prev_nodes = probe.nodes;
+                            let cur_total =
+                                nodes_ref.fetch_add(delta, Ordering::Relaxed) + delta;
+                            if probe.best_move != Move::NONE {
+                                let mut guard = best_ref
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if probe.depth > guard.depth
+                                    || (probe.depth == guard.depth && tid == 0)
+                                    || (probe.is_mate && !guard.is_mate)
+                                {
+                                    *guard = AbOnlyBest {
+                                        best_move: probe.best_move,
+                                        score_cp: probe.score_cp,
+                                        depth: probe.depth,
+                                        is_mate: probe.is_mate,
+                                        mate_plies: probe.mate_plies,
+                                    };
+                                }
+                            }
+                            if ext_stop.load(Ordering::Relaxed)
+                                || limits.max_nodes.is_some_and(|n| cur_total >= n)
+                                || (probe.is_mate
+                                    && probe.depth >= 2
+                                    && (probe.mate_plies.unsigned_abs() as u8) <= probe.depth)
+                            {
+                                worker_stop.store(true, Ordering::Release);
+                                local_stop_ref.store(true, Ordering::Release);
+                            }
+                        },
+                    );
+                    if tid == 0 && !worker_stop.load(Ordering::Relaxed) {
+                        local_stop_ref.store(true, Ordering::Release);
+                    }
+                    release_searcher(ab_pool, searcher);
+                });
+            }
+
+            let mut last_depth = 0u8;
+            let mut last_info_at = Instant::now();
+            let target_ms = limits.soft_time_ms.or(limits.max_time_ms);
+            loop {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let cur_nodes = total_nodes.load(Ordering::Relaxed);
+                let snap = *best_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                if snap.depth > last_depth
+                    || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
+                {
+                    last_depth = snap.depth;
+                    let info = build_info(snap, cur_nodes.max(1));
+                    on_info(&info);
+                    last_info_at = Instant::now();
+                }
+
+                let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
+                let local_hit = local_stop.load(Ordering::Acquire);
+                let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
+                let soft_hit = target_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+                let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
+                let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
+
+                if ext_hit || local_hit || hard_hit || soft_hit || nodes_hit || depth_hit {
+                    local_stop.store(true, Ordering::Release);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(COORDINATOR_POLL_MS));
+            }
+        });
+
+        let final_snap = *best_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let final_nodes = total_nodes.load(Ordering::Relaxed).max(1);
+        let final_info = build_info(final_snap, final_nodes);
+        on_info(&final_info);
+        let best_move = if final_snap.best_move != Move::NONE {
+            final_snap.best_move
+        } else {
+            root_moves[0]
+        };
+        let ponder_move = final_info.pv.get(1).copied();
+        SearchResult {
+            best_move,
+            ponder_move,
+            info: final_info,
+        }
+    }
+
+    fn extract_tt_pv(&self, root_pos: &Position, first_move: Move, max_len: usize) -> Vec<Move> {
+        let mut pv = Vec::with_capacity(max_len);
+        if first_move == Move::NONE || !root_pos.is_legal_move(first_move) {
+            return pv;
+        }
+        let mut pos = *root_pos;
+        let mut seen = Vec::with_capacity(max_len);
+        seen.push(pos.hash);
+        pos.make_move(first_move);
+        pv.push(first_move);
+
+        while pv.len() < max_len {
+            if seen.contains(&pos.hash) {
+                break;
+            }
+            seen.push(pos.hash);
+            let Some(entry) = self.tt.probe(pos.hash) else {
+                break;
+            };
+            let mv = entry.best_move;
+            if mv == Move::NONE || !pos.is_legal_move(mv) {
+                break;
+            }
+            pos.make_move(mv);
+            pv.push(mv);
+        }
+        pv
     }
 
     #[allow(clippy::too_many_arguments)]

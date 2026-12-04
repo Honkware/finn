@@ -4,8 +4,16 @@ use finn_ab::{ProbeBound, TacticalProbe, TacticalSearcher};
 use finn_gpu::EvalOut;
 use finn_mcgs::{BP_SCALE, FLAG_CPU_PROBED, FLAG_TIER2_DONE, McgsConfig};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    AbOnly,
+}
+
 #[derive(Clone, Debug)]
 pub struct HybridConfig {
+    pub search_mode: SearchMode,
     pub cpu_threads: usize,
     pub gpu_threads: usize,
     pub num_gpus: usize,
@@ -27,6 +35,7 @@ pub struct HybridConfig {
 impl Default for HybridConfig {
     fn default() -> Self {
         Self {
+            search_mode: SearchMode::Hybrid,
             cpu_threads: 2,
             gpu_threads: 2,
             num_gpus: 1,

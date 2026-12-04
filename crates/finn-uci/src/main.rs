@@ -9,11 +9,12 @@ use std::thread::{self, JoinHandle};
 use finn_ab::{NnueWeights, load_nnue_file};
 use finn_core::{Color, Move, Position, SyzygyTablebase};
 use finn_gpu::{EvalBackend, load_finn_weights};
-use finn_hybrid::{HybridConfig, HybridEngine, SearchInfo, SearchLimits};
+use finn_hybrid::{HybridConfig, HybridEngine, SearchInfo, SearchLimits, SearchMode};
 
 use crate::time::{GoClock, allocate_time};
 
 struct UciOptions {
+    search_mode: SearchMode,
     cpu_threads: usize,
     gpu_threads: usize,
     gpu_ids: Vec<usize>,
@@ -34,6 +35,7 @@ struct UciOptions {
 impl Default for UciOptions {
     fn default() -> Self {
         Self {
+            search_mode: SearchMode::Hybrid,
             cpu_threads: 2,
             gpu_threads: 2,
             gpu_ids: vec![0],
@@ -119,6 +121,7 @@ fn build_default_engine(opts: &UciOptions) -> HybridEngine {
 fn config_from_options(opts: &UciOptions) -> HybridConfig {
     let num_gpus = opts.gpu_ids.len().clamp(1, 8);
     let mut cfg = HybridConfig {
+        search_mode: opts.search_mode,
         cpu_threads: opts.cpu_threads.max(1),
         gpu_threads: opts.gpu_threads.max(1),
         num_gpus,
@@ -137,7 +140,10 @@ fn config_from_options(opts: &UciOptions) -> HybridConfig {
 
 fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
     let cfg = config_from_options(opts);
-    let backend = if !opts.weights_file.is_empty() && opts.weights_file != "<empty>" {
+    let backend = if opts.search_mode == SearchMode::Hybrid
+        && !opts.weights_file.is_empty()
+        && opts.weights_file != "<empty>"
+    {
         let weights = load_finn_weights(Path::new(&opts.weights_file))?;
         #[cfg(feature = "cuda")]
         {
@@ -209,6 +215,7 @@ fn format_info(info: &SearchInfo) -> String {
 fn handle_uci() {
     emit_line("id name Finn 0.1.0");
     emit_line("id author Honkware");
+    emit_line("option name SearchMode type combo default Hybrid var Hybrid var AbOnly");
     emit_line("option name Threads type spin default 2 min 1 max 512");
     emit_line("option name GpuThreads type spin default 2 min 1 max 64");
     emit_line("option name GPUs type string default 0");
@@ -246,6 +253,19 @@ fn handle_setoption(state: &mut UciState, line: &str) {
     };
 
     match name.to_ascii_lowercase().as_str() {
+        "searchmode" => {
+            let parsed = if value.eq_ignore_ascii_case("abonly") {
+                Some(SearchMode::AbOnly)
+            } else if value.eq_ignore_ascii_case("hybrid") {
+                Some(SearchMode::Hybrid)
+            } else {
+                None
+            };
+            if let Some(mode) = parsed {
+                state.opts.search_mode = mode;
+                state.dirty_engine = true;
+            }
+        }
         "threads" => {
             if let Ok(v) = value.parse::<usize>() {
                 state.opts.cpu_threads = v.clamp(1, 512);

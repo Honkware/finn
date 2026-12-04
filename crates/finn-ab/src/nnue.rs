@@ -5,7 +5,7 @@ use std::path::Path;
 use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
 
 pub const L1_SIZE: usize = 512;
-pub const L1_MAX: usize = 1536;
+pub const L1_MAX: usize = 2048;
 pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
 pub const KING_BUCKETS: usize = 8;
 pub const THREAT_SQ_BUCKETS: usize = 8;
