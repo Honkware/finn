@@ -154,8 +154,15 @@ static_assert(sizeof(FinnEvalOut) == 32, "FinnEvalOut ABI must match Rust EvalOu
 
 #if defined(__cplusplus) && defined(__CUDACC__)
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 11080)
+#include <cuda_fp8.h>
+#define FINN_HAS_CUDA_FP8 1
+#else
+#define FINN_HAS_CUDA_FP8 0
+#endif
 
 struct FinnLayerWeights {
     const __half* ln1_gamma;
@@ -168,6 +175,18 @@ struct FinnLayerWeights {
     const __half* ffn_gate;
     const __half* ffn_up;
     const __half* ffn_down;
+    const uint8_t* qkv_w_fp8;
+    const uint8_t* out_w_fp8;
+    const uint8_t* ffn_gu_w_fp8;
+    const uint8_t* ffn_dn_w_fp8;
+    const float* qkv_scale_fp8;
+    const float* out_scale_fp8;
+    const float* ffn_gu_scale_fp8;
+    const float* ffn_dn_scale_fp8;
+    cublasLtMatmulDesc_t qkv_desc;
+    cublasLtMatmulDesc_t out_desc;
+    cublasLtMatmulDesc_t ffn_gu_desc;
+    cublasLtMatmulDesc_t ffn_dn_desc;
 };
 
 struct FinnDeviceWeights {
@@ -184,6 +203,22 @@ struct FinnDeviceWeights {
     FinnLayerWeights prelude[FINN_MAX_PRELUDE];
     FinnLayerWeights loop_layers[FINN_MAX_LOOP];
     FinnLayerWeights coda[FINN_MAX_CODA];
+};
+
+struct FinnFp8GemmPlan {
+    cublasLtMatrixLayout_t a_desc;
+    cublasLtMatrixLayout_t b_desc;
+    cublasLtMatrixLayout_t c_desc;
+    cublasLtMatrixLayout_t d_desc;
+    cublasLtMatmulAlgo_t algo;
+    bool valid;
+};
+
+struct FinnFp8BucketPlans {
+    FinnFp8GemmPlan qkv;
+    FinnFp8GemmPlan out;
+    FinnFp8GemmPlan ffn_gu;
+    FinnFp8GemmPlan ffn_dn;
 };
 
 struct FinnGpuArena {
@@ -206,14 +241,31 @@ struct FinnGpuArena {
     float* d_policy;
     cublasHandle_t cublas;
     cublasHandle_t aux_cublas;
+    cublasLtHandle_t lt_handle;
+    void* d_lt_ws;
+    size_t lt_ws_bytes;
+    uint8_t* d_fp8_act;
+    float* d_act_amax;
+    float* d_act_scale;
+    const FinnFp8BucketPlans* fp8_buckets;
     cudaStream_t aux_stream;
     cudaEvent_t ev_fork;
     cudaEvent_t ev_join;
     uint32_t ring_slots;
     bool use_fp16_acc;
+    bool use_fp8;
 };
 
 cudaError_t finn_init_policy_table();
+
+void finn_quantize_fp16_to_fp8_e4m3(
+    const __half* src,
+    uint8_t* dst_fp8,
+    float* d_amax,
+    float* d_scale,
+    int num_elems,
+    cudaStream_t stream
+);
 
 cublasStatus_t finn_launch_smolgen_bias(
     cublasHandle_t cublas,
@@ -250,6 +302,7 @@ void finn_run_tier1_pipeline(
     const FinnDeviceWeights& w,
     const FinnGpuArena& arena,
     int batch,
+    int bucket_idx,
     cudaStream_t stream
 );
 
@@ -258,6 +311,7 @@ void finn_run_tier2_pipeline(
     const FinnDeviceWeights& w,
     const FinnGpuArena& arena,
     int batch,
+    int bucket_idx,
     cudaStream_t stream
 );
 #endif

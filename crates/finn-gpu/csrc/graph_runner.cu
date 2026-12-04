@@ -27,6 +27,30 @@ bool should_use_fp16_acc(int dev_id) {
     return false;
 }
 
+bool should_use_fp8(int dev_id, const FinnCudaConfig& cfg) {
+#if !FINN_HAS_CUDA_FP8
+    (void)dev_id;
+    (void)cfg;
+    return false;
+#else
+    const char* env = std::getenv("FINN_CUDA_FP8");
+    if (!env || std::atoi(env) == 0) {
+        return false;
+    }
+    if ((cfg.d_model % 16) != 0 || (cfg.d_ff % 16) != 0) {
+        return false;
+    }
+    int major = 0;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess) {
+        const int cc = major * 10 + minor;
+        return cc >= 89;
+    }
+    return false;
+#endif
+}
+
 struct GpuContext {
     int device_id = 0;
     cudaStream_t stream = nullptr;
@@ -38,9 +62,12 @@ struct GpuContext {
     std::atomic<uint32_t> slot_cursor{0};
 
     __half* d_weight_slab = nullptr;
+    uint8_t* d_fp8_weight_slab = nullptr;
+    float* d_fp8_weight_scales = nullptr;
     void* d_cublas_ws = nullptr;
     void* d_aux_cublas_ws = nullptr;
     FinnDeviceWeights weights{};
+    FinnFp8BucketPlans fp8_buckets[FINN_NUM_BUCKETS] = {};
     FinnGpuArena arena{};
 
     cudaGraphExec_t tier1_graphs[FINN_NUM_BUCKETS] = {};
@@ -153,7 +180,310 @@ void bind_weight_views(const FinnCudaConfig& cfg, __half* base, FinnDeviceWeight
     }
 }
 
-void destroy_gpu_context(GpuContext& ctx) {
+void destroy_fp8_plan(FinnFp8GemmPlan& p) {
+    if (p.a_desc) cublasLtMatrixLayoutDestroy(p.a_desc);
+    if (p.b_desc) cublasLtMatrixLayoutDestroy(p.b_desc);
+    if (p.c_desc) cublasLtMatrixLayoutDestroy(p.c_desc);
+    if (p.d_desc) cublasLtMatrixLayoutDestroy(p.d_desc);
+    p.a_desc = nullptr;
+    p.b_desc = nullptr;
+    p.c_desc = nullptr;
+    p.d_desc = nullptr;
+    p.valid = false;
+}
+
+void destroy_fp8_layer(FinnLayerWeights& layer) {
+    if (layer.qkv_desc) cublasLtMatmulDescDestroy(layer.qkv_desc);
+    if (layer.out_desc) cublasLtMatmulDescDestroy(layer.out_desc);
+    if (layer.ffn_gu_desc) cublasLtMatmulDescDestroy(layer.ffn_gu_desc);
+    if (layer.ffn_dn_desc) cublasLtMatmulDescDestroy(layer.ffn_dn_desc);
+    layer.qkv_desc = nullptr;
+    layer.out_desc = nullptr;
+    layer.ffn_gu_desc = nullptr;
+    layer.ffn_dn_desc = nullptr;
+    layer.qkv_w_fp8 = nullptr;
+    layer.out_w_fp8 = nullptr;
+    layer.ffn_gu_w_fp8 = nullptr;
+    layer.ffn_dn_w_fp8 = nullptr;
+    layer.qkv_scale_fp8 = nullptr;
+    layer.out_scale_fp8 = nullptr;
+    layer.ffn_gu_scale_fp8 = nullptr;
+    layer.ffn_dn_scale_fp8 = nullptr;
+}
+
+void destroy_fp8_resources(const FinnCudaConfig& cfg, GpuContext& ctx) {
+    for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
+        destroy_fp8_plan(ctx.fp8_buckets[i].qkv);
+        destroy_fp8_plan(ctx.fp8_buckets[i].out);
+        destroy_fp8_plan(ctx.fp8_buckets[i].ffn_gu);
+        destroy_fp8_plan(ctx.fp8_buckets[i].ffn_dn);
+    }
+    for (uint32_t i = 0; i < cfg.n_prelude && i < FINN_MAX_PRELUDE; ++i) {
+        destroy_fp8_layer(ctx.weights.prelude[i]);
+    }
+    for (uint32_t i = 0; i < cfg.n_loop_layers && i < FINN_MAX_LOOP; ++i) {
+        destroy_fp8_layer(ctx.weights.loop_layers[i]);
+    }
+    for (uint32_t i = 0; i < cfg.n_coda && i < FINN_MAX_CODA; ++i) {
+        destroy_fp8_layer(ctx.weights.coda[i]);
+    }
+    if (ctx.arena.d_fp8_act) {
+        cudaFree(ctx.arena.d_fp8_act);
+        ctx.arena.d_fp8_act = nullptr;
+    }
+    if (ctx.arena.d_act_amax) {
+        cudaFree(ctx.arena.d_act_amax);
+        ctx.arena.d_act_amax = nullptr;
+    }
+    if (ctx.arena.d_act_scale) {
+        cudaFree(ctx.arena.d_act_scale);
+        ctx.arena.d_act_scale = nullptr;
+    }
+    if (ctx.d_fp8_weight_slab) {
+        cudaFree(ctx.d_fp8_weight_slab);
+        ctx.d_fp8_weight_slab = nullptr;
+    }
+    if (ctx.d_fp8_weight_scales) {
+        cudaFree(ctx.d_fp8_weight_scales);
+        ctx.d_fp8_weight_scales = nullptr;
+    }
+    if (ctx.arena.lt_handle) {
+        cublasLtDestroy(ctx.arena.lt_handle);
+        ctx.arena.lt_handle = nullptr;
+    }
+    ctx.arena.d_lt_ws = nullptr;
+    ctx.arena.lt_ws_bytes = 0;
+    ctx.arena.fp8_buckets = nullptr;
+    ctx.arena.use_fp8 = false;
+}
+
+#if FINN_HAS_CUDA_FP8
+bool create_fp8_layer_desc(
+    cublasLtMatmulDesc_t* out_desc,
+    const float* a_scale,
+    const float* b_scale
+) {
+    if (cublasLtMatmulDescCreate(out_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+        CUBLAS_STATUS_SUCCESS) {
+        *out_desc = nullptr;
+        return false;
+    }
+    cublasOperation_t op_t = CUBLAS_OP_T;
+    cublasOperation_t op_n = CUBLAS_OP_N;
+    if (cublasLtMatmulDescSetAttribute(
+            *out_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(
+            *out_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(
+            *out_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_scale, sizeof(a_scale)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(
+            *out_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_scale, sizeof(b_scale)) !=
+            CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulDescDestroy(*out_desc);
+        *out_desc = nullptr;
+        return false;
+    }
+    int8_t fast_accum = 1;
+    (void)cublasLtMatmulDescSetAttribute(
+        *out_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)
+    );
+    return true;
+}
+
+bool init_fp8_plan(
+    cublasLtHandle_t lt_handle,
+    cublasLtMatmulDesc_t sample_desc,
+    size_t ws_bytes,
+    int tokens,
+    int in_dim,
+    int out_dim,
+    FinnFp8GemmPlan* plan
+) {
+    destroy_fp8_plan(*plan);
+    if (cublasLtMatrixLayoutCreate(&plan->a_desc, CUDA_R_8F_E4M3, in_dim, out_dim, in_dim) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&plan->b_desc, CUDA_R_8F_E4M3, in_dim, tokens, in_dim) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&plan->c_desc, CUDA_R_16F, out_dim, tokens, out_dim) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&plan->d_desc, CUDA_R_16F, out_dim, tokens, out_dim) !=
+            CUBLAS_STATUS_SUCCESS) {
+        destroy_fp8_plan(*plan);
+        return false;
+    }
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        destroy_fp8_plan(*plan);
+        return false;
+    }
+    const uint64_t max_ws = static_cast<uint64_t>(ws_bytes);
+    cublasLtMatmulHeuristicResult_t heuristic{};
+    int returned = 0;
+    const cublasStatus_t st =
+        (cublasLtMatmulPreferenceSetAttribute(
+             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)) ==
+         CUBLAS_STATUS_SUCCESS)
+            ? cublasLtMatmulAlgoGetHeuristic(
+                  lt_handle,
+                  sample_desc,
+                  plan->a_desc,
+                  plan->b_desc,
+                  plan->c_desc,
+                  plan->d_desc,
+                  pref,
+                  1,
+                  &heuristic,
+                  &returned
+              )
+            : CUBLAS_STATUS_NOT_SUPPORTED;
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+        destroy_fp8_plan(*plan);
+        return false;
+    }
+    plan->algo = heuristic.algo;
+    plan->valid = true;
+    return true;
+}
+
+bool init_fp8_resources(const FinnCudaConfig& cfg, GpuContext& ctx, size_t ws_bytes) {
+    const size_t d = cfg.d_model;
+    const size_t ff = cfg.d_ff;
+    const size_t total_layers =
+        static_cast<size_t>(cfg.n_prelude) +
+        static_cast<size_t>(cfg.n_loop_layers) +
+        static_cast<size_t>(cfg.n_coda);
+    if (total_layers == 0 || d == 0 || ff == 0) {
+        return false;
+    }
+
+    const size_t layer_fp8_bytes = (4 * d * d) + (3 * d * ff);
+    const size_t total_fp8_bytes = total_layers * layer_fp8_bytes;
+    const size_t total_scales = total_layers * 4;
+    const size_t max_tokens = static_cast<size_t>(kMaxBatch) * FINN_BOARD_SQUARES;
+    const size_t max_in = d > ff ? d : ff;
+
+    if (cudaMalloc(&ctx.d_fp8_weight_slab, total_fp8_bytes) != cudaSuccess ||
+        cudaMalloc(&ctx.d_fp8_weight_scales, total_scales * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&ctx.arena.d_fp8_act, max_tokens * max_in) != cudaSuccess ||
+        cudaMalloc(&ctx.arena.d_act_amax, sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&ctx.arena.d_act_scale, sizeof(float)) != cudaSuccess ||
+        cudaMemsetAsync(ctx.arena.d_act_amax, 0, sizeof(float), ctx.stream) != cudaSuccess ||
+        cublasLtCreate(&ctx.arena.lt_handle) != CUBLAS_STATUS_SUCCESS) {
+        destroy_fp8_resources(cfg, ctx);
+        return false;
+    }
+    ctx.arena.d_lt_ws = ctx.d_cublas_ws;
+    ctx.arena.lt_ws_bytes = ws_bytes;
+    ctx.arena.fp8_buckets = ctx.fp8_buckets;
+
+    uint8_t* w_ptr = ctx.d_fp8_weight_slab;
+    float* s_ptr = ctx.d_fp8_weight_scales;
+    auto quantize_layer = [&](FinnLayerWeights& layer) -> bool {
+        auto take_w = [&](size_t n) -> uint8_t* {
+            uint8_t* p = w_ptr;
+            w_ptr += n;
+            return p;
+        };
+        auto take_s = [&]() -> float* {
+            float* s = s_ptr;
+            s_ptr += 1;
+            return s;
+        };
+
+        uint8_t* qkv_fp8 = take_w(3 * d * d);
+        float* qkv_sc = take_s();
+        uint8_t* out_fp8 = take_w(d * d);
+        float* out_sc = take_s();
+        uint8_t* gu_fp8 = take_w(2 * ff * d);
+        float* gu_sc = take_s();
+        uint8_t* dn_fp8 = take_w(d * ff);
+        float* dn_sc = take_s();
+
+        finn_quantize_fp16_to_fp8_e4m3(
+            layer.qkv_w, qkv_fp8, ctx.arena.d_act_amax, qkv_sc, static_cast<int>(3 * d * d), ctx.stream
+        );
+        finn_quantize_fp16_to_fp8_e4m3(
+            layer.out_w, out_fp8, ctx.arena.d_act_amax, out_sc, static_cast<int>(d * d), ctx.stream
+        );
+        finn_quantize_fp16_to_fp8_e4m3(
+            layer.ffn_gate, gu_fp8, ctx.arena.d_act_amax, gu_sc, static_cast<int>(2 * ff * d), ctx.stream
+        );
+        finn_quantize_fp16_to_fp8_e4m3(
+            layer.ffn_down, dn_fp8, ctx.arena.d_act_amax, dn_sc, static_cast<int>(d * ff), ctx.stream
+        );
+
+        layer.qkv_w_fp8 = qkv_fp8;
+        layer.out_w_fp8 = out_fp8;
+        layer.ffn_gu_w_fp8 = gu_fp8;
+        layer.ffn_dn_w_fp8 = dn_fp8;
+        layer.qkv_scale_fp8 = qkv_sc;
+        layer.out_scale_fp8 = out_sc;
+        layer.ffn_gu_scale_fp8 = gu_sc;
+        layer.ffn_dn_scale_fp8 = dn_sc;
+
+        return create_fp8_layer_desc(&layer.qkv_desc, qkv_sc, ctx.arena.d_act_scale) &&
+               create_fp8_layer_desc(&layer.out_desc, out_sc, ctx.arena.d_act_scale) &&
+               create_fp8_layer_desc(&layer.ffn_gu_desc, gu_sc, ctx.arena.d_act_scale) &&
+               create_fp8_layer_desc(&layer.ffn_dn_desc, dn_sc, ctx.arena.d_act_scale);
+    };
+
+    for (uint32_t i = 0; i < cfg.n_prelude; ++i) {
+        if (!quantize_layer(ctx.weights.prelude[i])) {
+            destroy_fp8_resources(cfg, ctx);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < cfg.n_loop_layers; ++i) {
+        if (!quantize_layer(ctx.weights.loop_layers[i])) {
+            destroy_fp8_resources(cfg, ctx);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < cfg.n_coda; ++i) {
+        if (!quantize_layer(ctx.weights.coda[i])) {
+            destroy_fp8_resources(cfg, ctx);
+            return false;
+        }
+    }
+
+    if (cudaStreamSynchronize(ctx.stream) != cudaSuccess) {
+        destroy_fp8_resources(cfg, ctx);
+        return false;
+    }
+
+    const FinnLayerWeights* sample_layer =
+        cfg.n_prelude > 0
+            ? &ctx.weights.prelude[0]
+            : (cfg.n_loop_layers > 0 ? &ctx.weights.loop_layers[0] : &ctx.weights.coda[0]);
+
+    for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
+        const int tokens = kBuckets[i] * FINN_BOARD_SQUARES;
+        if (!init_fp8_plan(
+                ctx.arena.lt_handle, sample_layer->qkv_desc, ws_bytes, tokens, static_cast<int>(d),
+                static_cast<int>(3 * d), &ctx.fp8_buckets[i].qkv) ||
+            !init_fp8_plan(
+                ctx.arena.lt_handle, sample_layer->out_desc, ws_bytes, tokens, static_cast<int>(d),
+                static_cast<int>(d), &ctx.fp8_buckets[i].out) ||
+            !init_fp8_plan(
+                ctx.arena.lt_handle, sample_layer->ffn_gu_desc, ws_bytes, tokens, static_cast<int>(d),
+                static_cast<int>(2 * ff), &ctx.fp8_buckets[i].ffn_gu) ||
+            !init_fp8_plan(
+                ctx.arena.lt_handle, sample_layer->ffn_dn_desc, ws_bytes, tokens, static_cast<int>(ff),
+                static_cast<int>(d), &ctx.fp8_buckets[i].ffn_dn)) {
+            destroy_fp8_resources(cfg, ctx);
+            return false;
+        }
+    }
+
+    ctx.arena.use_fp8 = true;
+    return true;
+}
+#endif
+
+void destroy_gpu_context(const FinnCudaConfig& cfg, GpuContext& ctx) {
     cudaSetDevice(ctx.device_id);
     for (int i = 0; i < FINN_NUM_BUCKETS; ++i) {
         if (ctx.tier1_graphs[i]) {
@@ -165,6 +495,7 @@ void destroy_gpu_context(GpuContext& ctx) {
             ctx.tier2_graphs[i] = nullptr;
         }
     }
+    destroy_fp8_resources(cfg, ctx);
     for (int i = 0; i < 2; ++i) {
         if (ctx.h_planes[i]) cudaFreeHost(ctx.h_planes[i]);
         if (ctx.h_slots[i]) cudaFreeHost(ctx.h_slots[i]);
@@ -230,7 +561,7 @@ cudaError_t capture_bucket_graphs(const FinnCudaConfig& cfg, GpuContext& ctx) {
 
         cudaError_t err = cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeThreadLocal);
         if (err != cudaSuccess) return err;
-        finn_run_tier1_pipeline(cfg, ctx.weights, ctx.arena, b, ctx.stream);
+        finn_run_tier1_pipeline(cfg, ctx.weights, ctx.arena, b, i, ctx.stream);
         err = cudaStreamEndCapture(ctx.stream, &graph);
         if (err != cudaSuccess) return err;
         err = cudaGraphInstantiate(&ctx.tier1_graphs[i], graph, nullptr, nullptr, 0);
@@ -240,7 +571,7 @@ cudaError_t capture_bucket_graphs(const FinnCudaConfig& cfg, GpuContext& ctx) {
         graph = nullptr;
         err = cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeThreadLocal);
         if (err != cudaSuccess) return err;
-        finn_run_tier2_pipeline(cfg, ctx.weights, ctx.arena, b, ctx.stream);
+        finn_run_tier2_pipeline(cfg, ctx.weights, ctx.arena, b, i, ctx.stream);
         err = cudaStreamEndCapture(ctx.stream, &graph);
         if (err != cudaSuccess) return err;
         err = cudaGraphInstantiate(&ctx.tier2_graphs[i], graph, nullptr, nullptr, 0);
@@ -438,13 +769,18 @@ int finn_cuda_init(
 
         if (err == cudaSuccess) {
             bind_weight_views(*cfg, ctx.d_weight_slab, &ctx.weights);
+#if FINN_HAS_CUDA_FP8
+            if (should_use_fp8(dev_id, *cfg)) {
+                (void)init_fp8_resources(*cfg, ctx, kCublasWsBytes);
+            }
+#endif
             // Warm up cuBLAS once before stream capture so internal handle state is initialized.
             err = cudaMemsetAsync(ctx.arena.d_planes, 0, kBuckets[0] * kPlaneStride, ctx.stream);
             if (err == cudaSuccess) {
                 err = cudaMemsetAsync(ctx.arena.d_slots, 0, kBuckets[0] * sizeof(uint32_t), ctx.stream);
             }
             if (err == cudaSuccess) {
-                finn_run_tier1_pipeline(*cfg, ctx.weights, ctx.arena, kBuckets[0], ctx.stream);
+                finn_run_tier1_pipeline(*cfg, ctx.weights, ctx.arena, kBuckets[0], 0, ctx.stream);
                 err = cudaStreamSynchronize(ctx.stream);
             }
             if (err == cudaSuccess) {
@@ -464,7 +800,7 @@ int finn_cuda_init(
 void finn_cuda_destroy(FinnCudaHandle* handle) {
     if (!handle) return;
     for (int g = 0; g < handle->num_gpus; ++g) {
-        destroy_gpu_context(handle->gpus[g]);
+        destroy_gpu_context(handle->cfg, handle->gpus[g]);
     }
     delete handle;
 }

@@ -389,6 +389,170 @@ inline void finn_gemm_f16_tc(
     );
 }
 
+#if FINN_HAS_CUDA_FP8
+__global__ void finn_amax_fp16_kernel(
+    const __half* __restrict__ src,
+    float* __restrict__ d_amax,
+    int num_elems
+) {
+    float local_max = 0.0f;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const bool aligned = (reinterpret_cast<uintptr_t>(src) & 15u) == 0;
+    if (aligned) {
+        const int vec_n = num_elems >> 3;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        for (int i = tid; i < vec_n; i += stride) {
+            const float4 raw = src4[i];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(h2[k]);
+                local_max = fmaxf(local_max, fabsf(f.x));
+                local_max = fmaxf(local_max, fabsf(f.y));
+            }
+        }
+        const int tail_start = vec_n << 3;
+        for (int i = tail_start + tid; i < num_elems; i += stride) {
+            local_max = fmaxf(local_max, fabsf(__half2float(src[i])));
+        }
+    } else {
+        for (int i = tid; i < num_elems; i += stride) {
+            local_max = fmaxf(local_max, fabsf(__half2float(src[i])));
+        }
+    }
+
+    local_max = warp_max(local_max);
+    __shared__ float s_warp[8];
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_warp[warp_id] = local_max;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 32) {
+        const int nwarps = blockDim.x >> 5;
+        float bmax = (threadIdx.x < nwarps) ? s_warp[threadIdx.x] : 0.0f;
+        bmax = warp_max(bmax);
+        if (threadIdx.x == 0 && bmax > 0.0f) {
+            atomicMax(reinterpret_cast<unsigned int*>(d_amax), __float_as_uint(bmax));
+        }
+    }
+}
+
+__global__ void finn_finalize_fp8_scale_kernel(
+    float* __restrict__ d_amax,
+    float* __restrict__ d_scale
+) {
+    const float amax = *d_amax;
+    *d_scale = fmaxf(amax / 448.0f, 1e-6f);
+    *d_amax = 0.0f;
+}
+
+__global__ void finn_cast_fp16_to_fp8_kernel(
+    const __half* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    const float* __restrict__ d_scale,
+    int num_elems
+) {
+    const float inv_scale = 1.0f / (*d_scale);
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(src) & 15u) == 0)
+         && ((reinterpret_cast<uintptr_t>(dst_fp8) & 7u) == 0));
+    if (aligned) {
+        const int vec_n = num_elems >> 3;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        uint2* dst2 = reinterpret_cast<uint2*>(dst_fp8);
+        for (int i = tid; i < vec_n; i += stride) {
+            const float4 raw = src4[i];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            uint8_t packed[8];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(h2[k]);
+                const float v0 = fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f);
+                const float v1 = fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f);
+                packed[2 * k] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3)
+                );
+                packed[2 * k + 1] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3)
+                );
+            }
+            uint2 out2;
+            out2.x = static_cast<uint32_t>(packed[0])
+                   | (static_cast<uint32_t>(packed[1]) << 8)
+                   | (static_cast<uint32_t>(packed[2]) << 16)
+                   | (static_cast<uint32_t>(packed[3]) << 24);
+            out2.y = static_cast<uint32_t>(packed[4])
+                   | (static_cast<uint32_t>(packed[5]) << 8)
+                   | (static_cast<uint32_t>(packed[6]) << 16)
+                   | (static_cast<uint32_t>(packed[7]) << 24);
+            dst2[i] = out2;
+        }
+        const int tail_start = vec_n << 3;
+        for (int i = tail_start + tid; i < num_elems; i += stride) {
+            const float v = fminf(fmaxf(__half2float(src[i]) * inv_scale, -448.0f), 448.0f);
+            dst_fp8[i] = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3)
+            );
+        }
+    } else {
+        for (int i = tid; i < num_elems; i += stride) {
+            const float v = fminf(fmaxf(__half2float(src[i]) * inv_scale, -448.0f), 448.0f);
+            dst_fp8[i] = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3)
+            );
+        }
+    }
+}
+#endif
+
+inline void finn_gemm_fp8_lt(
+    const FinnGpuArena& arena,
+    const FinnFp8GemmPlan& plan,
+    cublasLtMatmulDesc_t layer_desc,
+    const __half* x,
+    const uint8_t* w_fp8,
+    __half* out,
+    int tokens,
+    int in_dim,
+    bool residual_add,
+    cudaStream_t stream
+) {
+    finn_quantize_fp16_to_fp8_e4m3(
+        x,
+        arena.d_fp8_act,
+        arena.d_act_amax,
+        arena.d_act_scale,
+        tokens * in_dim,
+        stream
+    );
+    const float alpha = 1.0f;
+    const float beta = residual_add ? 1.0f : 0.0f;
+    cublasLtMatmul(
+        arena.lt_handle,
+        layer_desc,
+        &alpha,
+        w_fp8,
+        plan.a_desc,
+        arena.d_fp8_act,
+        plan.b_desc,
+        &beta,
+        out,
+        plan.c_desc,
+        out,
+        plan.d_desc,
+        &plan.algo,
+        arena.d_lt_ws,
+        arena.lt_ws_bytes,
+        stream
+    );
+}
+
 // Splits fused [tokens, 2*d_ff] Gate+Up projection and computes out[t, i] = silu(gate) * up.
 __global__ void finn_swiglu_split_kernel(
     const __half* __restrict__ gate_up,
@@ -776,6 +940,7 @@ void run_transformer_block(
     const FinnLayerWeights& layer,
     const FinnGpuArena& arena,
     int batch,
+    int bucket_idx,
     cudaStream_t stream
 ) {
     const int tokens = batch * kBoardSquares;
@@ -783,6 +948,18 @@ void run_transformer_block(
     const int n_heads = static_cast<int>(cfg.n_heads);
     const int d_head = d_model / n_heads;
     const int d_ff = static_cast<int>(cfg.d_ff);
+
+    const FinnFp8BucketPlans* fp8_plan =
+        (arena.use_fp8 && arena.lt_handle && arena.fp8_buckets && bucket_idx >= 0 &&
+         bucket_idx < FINN_NUM_BUCKETS)
+            ? &arena.fp8_buckets[bucket_idx]
+            : nullptr;
+    const bool use_fp8_qkv = fp8_plan && fp8_plan->qkv.valid && layer.qkv_w_fp8 && layer.qkv_desc;
+    const bool use_fp8_out = fp8_plan && fp8_plan->out.valid && layer.out_w_fp8 && layer.out_desc;
+    const bool use_fp8_gu =
+        fp8_plan && fp8_plan->ffn_gu.valid && layer.ffn_gu_w_fp8 && layer.ffn_gu_desc;
+    const bool use_fp8_dn =
+        fp8_plan && fp8_plan->ffn_dn.valid && layer.ffn_dn_w_fp8 && layer.ffn_dn_desc;
 
     launch_rmsnorm(arena.d_hidden, layer.ln1_gamma, arena.d_norm, tokens, d_model, stream);
     const bool can_overlap =
@@ -809,17 +986,32 @@ void run_transformer_block(
             arena.use_fp16_acc,
             arena.aux_stream
         );
-        finn_gemm_f16_tc(
-            arena.cublas,
-            arena.d_norm,
-            layer.qkv_w,
-            arena.d_qkv,
-            tokens,
-            d_model,
-            3 * d_model,
-            false,
-            arena.use_fp16_acc
-        );
+        if (use_fp8_qkv) {
+            finn_gemm_fp8_lt(
+                arena,
+                fp8_plan->qkv,
+                layer.qkv_desc,
+                arena.d_norm,
+                layer.qkv_w_fp8,
+                arena.d_qkv,
+                tokens,
+                d_model,
+                false,
+                stream
+            );
+        } else {
+            finn_gemm_f16_tc(
+                arena.cublas,
+                arena.d_norm,
+                layer.qkv_w,
+                arena.d_qkv,
+                tokens,
+                d_model,
+                3 * d_model,
+                false,
+                arena.use_fp16_acc
+            );
+        }
         cudaEventRecord(arena.ev_join, arena.aux_stream);
         cudaStreamWaitEvent(stream, arena.ev_join, 0);
     } else {
@@ -842,59 +1034,119 @@ void run_transformer_block(
             arena.use_fp16_acc,
             stream
         );
-        finn_gemm_f16_tc(
-            arena.cublas,
-            arena.d_norm,
-            layer.qkv_w,
-            arena.d_qkv,
-            tokens,
-            d_model,
-            3 * d_model,
-            false,
-            arena.use_fp16_acc
-        );
+        if (use_fp8_qkv) {
+            finn_gemm_fp8_lt(
+                arena,
+                fp8_plan->qkv,
+                layer.qkv_desc,
+                arena.d_norm,
+                layer.qkv_w_fp8,
+                arena.d_qkv,
+                tokens,
+                d_model,
+                false,
+                stream
+            );
+        } else {
+            finn_gemm_f16_tc(
+                arena.cublas,
+                arena.d_norm,
+                layer.qkv_w,
+                arena.d_qkv,
+                tokens,
+                d_model,
+                3 * d_model,
+                false,
+                arena.use_fp16_acc
+            );
+        }
     }
     finn_launch_mha_64x64(
         arena.d_qkv, arena.d_smolgen_bias, arena.d_attn_out, batch, n_heads, d_head, stream
     );
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_attn_out,
-        layer.out_w,
-        arena.d_hidden,
-        tokens,
-        d_model,
-        d_model,
-        true,
-        arena.use_fp16_acc
-    );
+    if (use_fp8_out) {
+        finn_gemm_fp8_lt(
+            arena,
+            fp8_plan->out,
+            layer.out_desc,
+            arena.d_attn_out,
+            layer.out_w_fp8,
+            arena.d_hidden,
+            tokens,
+            d_model,
+            true,
+            stream
+        );
+    } else {
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_attn_out,
+            layer.out_w,
+            arena.d_hidden,
+            tokens,
+            d_model,
+            d_model,
+            true,
+            arena.use_fp16_acc
+        );
+    }
     launch_rmsnorm(arena.d_hidden, layer.ln2_gamma, arena.d_norm, tokens, d_model, stream);
     // ffn_gate and ffn_up are laid out contiguously as [2 * d_ff, d_model] in the weight slab.
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_norm,
-        layer.ffn_gate,
-        arena.d_ffn_gate_up,
-        tokens,
-        d_model,
-        2 * d_ff,
-        false,
-        arena.use_fp16_acc
-    );
+    if (use_fp8_gu) {
+        finn_gemm_fp8_lt(
+            arena,
+            fp8_plan->ffn_gu,
+            layer.ffn_gu_desc,
+            arena.d_norm,
+            layer.ffn_gu_w_fp8,
+            arena.d_ffn_gate_up,
+            tokens,
+            d_model,
+            false,
+            stream
+        );
+    } else {
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_norm,
+            layer.ffn_gate,
+            arena.d_ffn_gate_up,
+            tokens,
+            d_model,
+            2 * d_ff,
+            false,
+            arena.use_fp16_acc
+        );
+    }
     finn_swiglu_split_kernel<<<tokens, 256, 0, stream>>>(
         arena.d_ffn_gate_up, arena.d_ffn_buf, d_ff
     );
-    finn_gemm_f16_tc(
-        arena.cublas,
-        arena.d_ffn_buf,
-        layer.ffn_down,
-        arena.d_hidden,
-        tokens,
-        d_ff,
-        d_model,
-        true,
-        arena.use_fp16_acc
-    );
+    if (use_fp8_dn) {
+        finn_gemm_fp8_lt(
+            arena,
+            fp8_plan->ffn_dn,
+            layer.ffn_dn_desc,
+            arena.d_ffn_buf,
+            layer.ffn_dn_w_fp8,
+            arena.d_hidden,
+            tokens,
+            d_ff,
+            true,
+            stream
+        );
+    } else {
+        finn_gemm_f16_tc(
+            arena.cublas,
+            arena.d_ffn_buf,
+            layer.ffn_down,
+            arena.d_hidden,
+            tokens,
+            d_ff,
+            d_model,
+            true,
+            arena.use_fp16_acc
+        );
+    }
 }
 
 void run_output_heads(
@@ -984,11 +1236,38 @@ cudaError_t finn_init_policy_table() {
     return cudaMemcpyToSymbol(kPolicyMoveTable, h_table, sizeof(h_table));
 }
 
+void finn_quantize_fp16_to_fp8_e4m3(
+    const __half* src,
+    uint8_t* dst_fp8,
+    float* d_amax,
+    float* d_scale,
+    int num_elems,
+    cudaStream_t stream
+) {
+#if FINN_HAS_CUDA_FP8
+    if (num_elems <= 0) return;
+    int blocks = (num_elems + 2047) / 2048;
+    if (blocks > 512) blocks = 512;
+    if (blocks < 1) blocks = 1;
+    finn_amax_fp16_kernel<<<blocks, 256, 0, stream>>>(src, d_amax, num_elems);
+    finn_finalize_fp8_scale_kernel<<<1, 1, 0, stream>>>(d_amax, d_scale);
+    finn_cast_fp16_to_fp8_kernel<<<blocks, 256, 0, stream>>>(src, dst_fp8, d_scale, num_elems);
+#else
+    (void)src;
+    (void)dst_fp8;
+    (void)d_amax;
+    (void)d_scale;
+    (void)num_elems;
+    (void)stream;
+#endif
+}
+
 void finn_run_tier1_pipeline(
     const FinnCudaConfig& cfg,
     const FinnDeviceWeights& w,
     const FinnGpuArena& arena,
     int batch,
+    int bucket_idx,
     cudaStream_t stream
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
@@ -998,7 +1277,7 @@ void finn_run_tier1_pipeline(
     );
 
     for (uint32_t i = 0; i < cfg.n_prelude; ++i) {
-        run_transformer_block(cfg, w, w.prelude[i], arena, batch, stream);
+        run_transformer_block(cfg, w, w.prelude[i], arena, batch, bucket_idx, stream);
     }
 
     for (uint32_t k = 0; k < cfg.k_tier1; ++k) {
@@ -1006,7 +1285,7 @@ void finn_run_tier1_pipeline(
             arena.d_hidden, w.loop_step_embed + static_cast<size_t>(k) * d_model, d_model
         );
         for (uint32_t l = 0; l < cfg.n_loop_layers; ++l) {
-            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, stream);
+            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, bucket_idx, stream);
         }
     }
 
@@ -1016,7 +1295,7 @@ void finn_run_tier1_pipeline(
     );
 
     for (uint32_t i = 0; i < cfg.n_coda; ++i) {
-        run_transformer_block(cfg, w, w.coda[i], arena, batch, stream);
+        run_transformer_block(cfg, w, w.coda[i], arena, batch, bucket_idx, stream);
     }
 
     run_output_heads(cfg, w, arena, batch, 1, stream);
@@ -1027,6 +1306,7 @@ void finn_run_tier2_pipeline(
     const FinnDeviceWeights& w,
     const FinnGpuArena& arena,
     int batch,
+    int bucket_idx,
     cudaStream_t stream
 ) {
     const int d_model = static_cast<int>(cfg.d_model);
@@ -1042,12 +1322,12 @@ void finn_run_tier2_pipeline(
             arena.d_hidden, w.loop_step_embed + static_cast<size_t>(k) * d_model, d_model
         );
         for (uint32_t l = 0; l < cfg.n_loop_layers; ++l) {
-            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, stream);
+            run_transformer_block(cfg, w, w.loop_layers[l], arena, batch, bucket_idx, stream);
         }
     }
 
     for (uint32_t i = 0; i < cfg.n_coda; ++i) {
-        run_transformer_block(cfg, w, w.coda[i], arena, batch, stream);
+        run_transformer_block(cfg, w, w.coda[i], arena, batch, bucket_idx, stream);
     }
 
     run_output_heads(cfg, w, arena, batch, 2, stream);

@@ -1927,9 +1927,9 @@ fn gpu_feeder_worker(
     let mut t2_jobs = Vec::with_capacity(max_batch);
     let mut pending: Vec<PendingLeaf> = Vec::with_capacity(max_batch);
     let mut collisions: Vec<Vec<PathStep>> = Vec::with_capacity(max_batch);
-    let collision_flush_limit = (max_batch / 2).clamp(4, 16);
-    let min_collision_flush = (max_batch / 4).clamp(1, 16);
-    let min_t2_batch = (max_batch / 2).clamp(1, 32);
+    let collision_flush_limit = (max_batch / 2).clamp(4, 64);
+    let min_collision_flush = (max_batch / 4).clamp(1, 48);
+    let min_t2_batch = (max_batch / 2).clamp(1, 64);
     let max_gather_attempts = max_batch.saturating_mul(2).max(16);
     let mut move_list = MoveList::new();
     let mut priors_scratch = Vec::with_capacity(256);
