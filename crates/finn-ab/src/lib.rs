@@ -3,8 +3,8 @@ pub mod search;
 pub mod tt;
 
 pub use nnue::{
-    Accumulator, AlignedL1, AlignedOutWeights, EVAL_SCALE, HALF_PS_FEATURES, L1_SIZE, MAGIC,
-    NUM_FEATURES, NnueWeights, QA, QB, THREAT_FEATURES, THREAT_SQ_BUCKETS, crc32_ieee,
+    Accumulator, AlignedL1, AlignedOutWeights, EVAL_SCALE, FinnyTable, HALF_PS_FEATURES, L1_SIZE,
+    MAGIC, NUM_FEATURES, NnueWeights, QA, QB, THREAT_FEATURES, THREAT_SQ_BUCKETS, crc32_ieee,
     eval_scalar_f32, eval_scalar_i32, half_ps_feature, load_nnue_file, orient_square,
     threat_feature, threat_sq_bucket, write_nnue_file,
 };

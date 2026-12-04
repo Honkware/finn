@@ -593,3 +593,58 @@ fn four_way_tt_cluster_and_non_thrashing_probe() {
     let kept = tt.probe(deep_hash).expect("deep entry preserved");
     assert_eq!(kept.depth, 11, "probe_tactical must not advance TT generation and allow depth-0 overwrite");
 }
+
+#[test]
+fn finny_table_matches_fresh_refresh_across_king_buckets() {
+    use finn_ab::{Accumulator, FinnyTable};
+
+    let weights = NnueWeights::bootstrap();
+    let mut finny = FinnyTable::new();
+    let mut pos =
+        Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+            .unwrap();
+    let mut cached = Accumulator::default();
+    let mut fresh = Accumulator::default();
+    cached.refresh_cached(&pos, &weights, &mut finny);
+    fresh.refresh(&pos, &weights);
+    assert_eq!(cached.sides[0][..weights.l1_size], fresh.sides[0][..weights.l1_size]);
+    assert_eq!(cached.sides[1][..weights.l1_size], fresh.sides[1][..weights.l1_size]);
+
+    let mut list = MoveList::new();
+    let mut rng: u64 = 0xDEAD_BEEF_CAFE_1234;
+    for step in 0..500 {
+        pos.generate_legal_moves(&mut list);
+        if list.is_empty() {
+            pos = Position::startpos();
+            cached.refresh_cached(&pos, &weights, &mut finny);
+            continue;
+        }
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let mv = list.as_slice()[(rng as usize) % list.len()];
+        let prev = pos;
+        pos.make_move(mv);
+
+        let mut next_cached = Accumulator::default();
+        if step % 5 == 0 {
+            next_cached.refresh_cached(&pos, &weights, &mut finny);
+        } else {
+            next_cached.update_from_cached(&cached, &prev, mv, &pos, &weights, &mut finny);
+        }
+        fresh.refresh(&pos, &weights);
+        assert_eq!(
+            next_cached.sides[0][..weights.l1_size],
+            fresh.sides[0][..weights.l1_size],
+            "FinnyTable White accumulator mismatch at step {step} after {}",
+            mv.to_uci()
+        );
+        assert_eq!(
+            next_cached.sides[1][..weights.l1_size],
+            fresh.sides[1][..weights.l1_size],
+            "FinnyTable Black accumulator mismatch at step {step} after {}",
+            mv.to_uci()
+        );
+        cached = next_cached;
+    }
+}

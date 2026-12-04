@@ -6,7 +6,7 @@ use finn_core::{
     bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
 };
 
-use crate::nnue::{Accumulator, NnueWeights};
+use crate::nnue::{Accumulator, FinnyTable, NnueWeights};
 use crate::tt::{ProbeBound, TT_EVAL_NONE, TranspositionTable, score_from_tt, score_to_tt};
 
 pub const MATE_SCORE: i32 = 30_000;
@@ -50,6 +50,7 @@ pub struct TacticalSearcher {
     weights: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
     tb: Option<Arc<SyzygyTablebase>>,
+    finny: Box<FinnyTable>,
     acc_stack: Vec<Accumulator>,
     acc_valid: [bool; MAX_PLY + 4],
     acc_step_move: [Move; MAX_PLY + 4],
@@ -109,6 +110,7 @@ impl TacticalSearcher {
             weights,
             tt,
             tb: None,
+            finny: Box::new(FinnyTable::new()),
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
             acc_valid: [false; MAX_PLY + 4],
             acc_step_move: [Move::NONE; MAX_PLY + 4],
@@ -173,7 +175,7 @@ impl TacticalSearcher {
                 k -= 1;
             }
             if !self.acc_valid[k] || ply.saturating_sub(k) >= 4 {
-                self.acc_stack[ply].refresh(pos, &self.weights);
+                self.acc_stack[ply].refresh_cached(pos, &self.weights, &mut self.finny);
                 self.acc_valid[ply] = true;
             } else {
                 let l1 = self.weights.l1_size;
@@ -185,12 +187,13 @@ impl TacticalSearcher {
                     if mv == Move::NONE {
                         dst.copy_active_from(src, l1);
                     } else {
-                        dst.update_from(
+                        dst.update_from_cached(
                             src,
                             &self.acc_step_prev[p + 1],
                             mv,
                             &self.acc_step_pos[p + 1],
                             &self.weights,
+                            &mut self.finny,
                         );
                     }
                     self.acc_valid[p + 1] = true;
@@ -228,7 +231,7 @@ impl TacticalSearcher {
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
-        self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_valid[0] = true;
         let stand_pat_cp =
             self.weights
@@ -308,7 +311,7 @@ impl TacticalSearcher {
             };
         }
 
-        self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_valid[0] = true;
 
         let target_depth = depth.max(1);
@@ -456,7 +459,7 @@ impl TacticalSearcher {
             };
         }
 
-        self.acc_stack[0].refresh(&board, &self.weights);
+        self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_valid[0] = true;
 
         let min_d = start_depth.max(1);
@@ -1106,20 +1109,6 @@ impl TacticalSearcher {
             depth -= 1;
         }
 
-        let mut list = MoveList::new();
-        pos.generate_legal_moves(&mut list);
-        if list.is_empty() {
-            return if in_check {
-                -MATE_SCORE + ply as i32
-            } else {
-                0
-            };
-        }
-
-        let len = list.len();
-        let mut scores = [0i32; 256];
-        self.score_moves(pos, ply, list.as_slice(), tt_move, &mut scores[..len]);
-
         let mut best_score = -MATE_SCORE - 1;
         let mut best_move = Move::NONE;
         let mut moves_searched = 0usize;
@@ -1140,12 +1129,44 @@ impl TacticalSearcher {
             0
         };
 
-        for move_idx in 0..len {
-            pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
-            let mv = list.as_slice()[move_idx];
-            if mv == excluded {
-                continue;
-            }
+        let mut list = MoveList::new();
+        let mut scores = [0i32; 256];
+        let mut tried_tt = Move::NONE;
+
+        'stages: for stage in 0..2 {
+            let len = if stage == 0 {
+                if tt_move != Move::NONE && tt_move != excluded && pos.is_legal_move(tt_move) {
+                    list.clear();
+                    list.push(tt_move);
+                    tried_tt = tt_move;
+                    1
+                } else {
+                    continue;
+                }
+            } else {
+                pos.generate_legal_moves(&mut list);
+                if list.is_empty() {
+                    return if in_check {
+                        -MATE_SCORE + ply as i32
+                    } else {
+                        0
+                    };
+                }
+                let n = list.len();
+                self.score_moves(pos, ply, list.as_slice(), Move::NONE, &mut scores[..n]);
+                n
+            };
+
+            for move_idx in 0..len {
+                let mv = if stage == 0 {
+                    list.as_slice()[0]
+                } else {
+                    pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                    list.as_slice()[move_idx]
+                };
+                if mv == excluded || (stage == 1 && mv == tried_tt) {
+                    continue;
+                }
 
             let is_tactical = mv.is_capture() || mv.is_promotion();
             let moved_piece = pos
@@ -1473,7 +1494,7 @@ impl TacticalSearcher {
                                 -bonus,
                             );
                         }
-                        break;
+                        break 'stages;
                     }
                 }
             }
@@ -1487,6 +1508,7 @@ impl TacticalSearcher {
                 captures_tried[captures_count] =
                     (cur_pc12 as u8, mv.to().index() as u8, victim_p6 as u8);
                 captures_count += 1;
+            }
             }
         }
 

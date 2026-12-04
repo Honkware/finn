@@ -750,6 +750,205 @@ impl Position {
         }
     }
 
+    /// Exact O(1) bitboard legality check matching `generate_legal_moves` for all move kinds.
+    pub fn is_legal_move(&self, mv: Move) -> bool {
+        if mv == Move::NONE {
+            return false;
+        }
+        let from = mv.from();
+        let to = mv.to();
+        let kind = mv.kind();
+        if mv != Move::new(from, to, kind) {
+            return false;
+        }
+        let us = self.side;
+        let them = us.flip();
+        let from_bit = from.bit();
+        let to_bit = to.bit();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_bb = self.color_bb[them.index()];
+
+        if (our_bb & from_bit) == 0 || (our_bb & to_bit) != 0 {
+            return false;
+        }
+        let Some((_, piece)) = self.piece_on(from) else {
+            return false;
+        };
+
+        let occ = our_bb | enemy_bb;
+        let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
+
+        if piece == Piece::King {
+            return match kind {
+                MoveKind::Quiet => {
+                    (to_bit & enemy_bb) == 0
+                        && (king_attacks(ksq) & to_bit) != 0
+                        && (self.king_danger_mask(ksq, occ) & to_bit) == 0
+                }
+                MoveKind::Capture => {
+                    (to_bit & enemy_bb) != 0
+                        && (king_attacks(ksq) & to_bit) != 0
+                        && (self.king_danger_mask(ksq, occ) & to_bit) == 0
+                }
+                MoveKind::CastleKing => {
+                    if self.checkers != 0 {
+                        return false;
+                    }
+                    let enemy_atk = self.threats[them.index()];
+                    if us == Color::White {
+                        from == Square(4)
+                            && to == Square(6)
+                            && (self.castling & CASTLE_WK) != 0
+                            && (occ & 0x0000_0000_0000_0060) == 0
+                            && (enemy_atk & 0x0000_0000_0000_0060) == 0
+                    } else {
+                        from == Square(60)
+                            && to == Square(62)
+                            && (self.castling & CASTLE_BK) != 0
+                            && (occ & 0x6000_0000_0000_0000) == 0
+                            && (enemy_atk & 0x6000_0000_0000_0000) == 0
+                    }
+                }
+                MoveKind::CastleQueen => {
+                    if self.checkers != 0 {
+                        return false;
+                    }
+                    let enemy_atk = self.threats[them.index()];
+                    if us == Color::White {
+                        from == Square(4)
+                            && to == Square(2)
+                            && (self.castling & CASTLE_WQ) != 0
+                            && (occ & 0x0000_0000_0000_000E) == 0
+                            && (enemy_atk & 0x0000_0000_0000_000C) == 0
+                    } else {
+                        from == Square(60)
+                            && to == Square(58)
+                            && (self.castling & CASTLE_BQ) != 0
+                            && (occ & 0x0E00_0000_0000_0000) == 0
+                            && (enemy_atk & 0x0C00_0000_0000_0000) == 0
+                    }
+                }
+                _ => false,
+            };
+        }
+
+        if self.checkers.count_ones() >= 2 {
+            return false;
+        }
+
+        if kind == MoveKind::EnPassant {
+            if piece != Piece::Pawn || self.ep_sq >= 64 || to.0 != self.ep_sq {
+                return false;
+            }
+            if (pawn_attacks(us, from) & to_bit) == 0 {
+                return false;
+            }
+            let cap_sq = if us == Color::White {
+                Square(self.ep_sq - 8)
+            } else {
+                Square(self.ep_sq + 8)
+            };
+            let cap_bit = cap_sq.bit();
+            let enemy_q = enemy_bb & self.piece_bb[Piece::Queen.index()];
+            let enemy_rq = (enemy_bb & self.piece_bb[Piece::Rook.index()]) | enemy_q;
+            let enemy_bq = (enemy_bb & self.piece_bb[Piece::Bishop.index()]) | enemy_q;
+            let enemy_n = enemy_bb & self.piece_bb[Piece::Knight.index()];
+            let enemy_p = (enemy_bb & self.piece_bb[Piece::Pawn.index()]) & !cap_bit;
+            let occ_after = (occ ^ from_bit ^ cap_bit) | to_bit;
+            return (rook_attacks(ksq, occ_after) & enemy_rq) == 0
+                && (bishop_attacks(ksq, occ_after) & enemy_bq) == 0
+                && (knight_attacks(ksq) & enemy_n) == 0
+                && (pawn_attacks(us, ksq) & enemy_p) == 0;
+        }
+
+        if self.checkers != 0 && (self.pinned & from_bit) != 0 {
+            return false;
+        }
+        let check_mask = if self.checkers != 0 {
+            let checker_sq = Square(self.checkers.trailing_zeros() as u8);
+            self.checkers | between_bb(ksq, checker_sq)
+        } else {
+            !0u64
+        };
+        let pin_mask = if (self.pinned & from_bit) != 0 {
+            line_bb(ksq, from)
+        } else {
+            !0u64
+        };
+        if (to_bit & check_mask & pin_mask) == 0 {
+            return false;
+        }
+
+        match piece {
+            Piece::Pawn => {
+                let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
+                let double_rank = if us == Color::White { RANK_2 } else { RANK_7 };
+                let is_promo = (from_bit & promo_rank) != 0;
+                match kind {
+                    MoveKind::Quiet => {
+                        !is_promo
+                            && (to_bit & occ) == 0
+                            && if us == Color::White {
+                                to.0 == from.0 + 8
+                            } else {
+                                from.0 == to.0 + 8
+                            }
+                    }
+                    MoveKind::DoublePawn => {
+                        if (from_bit & double_rank) == 0 || (to_bit & occ) != 0 {
+                            return false;
+                        }
+                        if us == Color::White {
+                            to.0 == from.0 + 16 && (Square(from.0 + 8).bit() & occ) == 0
+                        } else {
+                            from.0 == to.0 + 16 && (Square(from.0 - 8).bit() & occ) == 0
+                        }
+                    }
+                    MoveKind::Capture => {
+                        !is_promo && (to_bit & enemy_bb) != 0 && (pawn_attacks(us, from) & to_bit) != 0
+                    }
+                    MoveKind::PromoQ | MoveKind::PromoR | MoveKind::PromoB | MoveKind::PromoN => {
+                        is_promo
+                            && (to_bit & occ) == 0
+                            && if us == Color::White {
+                                to.0 == from.0 + 8
+                            } else {
+                                from.0 == to.0 + 8
+                            }
+                    }
+                    MoveKind::PromoCapQ
+                    | MoveKind::PromoCapR
+                    | MoveKind::PromoCapB
+                    | MoveKind::PromoCapN => {
+                        is_promo && (to_bit & enemy_bb) != 0 && (pawn_attacks(us, from) & to_bit) != 0
+                    }
+                    _ => false,
+                }
+            }
+            Piece::Knight => {
+                let is_cap = (to_bit & enemy_bb) != 0;
+                ((is_cap && kind == MoveKind::Capture) || (!is_cap && kind == MoveKind::Quiet))
+                    && (knight_attacks(from) & to_bit) != 0
+            }
+            Piece::Bishop => {
+                let is_cap = (to_bit & enemy_bb) != 0;
+                ((is_cap && kind == MoveKind::Capture) || (!is_cap && kind == MoveKind::Quiet))
+                    && (bishop_attacks(from, occ) & to_bit) != 0
+            }
+            Piece::Rook => {
+                let is_cap = (to_bit & enemy_bb) != 0;
+                ((is_cap && kind == MoveKind::Capture) || (!is_cap && kind == MoveKind::Quiet))
+                    && (rook_attacks(from, occ) & to_bit) != 0
+            }
+            Piece::Queen => {
+                let is_cap = (to_bit & enemy_bb) != 0;
+                ((is_cap && kind == MoveKind::Capture) || (!is_cap && kind == MoveKind::Quiet))
+                    && ((bishop_attacks(from, occ) | rook_attacks(from, occ)) & to_bit) != 0
+            }
+            Piece::King => unreachable!(),
+        }
+    }
+
     pub fn generate_legal_moves(&self, list: &mut MoveList) {
         list.clear();
         let us = self.side;

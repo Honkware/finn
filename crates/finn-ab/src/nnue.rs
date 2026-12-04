@@ -223,6 +223,58 @@ pub const fn threat_feature_with_offset(
         + (defended as usize)
 }
 
+/// Per-(perspective, king_bucket, mirror) cached L1 accumulator ("Finny Table") that
+/// converts full board refreshes into incremental bitboard-diff updates.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct FinnyEntry {
+    acc: [i16; L1_MAX],
+    color_bb: [u64; 2],
+    piece_bb: [u64; 6],
+    threats: [u64; 2],
+    initialized: bool,
+}
+
+impl Default for FinnyEntry {
+    fn default() -> Self {
+        Self {
+            acc: [0; L1_MAX],
+            color_bb: [0; 2],
+            piece_bb: [0; 6],
+            threats: [0; 2],
+            initialized: false,
+        }
+    }
+}
+
+pub struct FinnyTable {
+    entries: [[[FinnyEntry; 2]; KING_BUCKETS]; 2],
+}
+
+impl Default for FinnyTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FinnyTable {
+    pub fn new() -> Self {
+        Self {
+            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS]; 2],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for side in &mut self.entries {
+            for bucket in side {
+                for entry in bucket {
+                    entry.initialized = false;
+                }
+            }
+        }
+    }
+}
+
 impl Accumulator {
     pub fn refresh_side(&mut self, persp: Color, pos: &Position, weights: &NnueWeights) {
         let pi = persp.index();
@@ -264,9 +316,150 @@ impl Accumulator {
         }
     }
 
+    /// Bit-exact cached refresh using a per-(perspective, king_bucket, mirror) FinnyTable.
+    pub fn refresh_side_cached(
+        &mut self,
+        persp: Color,
+        pos: &Position,
+        weights: &NnueWeights,
+        finny: &mut FinnyTable,
+    ) {
+        let pi = persp.index();
+        let l1 = weights.l1_size;
+        let (kb, mirror) = side_king_state(pos, persp, weights.king_buckets);
+        let threat_base = weights.threat_offset();
+        let entry = &mut finny.entries[pi][kb][mirror as usize];
+
+        if !entry.initialized {
+            entry.acc[..l1].copy_from_slice(&weights.ft_biases[..l1]);
+            entry.color_bb = [0; 2];
+            entry.piece_bb = [0; 6];
+            entry.threats = [0; 2];
+            entry.initialized = true;
+        }
+
+        let acc = &mut entry.acc[..l1];
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let oi = c.flip().index();
+            let old_c = entry.color_bb[ci];
+            let new_c = pos.color_bb[ci];
+            let old_opp = entry.threats[oi];
+            let old_own = entry.threats[ci];
+            let new_opp = pos.threats[oi];
+            let new_own = pos.threats[ci];
+
+            let old_hang_all = old_c & old_opp & !old_own;
+            let new_hang_all = new_c & new_opp & !new_own;
+            let old_def_all = old_c & old_opp & old_own;
+            let new_def_all = new_c & new_opp & new_own;
+
+            for piece in Piece::ALL {
+                let pidx = piece.index();
+                let old_cp = old_c & entry.piece_bb[pidx];
+                let new_cp = new_c & pos.piece_bb[pidx];
+                if old_cp != new_cp {
+                    let mut rem = old_cp & !new_cp;
+                    let mut add = new_cp & !old_cp;
+                    while rem != 0 && add != 0 {
+                        let rsq = Square(rem.trailing_zeros() as u8);
+                        let asq = Square(add.trailing_zeros() as u8);
+                        let rf = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
+                        let af = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
+                        sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
+                        rem &= rem - 1;
+                        add &= add - 1;
+                    }
+                    while rem != 0 {
+                        let rsq = Square(rem.trailing_zeros() as u8);
+                        let rf = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
+                        sub_l1(acc, weights.ft_row(rf));
+                        rem &= rem - 1;
+                    }
+                    while add != 0 {
+                        let asq = Square(add.trailing_zeros() as u8);
+                        let af = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
+                        add_l1(acc, weights.ft_row(af));
+                        add &= add - 1;
+                    }
+                }
+
+                if old_hang_all != new_hang_all {
+                    let old_h = old_hang_all & entry.piece_bb[pidx];
+                    let new_h = new_hang_all & pos.piece_bb[pidx];
+                    if old_h != new_h {
+                        let mut rem = old_h & !new_h;
+                        let mut add = new_h & !old_h;
+                        while rem != 0 && add != 0 {
+                            let rsq = Square(rem.trailing_zeros() as u8);
+                            let asq = Square(add.trailing_zeros() as u8);
+                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
+                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
+                            sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
+                            rem &= rem - 1;
+                            add &= add - 1;
+                        }
+                        while rem != 0 {
+                            let rsq = Square(rem.trailing_zeros() as u8);
+                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
+                            sub_l1(acc, weights.ft_row(rf));
+                            rem &= rem - 1;
+                        }
+                        while add != 0 {
+                            let asq = Square(add.trailing_zeros() as u8);
+                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
+                            add_l1(acc, weights.ft_row(af));
+                            add &= add - 1;
+                        }
+                    }
+                }
+
+                if old_def_all != new_def_all {
+                    let old_d = old_def_all & entry.piece_bb[pidx];
+                    let new_d = new_def_all & pos.piece_bb[pidx];
+                    if old_d != new_d {
+                        let mut rem = old_d & !new_d;
+                        let mut add = new_d & !old_d;
+                        while rem != 0 && add != 0 {
+                            let rsq = Square(rem.trailing_zeros() as u8);
+                            let asq = Square(add.trailing_zeros() as u8);
+                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
+                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
+                            sub_add_l1(acc, weights.ft_row(rf), weights.ft_row(af));
+                            rem &= rem - 1;
+                            add &= add - 1;
+                        }
+                        while rem != 0 {
+                            let rsq = Square(rem.trailing_zeros() as u8);
+                            let rf = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
+                            sub_l1(acc, weights.ft_row(rf));
+                            rem &= rem - 1;
+                        }
+                        while add != 0 {
+                            let asq = Square(add.trailing_zeros() as u8);
+                            let af = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
+                            add_l1(acc, weights.ft_row(af));
+                            add &= add - 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        entry.color_bb = pos.color_bb;
+        entry.piece_bb = pos.piece_bb;
+        entry.threats = pos.threats;
+        self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
+    }
+
     pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
         self.refresh_side(Color::White, pos, weights);
         self.refresh_side(Color::Black, pos, weights);
+    }
+
+    pub fn refresh_cached(&mut self, pos: &Position, weights: &NnueWeights, finny: &mut FinnyTable) {
+        self.refresh_side_cached(Color::White, pos, weights, finny);
+        self.refresh_side_cached(Color::Black, pos, weights, finny);
     }
 
     /// Copies only the active `..l1` accumulator lanes from `src`.
@@ -285,6 +478,31 @@ impl Accumulator {
         next: &Position,
         weights: &NnueWeights,
     ) {
+        self.update_from_inner(src, prev, mv, next, weights, None);
+    }
+
+    /// Incremental move update using `finny` whenever a perspective crosses a king bucket.
+    pub fn update_from_cached(
+        &mut self,
+        src: &Accumulator,
+        prev: &Position,
+        mv: Move,
+        next: &Position,
+        weights: &NnueWeights,
+        finny: &mut FinnyTable,
+    ) {
+        self.update_from_inner(src, prev, mv, next, weights, Some(finny));
+    }
+
+    fn update_from_inner(
+        &mut self,
+        src: &Accumulator,
+        prev: &Position,
+        mv: Move,
+        next: &Position,
+        weights: &NnueWeights,
+        mut finny: Option<&mut FinnyTable>,
+    ) {
         let us = prev.side;
         let them = us.flip();
         let from = mv.from();
@@ -300,10 +518,18 @@ impl Accumulator {
         let refresh_w = (w_kb_prev, w_mir_prev) != (w_kb_next, w_mir_next);
         let refresh_b = (b_kb_prev, b_mir_prev) != (b_kb_next, b_mir_next);
         if refresh_w {
-            self.refresh_side(Color::White, next, weights);
+            if let Some(cache) = finny.as_deref_mut() {
+                self.refresh_side_cached(Color::White, next, weights, cache);
+            } else {
+                self.refresh_side(Color::White, next, weights);
+            }
         }
         if refresh_b {
-            self.refresh_side(Color::Black, next, weights);
+            if let Some(cache) = finny {
+                self.refresh_side_cached(Color::Black, next, weights, cache);
+            } else {
+                self.refresh_side(Color::Black, next, weights);
+            }
         }
         if refresh_w && refresh_b {
             return;
