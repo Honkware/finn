@@ -243,8 +243,6 @@ pub fn clamp_bounds_from_probe_with_phase(probe: &TacticalProbe, total_pieces: u
         base_margin.min(250)
     } else if total_pieces <= 10 && probe.depth >= 12 {
         base_margin.min(380)
-    } else if probe.depth >= 12 {
-        base_margin.min(480)
     } else if total_pieces <= 10 {
         ((base_margin as f32) * 0.70).round() as i32
     } else {

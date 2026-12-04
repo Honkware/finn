@@ -79,15 +79,15 @@ pub fn allocate_time_with_context(
 
     let u_term = uncertainty
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or(0.0, |u| ((u - 0.25) * 0.60).clamp(-0.15, 0.20));
+        .map_or(0.0, |u| ((u - 0.25) * 0.60).clamp(-0.05, 0.08));
     let e_term = policy_entropy
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or(0.0, |e| ((e - 1.80) * 0.12).clamp(-0.12, 0.18));
-    let complexity = f64::from((1.0 + u_term + e_term).clamp(0.75, 1.35));
+        .map_or(0.0, |e| ((e - 1.80) * 0.12).clamp(-0.04, 0.06));
+    let complexity = f64::from((1.0 + u_term + e_term).clamp(0.92, 1.12));
 
     let base = (usable as f64 / horizon) + (inc as f64 * 0.75);
     let max_hard = (usable as f64 * 0.45).max(1.0);
-    let soft = (base * complexity).clamp(1.0, max_hard * 0.80) as u64;
+    let soft = (base * complexity).clamp(1.0, max_hard * 0.75) as u64;
     let hard = (base * 2.2 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
 
     Some(TimeBudget {

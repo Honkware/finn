@@ -3326,28 +3326,6 @@ fn cpu_root_ab_worker(
                             if let Some(nid) = arena.lookup_node(pv_pos.hash) {
                                 let floor = (0.30 - 0.025 * ply_off as f32).max(0.14);
                                 mcgs.boost_edge_prior(nid, entry.best_move, floor);
-                                if ply_off < 3 && probe.depth >= 8 {
-                                    let pnode = arena.node(nid);
-                                    if pnode.is_expanded() {
-                                        for pedge in arena.edges(pnode) {
-                                            if pedge.mv == entry.best_move {
-                                                if pedge.child_id().is_none()
-                                                    && let Some((created, _)) =
-                                                        arena.get_or_create_node(next_pos.hash)
-                                                    && let Err(_actual) = pedge.child.compare_exchange(
-                                                        NodeId::NONE.0,
-                                                        created.0,
-                                                        Ordering::AcqRel,
-                                                        Ordering::Acquire,
-                                                    )
-                                                {
-                                                    // Peer worker linked child node concurrently.
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
                             }
                             pv_pos = next_pos;
                         }

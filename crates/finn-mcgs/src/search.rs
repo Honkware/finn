@@ -434,7 +434,7 @@ impl McgsSearch {
             let ev = edge.visits.load(Ordering::Relaxed);
             let eif = edge.in_flight.load(Ordering::Relaxed) as u32;
             n_sum = n_sum.saturating_add(ev.saturating_add(eif));
-            if ev > 0 || eif > 0 {
+            if ev > 0 {
                 visited_policy_sum += edge.prior();
             }
             let cid = edge.child_id();
@@ -478,8 +478,6 @@ impl McgsSearch {
 
         let mut best_idx: Option<usize> = None;
         let mut best_score = f32::NEG_INFINITY;
-        let mut best_busy_idx: Option<usize> = None;
-        let mut best_busy_score = f32::NEG_INFINITY;
 
         // Fallback if every child is ProvedWin (forced loss for us): delay mate as long as possible.
         let mut best_loss_idx = 0usize;
@@ -563,20 +561,13 @@ impl McgsSearch {
                 0.0
             };
             let score = q + u + child_sigma_bonus;
-            let is_unexpanded_in_flight =
-                eif > 0 && (ev == 0 || child_opt.is_some_and(|c| !c.is_expanded()));
-            if is_unexpanded_in_flight {
-                if score > best_busy_score {
-                    best_busy_score = score;
-                    best_busy_idx = Some(i);
-                }
-            } else if score > best_score {
+            if score > best_score {
                 best_score = score;
                 best_idx = Some(i);
             }
         }
 
-        best_idx.or(best_busy_idx).unwrap_or(best_loss_idx)
+        best_idx.unwrap_or(best_loss_idx)
     }
 
     /// Computes edge value from parent's perspective, blending deeper transposed child Q
@@ -1109,7 +1100,6 @@ impl McgsSearch {
             visits: u32,
             q: f32,
             prior: f32,
-            var_eff: f32,
             bound_kind: BoundKind,
             bound_ply: i16,
             clamped_down: bool,
@@ -1220,19 +1210,6 @@ impl McgsSearch {
                 }
             };
 
-            let var_eff = if !immediate_draw
-                && let Some(child) = child_opt
-                && child.visits.load(Ordering::Relaxed) > 0
-            {
-                let [w, _d, l] = child.avg_wdl();
-                let q_c = w - l;
-                let var_wdl = (w + l - q_c * q_c).clamp(0.04, 1.0);
-                let s_ep = child.uncertainty().clamp(0.0, 0.75);
-                (var_wdl + 0.25 * s_ep * s_ep).clamp(0.04, 1.25)
-            } else {
-                0.25
-            };
-
             if visits > max_visits_non_losing {
                 max_visits_non_losing = visits;
             }
@@ -1246,7 +1223,6 @@ impl McgsSearch {
                 visits,
                 q,
                 prior,
-                var_eff,
                 bound_kind,
                 bound_ply,
                 clamped_down,
@@ -1300,8 +1276,7 @@ impl McgsSearch {
 
         let min_visits = ((ref_max_visits as f32) * 0.15).ceil().max(1.0) as u32;
         let lcb_score = |c: &Candidate| -> f32 {
-            let se = (c.var_eff / (c.visits.max(1) as f32)).sqrt();
-            let penalty = (0.85 * se).min(0.08);
+            let penalty = (0.15 / (c.visits.max(1) as f32).sqrt()).min(0.08);
             c.q - penalty
         };
         let mut chosen: Option<&Candidate> = None;

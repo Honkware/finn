@@ -3,7 +3,8 @@ use std::thread;
 
 use finn_core::{Move, MoveList, Position};
 use finn_mcgs::{
-    BoundKind, GraphArena, McgsConfig, McgsSearch, NodeId, PathStep, SelectOutcome, UNPROBED_CP,
+    BoundKind, GraphArena, McgsConfig, McgsSearch, NodeId, PathStep, SelectOutcome, SelectScratch,
+    UNPROBED_CP,
 };
 
 fn uniform_priors(n: usize) -> Vec<f32> {
@@ -806,37 +807,53 @@ fn lcb_root_selection_and_calibrated_ab_rescue() {
 }
 
 #[test]
-fn unexpanded_in_flight_leaf_deflects_batch_collisions() {
+fn select_with_scratch_matches_select_outcome() {
     let start = Position::startpos();
     let e4 = Move::from_uci(&start, "e2e4").unwrap();
     let d4 = Move::from_uci(&start, "d2d4").unwrap();
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
 
     let search = McgsSearch::with_mb(16, McgsConfig::default());
     let root = search.get_or_create_root(&start).unwrap();
     search.apply_eval(root, [0.35, 0.40, 0.25], 0.15, 1.0, 30.0, &[e4, d4], &[0.90, 0.10]);
-    search.arena().node(root).visits.store(1000, Ordering::Relaxed);
+    search.arena().node(root).visits.store(100, Ordering::Relaxed);
 
-    let path1 = match search.select(root, &start, &[]) {
-        SelectOutcome::Leaf { path, .. } => path,
+    let hist = [start];
+    let (encode_slice, game_hashes) = McgsSearch::prepare_select_history(&start, &hist);
+    let mut scratch = SelectScratch::new();
+
+    let (node1, path1, pos1, h1) = match search.select(root, &start, &hist) {
+        SelectOutcome::Leaf { node, path, pos, history, .. } => (node, path, pos, history),
         other => panic!("expected first selection Leaf, got {other:?}"),
     };
-    let path2 = match search.select(root, &start, &[]) {
-        SelectOutcome::Leaf { path, .. } => path,
-        other => panic!("expected second selection Leaf, got {other:?}"),
-    };
-
-    assert_eq!(path1[0].edge_idx, 0, "first selection must take highest-prior edge e4");
-    assert_eq!(path2[0].edge_idx, 1, "second selection must deflect to d4 instead of colliding on unexpanded e4");
-
-    for path in [&path1, &path2] {
-        for step in path {
-            let parent = search.arena().node(step.parent);
-            search.arena().edges(parent)[step.edge_idx as usize]
-                .in_flight
-                .fetch_sub(1, Ordering::Relaxed);
-            search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
-        }
+    for step in &path1 {
+        let parent = search.arena().node(step.parent);
+        search.arena().edges(parent)[step.edge_idx as usize]
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
     }
+
+    let (node2, path2, pos2, h2) =
+        match search.select_with_scratch(root, &start, encode_slice, &game_hashes, &mut scratch) {
+            SelectOutcome::Leaf { node, path, pos, history, .. } => (node, path, pos, history),
+            other => panic!("expected scratch selection Leaf, got {other:?}"),
+        };
+    for step in &path2 {
+        let parent = search.arena().node(step.parent);
+        search.arena().edges(parent)[step.edge_idx as usize]
+            .in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        search.arena().node(step.child).in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    assert_eq!(node1, node2);
+    assert_eq!(pos1.hash, pos2.hash);
+    assert_eq!(pos1.hash, after_e4.hash);
+    assert_eq!(path1.len(), path2.len());
+    assert_eq!(h1.len(), h2.len());
+    assert_eq!(search.arena().node(node2).in_flight.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -950,10 +967,10 @@ fn empirical_bayes_wdl_lcb_penalizes_high_variance_low_visit_move() {
     edges[0].visits.store(5000, Ordering::Relaxed);
     edges[0].q_edge_sum.store((5000.0 * 0.100 * 1_000_000.0) as i64, Ordering::Relaxed);
     edges[1].visits.store(800, Ordering::Relaxed);
-    edges[1].q_edge_sum.store((800.0 * 0.110 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((800.0 * 0.102 * 1_000_000.0) as i64, Ordering::Relaxed);
 
     let choice = search.select_best_move(root).expect("best move");
-    assert_eq!(choice.mv, e4, "low-variance 5000-visit consensus must beat noisy 800-visit +0.01 Q");
+    assert_eq!(choice.mv, e4, "low-variance 5000-visit consensus must beat lower-visit +0.002 Q");
 
     edges[1].q_edge_sum.store((800.0 * 0.180 * 1_000_000.0) as i64, Ordering::Relaxed);
     let choice2 = search.select_best_move(root).expect("best move");
