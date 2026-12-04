@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -250,7 +249,7 @@ class MuonAdamW(Optimizer):
 
             muon_buckets: dict[
                 tuple[int, int, torch.dtype, torch.device, int],
-                list[tuple[torch.Tensor, torch.Tensor, bool]],
+                list[tuple[torch.Tensor, torch.Tensor]],
             ] = {}
             adamw_buckets: dict[
                 tuple[int, torch.dtype, torch.device, bool],
@@ -281,9 +280,8 @@ class MuonAdamW(Optimizer):
                     if normuon_beta2 > 0.0 and "second_moment" not in state:
                         v_shape = (m_dim, 1) if m_dim >= n_dim else (1, n_dim)
                         state["second_moment"] = torch.zeros(v_shape, dtype=torch.float32, device=p.device)
-                    r, c = (n_dim, m_dim) if m_dim > n_dim else (m_dim, n_dim)
-                    bkey = (r, c, p.dtype, p.device, int(state["step"]))
-                    muon_buckets.setdefault(bkey, []).append((p, grad, m_dim > n_dim))
+                    bkey = (m_dim, n_dim, p.dtype, p.device, int(state["step"]))
+                    muon_buckets.setdefault(bkey, []).append((p, grad))
                 else:
                     if "step" not in state:
                         state["step"] = 0
@@ -302,10 +300,11 @@ class MuonAdamW(Optimizer):
                     abucket[2].append(state["exp_avg"])
                     abucket[3].append(state["exp_avg_sq"])
 
-            for (r, c, dtype, dev, prev_step), items in muon_buckets.items():
+            for (m_dim, n_dim, dtype, dev, prev_step), items in muon_buckets.items():
                 step_num = prev_step + 1
-                p_list = [p for p, _, _ in items]
-                g_list = [g for _, g, _ in items]
+                tr = m_dim > n_dim
+                p_list = [p for p, _ in items]
+                g_list = [g for _, g in items]
                 buf_list = [self.state[p]["momentum_buffer"] for p in p_list]
                 for p in p_list:
                     self.state[p]["step"] = step_num
@@ -316,20 +315,20 @@ class MuonAdamW(Optimizer):
 
                 work_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
                 x_stack = torch.stack(
-                    [(u.T if tr else u).to(dtype=work_dtype) for u, (_, _, tr) in zip(updates, items, strict=True)],
+                    [(u.T if tr else u).to(dtype=work_dtype) for u in updates],
                     dim=0,
                 )
                 if normuon_beta2 > 0.0:
                     v_stack = torch.stack(
                         [
                             (self.state[p]["second_moment"].T if tr else self.state[p]["second_moment"])
-                            for p, _, tr in items
+                            for p in p_list
                         ],
                         dim=0,
                     )
                 else:
                     v_stack = torch.empty((len(items), 1, 1), dtype=torch.float32, device=dev)
-                reduce_dim = -1 if r == c else -2
+                reduce_dim = -1 if m_dim == n_dim else -2
 
                 orth_stack, v_new_stack = _batched_muon_bucket_core(
                     x_stack,
@@ -344,13 +343,13 @@ class MuonAdamW(Optimizer):
 
                 orth_typed = orth_stack.to(dtype=dtype)
                 orth_list: list[torch.Tensor] = []
-                for idx, (p, _, tr) in enumerate(items):
+                for idx, p in enumerate(p_list):
                     if normuon_beta2 > 0.0:
                         v_dst = self.state[p]["second_moment"]
                         v_dst.copy_(v_new_stack[idx].T if tr else v_new_stack[idx])
                     orth_list.append(orth_typed[idx].T if tr else orth_typed[idx])
 
-                aspect_scale = math.sqrt(c / r)
+                aspect_scale = max(1.0, m_dim / n_dim) ** 0.5
                 if wd != 0.0:
                     torch._foreach_mul_(p_list, 1.0 - lr * wd)
                 torch._foreach_add_(p_list, orth_list, alpha=-lr * aspect_scale)
