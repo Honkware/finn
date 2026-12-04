@@ -86,6 +86,9 @@ def compute_multitask_loss_tensors(
     cfg: LossConfig = LossConfig(),
     *,
     hard_mine_gamma: float = 0.0,
+    optimistic_policy_alpha: float = 0.0,
+    optimistic_policy_temp: float = 0.25,
+    tier2_amortize_weight: float = 0.0,
     use_tier2: bool = True,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute weighted losses returning detached 0-d GPU tensors to avoid per-step host sync."""
@@ -112,6 +115,16 @@ def compute_multitask_loss_tensors(
         sample_w = sample_w * (surprise / scale).clamp(0.25, 4.0).pow(hard_mine_gamma)
     norm_w = sample_w / sample_w.mean().clamp_min(1e-6)
 
+    if optimistic_policy_alpha > 0.0:
+        opt_temp = max(1e-3, float(optimistic_policy_temp))
+        adv = (q_target - q_pred.detach()).clamp(-1.0, 1.0)
+        exp_w = torch.exp((adv / opt_temp).clamp(-2.0, 2.0)).clamp(0.25, 4.0)
+        opt_scale = (1.0 + float(optimistic_policy_alpha) * (exp_w - 1.0)).clamp(0.25, 4.0)
+        pol_w = norm_w * opt_scale
+        pol_w = pol_w / pol_w.mean().clamp_min(1e-6)
+    else:
+        pol_w = norm_w
+
     mlh_per = F.huber_loss(
         out_t2.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
     )
@@ -119,7 +132,7 @@ def compute_multitask_loss_tensors(
     wdl_loss = (wdl_t2_per * norm_w).mean()
     wdl_t1_loss = (wdl_t1_per * norm_w).mean() if use_tier2 else wdl_loss
     het_loss = (het_nll_per * norm_w).mean()
-    policy_loss = (policy_per * norm_w).mean()
+    policy_loss = (policy_per * pol_w).mean()
     mlh_loss = (mlh_per * norm_w).mean()
 
     if use_tier2:
@@ -133,7 +146,7 @@ def compute_multitask_loss_tensors(
         mlh_t1_per = F.huber_loss(
             out_t1.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
         )
-        policy_t1_loss = (policy_t1_per * norm_w).mean()
+        policy_t1_loss = (policy_t1_per * pol_w).mean()
         het_t1_loss = (het_t1_per * norm_w).mean()
         mlh_t1_loss = (mlh_t1_per * norm_w).mean()
 
@@ -150,11 +163,21 @@ def compute_multitask_loss_tensors(
         ).sum(dim=-1)
         cons_per = easy_gate * (cons_wdl + 0.5 * cons_pol)
         consistency_loss = (cons_per * norm_w).mean()
+
+        if tier2_amortize_weight > 0.0:
+            err_t1 = (q_pred_t1.detach() - q_target).abs()
+            err_t2 = (q_pred.detach() - q_target).abs()
+            amort_gate = torch.sigmoid(4.0 * (err_t1 - err_t2))
+            amort_per = amort_gate * (cons_wdl + 0.5 * cons_pol)
+            amortize_loss = (amort_per * norm_w).mean()
+        else:
+            amortize_loss = wdl_loss.new_zeros(())
     else:
         policy_t1_loss = wdl_loss.new_zeros(())
         het_t1_loss = wdl_loss.new_zeros(())
         mlh_t1_loss = wdl_loss.new_zeros(())
         consistency_loss = wdl_loss.new_zeros(())
+        amortize_loss = wdl_loss.new_zeros(())
 
     total = (
         cfg.wdl_weight * wdl_loss
@@ -166,6 +189,7 @@ def compute_multitask_loss_tensors(
         + cfg.tier1_uncertainty_weight * het_t1_loss
         + cfg.tier1_mlh_weight * mlh_t1_loss
         + cfg.consistency_weight * consistency_loss
+        + tier2_amortize_weight * amortize_loss
     )
     metrics_t = {
         "total": total.detach(),
@@ -174,6 +198,7 @@ def compute_multitask_loss_tensors(
         "policy": policy_loss.detach(),
         "mlh": mlh_loss.detach(),
         "consistency": consistency_loss.detach(),
+        "amortize": amortize_loss.detach(),
     }
     return total, metrics_t
 
@@ -185,6 +210,9 @@ def compute_multitask_loss(
     cfg: LossConfig = LossConfig(),
     *,
     hard_mine_gamma: float = 0.0,
+    optimistic_policy_alpha: float = 0.0,
+    optimistic_policy_temp: float = 0.25,
+    tier2_amortize_weight: float = 0.0,
     use_tier2: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute weighted WDL CE, heteroscedastic NLL, policy KL/CE, MLH Huber, and Tier-1->2 consistency."""
@@ -194,6 +222,9 @@ def compute_multitask_loss(
         batch,
         cfg=cfg,
         hard_mine_gamma=hard_mine_gamma,
+        optimistic_policy_alpha=optimistic_policy_alpha,
+        optimistic_policy_temp=optimistic_policy_temp,
+        tier2_amortize_weight=tier2_amortize_weight,
         use_tier2=use_tier2,
     )
     return total, {k: float(v.item()) for k, v in metrics_t.items()}
@@ -825,7 +856,9 @@ def wsd_lr_multiplier(
         return 1.0
     if warmup_steps > 0 and step < warmup_steps:
         return float(step + 1) / float(warmup_steps)
-    decay_steps = max(1, int(round(total_steps * min(0.5, max(0.0, decay_frac)))))
+    if decay_frac <= 0.0:
+        return 1.0
+    decay_steps = max(1, int(round(total_steps * min(1.0, decay_frac))))
     decay_start = max(warmup_steps, total_steps - decay_steps)
     if step < decay_start:
         return 1.0
@@ -861,6 +894,7 @@ def train_stage1(
     quant_mode: str = "int8",
     resume_ckpt: Path | None = None,
     save_ckpt: Path | None = None,
+    save_predecay_ckpt: Path | None = None,
     save_every: int = 0,
     max_ram_shards: int = 0,
     log_every: int = 0,
@@ -871,7 +905,12 @@ def train_stage1(
     ema_decay: float = 0.0,
     ema_every: int = 1,
     use_fp8: bool = False,
+    fp8_backend: str = "native",
     fp8_bf16_cooldown: bool = False,
+    normuon_beta2: float = 0.0,
+    optimistic_policy_alpha: float = 0.0,
+    optimistic_policy_temp: float = 0.25,
+    tier2_amortize_weight: float = 0.0,
     teacher_ckpt: Path | None = None,
     teacher_config: str = "frontier",
     distill_alpha: float = 0.0,
@@ -881,6 +920,8 @@ def train_stage1(
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT/FP8."""
     if not smoke and data_path is None:
         raise ValueError("pass either data_path or smoke=True")
+    if fp8_backend not in ("native", "torchao"):
+        raise ValueError(f"unsupported fp8_backend {fp8_backend!r}; choose 'native' or 'torchao'")
 
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -908,13 +949,22 @@ def train_stage1(
         with torch.no_grad():
             model.input_proj.weight[:, 108].zero_()
 
-    plain_ref_keys: set[str] | None = set(model.state_dict().keys()) if use_fp8 else None
+    plain_ref_keys: set[str] | None = None
     fp8_active = False
+    fp8_mode = "none"
     if use_fp8:
         if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
             print("fp8 requested but CUDA SM >= 8.9 unavailable; using bf16 fallback.", flush=True)
         elif qat_start_step is not None:
             print("fp8 requested alongside qat_start_step; keeping bf16 for QAT stability.", flush=True)
+        elif fp8_backend == "native":
+            n_fp8_mods = model.set_fp8(True)
+            fp8_active = True
+            fp8_mode = "native"
+            print(
+                f"fp8 dynamic training enabled via native scaled_mm ({n_fp8_mods} modules).",
+                flush=True,
+            )
         else:
             try:
                 from torchao.float8 import Float8LinearConfig, convert_to_float8_training
@@ -936,13 +986,14 @@ def train_stage1(
                         and mod.out_features % 16 == 0
                     )
 
+                ref_keys = set(model.state_dict().keys())
                 convert_to_float8_training(model, config=fp8_cfg, module_filter_fn=_fp8_filter)
+                plain_ref_keys = ref_keys
                 fp8_active = True
+                fp8_mode = "torchao"
                 print("fp8 dynamic training enabled via torchao.", flush=True)
             except ImportError:
                 print("fp8 requested but torchao not installed; using bf16 fallback.", flush=True)
-    if not fp8_active:
-        plain_ref_keys = None
 
     use_ema = 0.0 < ema_decay < 1.0
     raw_state = model.state_dict()
@@ -979,6 +1030,7 @@ def train_stage1(
         lr=lr,
         adamw_lr=adamw_lr,
         weight_decay=weight_decay,
+        normuon_beta2=normuon_beta2,
     )
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
@@ -1145,8 +1197,11 @@ def train_stage1(
             weight_boost=active_weight_boost,
         )
 
-    decay_steps_wsd = max(1, int(round(steps * min(0.5, max(0.0, decay_frac)))))
-    decay_start_wsd = max(warmup_steps, steps - decay_steps_wsd)
+    if decay_frac <= 0.0:
+        decay_start_wsd = steps
+    else:
+        decay_steps_wsd = max(1, int(round(steps * min(1.0, decay_frac))))
+        decay_start_wsd = max(warmup_steps, steps - decay_steps_wsd)
     tier2_rng = random.Random(seed ^ 0x517CC1B7)
     cooldown_switched = False
 
@@ -1171,6 +1226,27 @@ def train_stage1(
             in_wsd_decay = lr_schedule == "wsd" and step >= decay_start_wsd
             if in_wsd_decay and not cooldown_switched:
                 cooldown_switched = True
+                if save_predecay_ckpt is not None:
+                    save_predecay_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_pre = save_predecay_ckpt.with_suffix(".pt.tmp")
+                    pre_model_sd = (
+                        {
+                            k: v.detach()
+                            for k, v in model.state_dict().items()
+                            if k in plain_ref_keys and isinstance(v, torch.Tensor)
+                        }
+                        if plain_ref_keys is not None
+                        else model.state_dict()
+                    )
+                    pre_payload: dict[str, object] = {"model": pre_model_sd, "step": step}
+                    if ema_state is not None:
+                        pre_payload["ema_model"] = ema_state
+                    torch.save(pre_payload, tmp_pre)
+                    tmp_pre.replace(save_predecay_ckpt)
+                    print(
+                        f"saved pre-decay checkpoint @ step {step}: {save_predecay_ckpt}",
+                        flush=True,
+                    )
                 if cooldown_decided_keep is not None or cooldown_weight_boost > 1.0:
                     if cooldown_decided_keep is not None:
                         active_keep_prob = float(cooldown_decided_keep)
@@ -1195,9 +1271,12 @@ def train_stage1(
                         flush=True,
                     )
                 if fp8_active and fp8_bf16_cooldown:
-                    n_unwrapped = _unwrap_fp8_linear_inplace(model)
+                    if fp8_mode == "native":
+                        n_unwrapped = model.set_fp8(False)
+                    else:
+                        n_unwrapped = _unwrap_fp8_linear_inplace(model)
                     fp8_active = False
-                    if ema_state is not None:
+                    if fp8_mode == "torchao" and ema_state is not None:
                         cur_sd = model.state_dict()
                         ema_float_dst.clear()
                         ema_float_src.clear()
@@ -1220,7 +1299,7 @@ def train_stage1(
                     runner_t2 = _build_runner(True)
                     print(
                         f"wsd cooldown switched to full BF16 @ step {step + 1} "
-                        f"(unwrapped {n_unwrapped} FP8 Linear layers).",
+                        f"({fp8_mode}: disabled {n_unwrapped} FP8 modules/layers).",
                         flush=True,
                     )
 
@@ -1309,6 +1388,9 @@ def train_stage1(
                     batch,
                     cfg=loss_cfg,
                     hard_mine_gamma=hard_mine_gamma,
+                    optimistic_policy_alpha=optimistic_policy_alpha,
+                    optimistic_policy_temp=optimistic_policy_temp,
+                    tier2_amortize_weight=tier2_amortize_weight,
                     use_tier2=step_tier2,
                 )
                 if teacher_model is not None and distill_alpha > 0.0:
@@ -1436,8 +1518,10 @@ def train_stage1(
         torch.save(final_payload, save_ckpt)
 
     if output_finn is not None:
-        if fp8_active:
-            assert plain_ref_keys is not None
+        if fp8_active and fp8_mode == "native":
+            model.set_fp8(False)
+            fp8_active = False
+        if fp8_active and plain_ref_keys is not None:
             export_model = LoopedSmolgenNet(cfg).to(device="cpu")
             clean_sd = (
                 {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in ema_state.items()}
@@ -1528,6 +1612,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--qat-start-step", type=int, default=None)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
     parser.add_argument("--save-ckpt", type=Path, default=None)
+    parser.add_argument(
+        "--save-predecay-ckpt",
+        type=Path,
+        default=None,
+        help="Optional atomic checkpoint snapshot saved immediately before entering WSD decay",
+    )
     parser.add_argument("--save-every", type=int, default=0, help="Periodic checkpoint interval in steps")
     parser.add_argument("--max-ram-shards", type=int, default=0, help="Rotate through N shards at a time to bound host RAM (0=load all)")
     parser.add_argument("--log-every", type=int, default=50)
@@ -1565,12 +1655,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fp8",
         action="store_true",
-        help="Enable optional torchao dynamic tensorwise FP8 training on SM >= 8.9 GPUs",
+        help="Enable optional dynamic tensorwise FP8 training on SM >= 8.9 GPUs",
+    )
+    parser.add_argument(
+        "--fp8-backend",
+        choices=("native", "torchao"),
+        default="native",
+        help="Dynamic FP8 Linear backend when --fp8 is set (default=native scaled_mm)",
     )
     parser.add_argument(
         "--fp8-bf16-cooldown",
         action="store_true",
-        help="Unwrap FP8 Linear layers back to full BF16 in-place upon entering WSD decay",
+        help="Switch FP8 Linear layers back to full BF16 in-place upon entering WSD decay",
+    )
+    parser.add_argument(
+        "--normuon-beta2",
+        type=float,
+        default=0.0,
+        help="Optional NorMuon row-norm EMA beta2 for MuonAdamW (0=disabled, e.g. 0.95)",
+    )
+    parser.add_argument(
+        "--optimistic-policy-alpha",
+        type=float,
+        default=0.0,
+        help="Advantage-weighted optimistic policy weighting blend (0=disabled)",
+    )
+    parser.add_argument(
+        "--optimistic-policy-temp",
+        type=float,
+        default=0.25,
+        help="Temperature for optimistic policy advantage scaling",
+    )
+    parser.add_argument(
+        "--tier2-amortize-weight",
+        type=float,
+        default=0.0,
+        help="Asymmetric Tier-2->Tier-1 tactical skill-gain amortization weight (0=disabled)",
     )
     parser.add_argument(
         "--teacher-ckpt",
@@ -1629,6 +1749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         qat_start_step=args.qat_start_step,
         resume_ckpt=args.resume_ckpt,
         save_ckpt=args.save_ckpt,
+        save_predecay_ckpt=args.save_predecay_ckpt,
         save_every=args.save_every,
         max_ram_shards=args.max_ram_shards,
         log_every=args.log_every,
@@ -1641,7 +1762,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         ema_decay=args.ema_decay,
         ema_every=args.ema_every,
         use_fp8=args.fp8,
+        fp8_backend=args.fp8_backend,
         fp8_bf16_cooldown=args.fp8_bf16_cooldown,
+        normuon_beta2=args.normuon_beta2,
+        optimistic_policy_alpha=args.optimistic_policy_alpha,
+        optimistic_policy_temp=args.optimistic_policy_temp,
+        tier2_amortize_weight=args.tier2_amortize_weight,
         teacher_ckpt=args.teacher_ckpt,
         teacher_config=args.teacher_config,
         distill_alpha=args.distill_alpha,

@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from train.fp8 import can_use_fp8_linear, fp8_linear
+
 FINN_MAGIC = b"FINNWT01"
 FINN_FORMAT_VERSION = 1
 FINN_HEADER_SIZE = 64
@@ -219,6 +221,19 @@ class QatLinear(nn.Linear):
         return F.linear(x, weight, self.bias)
 
 
+def _linear_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    use_fp8: bool,
+) -> torch.Tensor:
+    if use_fp8 and can_use_fp8_linear(x, weight):
+        return fp8_linear(x, weight, bias)
+    w = weight if weight.dtype == x.dtype else weight.to(dtype=x.dtype)
+    b = None if bias is None else (bias if bias.dtype == x.dtype else bias.to(dtype=x.dtype))
+    return F.linear(x, w, b)
+
+
 class SmolgenAttention(nn.Module):
     """Multi-head self-attention with dynamic board-level Smolgen logit bias matching CUDA kernels."""
 
@@ -230,6 +245,7 @@ class SmolgenAttention(nn.Module):
         self.smolgen_hidden = cfg.smolgen_hidden
         self.smolgen_gen_sz = cfg.smolgen_gen_sz
         self.dropout = cfg.dropout
+        self.use_fp8_linear = False
 
         self.qkv = QatLinear(cfg.d_model, 3 * cfg.d_model, bias=False, qat_enabled=qat_enabled)
         self.out_proj = QatLinear(cfg.d_model, cfg.d_model, bias=False, qat_enabled=qat_enabled)
@@ -260,7 +276,12 @@ class SmolgenAttention(nn.Module):
             bsz, self.n_heads, BOARD_SQUARES, BOARD_SQUARES
         )
 
-        qkv = self.qkv(x).view(bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head)
+        if self.use_fp8_linear and not self.qkv.qat_enabled:
+            qkv = _linear_op(x, self.qkv.weight, None, True).view(
+                bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head
+            )
+        else:
+            qkv = self.qkv(x).view(bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head)
         q, k, v = qkv.unbind(dim=2)
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
@@ -274,6 +295,8 @@ class SmolgenAttention(nn.Module):
             dropout_p=self.dropout if self.training else 0.0,
         )
         merged = attn_out.transpose(1, 2).reshape(bsz, BOARD_SQUARES, self.d_model)
+        if self.use_fp8_linear and not self.out_proj.qat_enabled:
+            return _linear_op(merged, self.out_proj.weight, None, True)
         return self.out_proj(merged)
 
 
@@ -283,6 +306,7 @@ class TransformerBlock(nn.Module):
     def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
         super().__init__()
         self.qat_enabled = qat_enabled
+        self.use_fp8_linear = False
         self.norm_attn = RMSNorm(cfg.d_model)
         self.attn = SmolgenAttention(cfg, qat_enabled=qat_enabled)
         self.norm_ffn = RMSNorm(cfg.d_model)
@@ -294,7 +318,13 @@ class TransformerBlock(nn.Module):
     def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
         x = x + self.resid_drop(self.attn(self.norm_attn(x), smolgen_weight_gen))
         h = self.norm_ffn(x)
-        ffn = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
+        if not self.qat_enabled:
+            w_gu = torch.cat((self.w_gate.weight, self.w_up.weight), dim=0)
+            gu = _linear_op(h, w_gu, None, self.use_fp8_linear)
+            gate, up = gu.chunk(2, dim=-1)
+            ffn = _linear_op(F.silu(gate) * up, self.w_down.weight, None, self.use_fp8_linear)
+        else:
+            ffn = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
         return x + self.resid_drop(ffn)
 
 
@@ -442,6 +472,16 @@ class LoopedSmolgenNet(nn.Module):
 
     def forward(self, planes: torch.Tensor, k_loops: int | None = None) -> ModelOutput:
         return self.forward_full(planes, k_loops=k_loops)
+
+    def set_fp8(self, enabled: bool) -> int:
+        flag = bool(enabled)
+        count = 0
+        for root in (self.prelude, self.loop_blocks, self.coda):
+            for mod in root.modules():
+                if hasattr(mod, "use_fp8_linear"):
+                    mod.use_fp8_linear = flag
+                    count += 1
+        return count
 
 
 def _fnv1a_64(data: bytes) -> int:
