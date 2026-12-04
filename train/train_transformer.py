@@ -798,7 +798,7 @@ def train_stage1(
                 from torchao.float8 import Float8LinearConfig, convert_to_float8_training
 
                 try:
-                    fp8_cfg = Float8LinearConfig.from_recipe_name("rowwise")
+                    fp8_cfg = Float8LinearConfig.from_recipe_name("tensorwise")
                 except (AttributeError, TypeError, ValueError):
                     fp8_cfg = Float8LinearConfig()
                 fp8_skip = ("input_proj", "value_head", "policy_head", "smolgen_compress")
@@ -1292,7 +1292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--fp8",
         action="store_true",
-        help="Enable optional torchao dynamic rowwise FP8 training on SM >= 8.9 GPUs",
+        help="Enable optional torchao dynamic tensorwise FP8 training on SM >= 8.9 GPUs",
     )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
