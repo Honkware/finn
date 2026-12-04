@@ -199,6 +199,34 @@ def compute_multitask_loss(
     return total, {k: float(v.item()) for k, v in metrics_t.items()}
 
 
+def compute_distill_loss_tensor(
+    student: ModelOutput,
+    teacher: ModelOutput,
+    *,
+    temp: float = 1.5,
+) -> torch.Tensor:
+    """Compute temperature-scaled soft policy KL, WDL KL, MLH, and uncertainty distillation."""
+    t_scale = max(0.1, float(temp))
+    t_pol = F.softmax(teacher.policy_logits.float().detach() / t_scale, dim=-1)
+    s_log_pol = F.log_softmax(student.policy_logits.float() / t_scale, dim=-1)
+    pol_kl = (t_scale * t_scale) * F.kl_div(s_log_pol, t_pol, reduction="batchmean")
+
+    t_wdl = F.softmax(teacher.wdl_logits.float().detach(), dim=-1)
+    s_log_wdl = F.log_softmax(student.wdl_logits.float(), dim=-1)
+    wdl_kl = F.kl_div(s_log_wdl, t_wdl, reduction="batchmean")
+
+    mlh_loss = F.smooth_l1_loss(
+        student.mlh.float(),
+        teacher.mlh.float().detach(),
+        beta=5.0,
+    )
+    unc_loss = F.mse_loss(
+        student.uncertainty_logvar.float(),
+        teacher.uncertainty_logvar.float().detach(),
+    )
+    return pol_kl + 1.5 * wdl_kl + 0.002 * mlh_loss + 0.25 * unc_loss
+
+
 def _pack_dense_policy_top_k(dense: np.ndarray, top_k: int = 32) -> tuple[np.ndarray, np.ndarray]:
     n = int(dense.shape[0])
     k = max(1, min(int(top_k), POLICY_SIZE))
@@ -432,18 +460,40 @@ def _build_window_perm(
     *,
     decided_keep_prob: float = 1.0,
     decided_q_thresh: float = 0.96,
+    weight_boost: float = 1.0,
 ) -> torch.Tensor:
     n_total = len(dataset)
-    if decided_keep_prob >= 1.0 - 1e-6 or n_total == 0:
-        return torch.randperm(n_total, generator=perm_gen)
-    q_abs = (dataset.wdl[:, 0] - dataset.wdl[:, 2]).abs()
-    high_signal = (q_abs <= decided_q_thresh) | (dataset.weight > 1.0 + 1e-6)
-    if bool(high_signal.all()):
-        return torch.randperm(n_total, generator=perm_gen)
-    keep_rand = torch.rand((n_total,), generator=perm_gen) < decided_keep_prob
-    keep_idx = torch.nonzero(high_signal | keep_rand, as_tuple=False).squeeze(1)
-    if int(keep_idx.numel()) == 0:
-        return torch.randperm(n_total, generator=perm_gen)
+    if n_total == 0:
+        return torch.arange(0, dtype=torch.long)
+    if decided_keep_prob >= 1.0 - 1e-6:
+        keep_idx = torch.arange(n_total, dtype=torch.long)
+    else:
+        q_abs = (dataset.wdl[:, 0] - dataset.wdl[:, 2]).abs()
+        high_signal = (q_abs <= decided_q_thresh) | (dataset.weight > 1.0 + 1e-6)
+        if bool(high_signal.all()):
+            keep_idx = torch.arange(n_total, dtype=torch.long)
+        else:
+            keep_rand = torch.rand((n_total,), generator=perm_gen) < decided_keep_prob
+            keep_idx = torch.nonzero(high_signal | keep_rand, as_tuple=False).squeeze(1)
+            if int(keep_idx.numel()) == 0:
+                keep_idx = torch.arange(n_total, dtype=torch.long)
+
+    if weight_boost > 1.0 + 1e-6:
+        boost_idx = torch.nonzero(dataset.weight > 1.0 + 1e-6, as_tuple=False).squeeze(1)
+        if int(boost_idx.numel()) > 0:
+            extra_parts: list[torch.Tensor] = [keep_idx]
+            extra = weight_boost - 1.0
+            full_repeats = int(extra)
+            frac = extra - float(full_repeats)
+            for _ in range(full_repeats):
+                extra_parts.append(boost_idx)
+            if frac > 1e-6:
+                frac_mask = torch.rand((int(boost_idx.numel()),), generator=perm_gen) < frac
+                frac_idx = boost_idx[frac_mask]
+                if int(frac_idx.numel()) > 0:
+                    extra_parts.append(frac_idx)
+            keep_idx = torch.cat(extra_parts, dim=0)
+
     order = torch.randperm(int(keep_idx.numel()), generator=perm_gen)
     return keep_idx[order]
 
@@ -454,6 +504,7 @@ def _load_window_state(
     *,
     decided_keep_prob: float,
     decided_q_thresh: float,
+    weight_boost: float = 1.0,
 ) -> tuple[NpzShardDataset, torch.Tensor]:
     ds = NpzShardDataset(window_paths)
     gen = torch.Generator(device="cpu").manual_seed(window_seed)
@@ -462,8 +513,32 @@ def _load_window_state(
         gen,
         decided_keep_prob=decided_keep_prob,
         decided_q_thresh=decided_q_thresh,
+        weight_boost=weight_boost,
     )
     return ds, perm
+
+
+def _unwrap_fp8_linear_inplace(root: torch.nn.Module) -> int:
+    """Replace wrapped FP8 Linear layers back with plain nn.Linear keeping identical Parameter objects."""
+    replaced = 0
+    for name, child in list(root.named_children()):
+        if isinstance(child, torch.nn.Linear) and type(child) is not torch.nn.Linear:
+            has_bias = child.bias is not None
+            plain = torch.nn.Linear(
+                child.in_features,
+                child.out_features,
+                bias=has_bias,
+                device=child.weight.device,
+                dtype=child.weight.dtype,
+            )
+            plain.weight = child.weight
+            if has_bias:
+                plain.bias = child.bias
+            setattr(root, name, plain)
+            replaced += 1
+        else:
+            replaced += _unwrap_fp8_linear_inplace(child)
+    return replaced
 
 
 class _CudaBatchPrefetcher:
@@ -485,6 +560,7 @@ class _CudaBatchPrefetcher:
         perm_gen: torch.Generator,
         decided_keep_prob: float,
         decided_q_thresh: float,
+        weight_boost: float = 1.0,
     ) -> None:
         self._device = device
         self._batch_size = batch_size
@@ -500,6 +576,9 @@ class _CudaBatchPrefetcher:
         self._perm_gen = perm_gen
         self._decided_keep_prob = decided_keep_prob
         self._decided_q_thresh = decided_q_thresh
+        self._weight_boost = weight_boost
+        self._sampling_lock = threading.Lock()
+        self._resample_pending = False
 
         self._stream = torch.cuda.Stream(device=device)
         self._queue: queue.Queue[
@@ -512,6 +591,19 @@ class _CudaBatchPrefetcher:
         ) = None
         self._thread = threading.Thread(target=self._run, name="finn-cuda-prefetch", daemon=True)
         self._thread.start()
+
+    def set_sampling(
+        self,
+        *,
+        decided_keep_prob: float | None = None,
+        weight_boost: float | None = None,
+    ) -> None:
+        with self._sampling_lock:
+            if decided_keep_prob is not None:
+                self._decided_keep_prob = float(decided_keep_prob)
+            if weight_boost is not None:
+                self._weight_boost = float(weight_boost)
+            self._resample_pending = True
 
     def _next_window_paths(self) -> list[Path]:
         if not self._base_shards:
@@ -540,6 +632,25 @@ class _CudaBatchPrefetcher:
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
+                with self._sampling_lock:
+                    cur_keep = self._decided_keep_prob
+                    cur_boost = self._weight_boost
+                    need_resample = self._resample_pending
+                    self._resample_pending = False
+
+                if need_resample:
+                    self._perm = _build_window_perm(
+                        self._dataset,
+                        self._perm_gen,
+                        decided_keep_prob=cur_keep,
+                        decided_q_thresh=self._decided_q_thresh,
+                        weight_boost=cur_boost,
+                    )
+                    self._cursor = 0
+                    if self._next_window_fut is not None:
+                        self._next_window_fut.cancel()
+                        self._next_window_fut = None
+
                 n_perm = int(self._perm.numel())
                 exhausted = self._cursor >= n_perm or (
                     n_perm >= self._batch_size and self._cursor + self._batch_size > n_perm
@@ -555,15 +666,17 @@ class _CudaBatchPrefetcher:
                             self._dataset, self._perm = _load_window_state(
                                 win_paths,
                                 w_seed,
-                                decided_keep_prob=self._decided_keep_prob,
+                                decided_keep_prob=cur_keep,
                                 decided_q_thresh=self._decided_q_thresh,
+                                weight_boost=cur_boost,
                             )
                     else:
                         self._perm = _build_window_perm(
                             self._dataset,
                             self._perm_gen,
-                            decided_keep_prob=self._decided_keep_prob,
+                            decided_keep_prob=cur_keep,
                             decided_q_thresh=self._decided_q_thresh,
+                            weight_boost=cur_boost,
                         )
                     self._cursor = 0
                     n_perm = int(self._perm.numel())
@@ -579,8 +692,9 @@ class _CudaBatchPrefetcher:
                         _load_window_state,
                         win_paths,
                         w_seed,
-                        decided_keep_prob=self._decided_keep_prob,
+                        decided_keep_prob=cur_keep,
                         decided_q_thresh=self._decided_q_thresh,
+                        weight_boost=cur_boost,
                     )
 
                 end = min(n_perm, self._cursor + self._batch_size)
@@ -738,6 +852,8 @@ def train_stage1(
     tier2_prob: float = 1.0,
     decided_keep_prob: float = 1.0,
     decided_q_thresh: float = 0.96,
+    cooldown_decided_keep: float | None = None,
+    cooldown_weight_boost: float = 1.0,
     hard_mine_gamma: float = 0.0,
     qat_start_step: int | None = None,
     loss_cfg: LossConfig = LossConfig(),
@@ -749,11 +865,17 @@ def train_stage1(
     max_ram_shards: int = 0,
     log_every: int = 0,
     compile_model: bool = False,
+    compile_mode: str = "default",
     zero_history_init: bool = False,
     symmetric_stm: bool = False,
     ema_decay: float = 0.0,
     ema_every: int = 1,
     use_fp8: bool = False,
+    fp8_bf16_cooldown: bool = False,
+    teacher_ckpt: Path | None = None,
+    teacher_config: str = "frontier",
+    distill_alpha: float = 0.0,
+    distill_temp: float = 1.5,
     seed: int = 42,
 ) -> dict[str, float]:
     """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT/FP8."""
@@ -882,7 +1004,7 @@ def train_stage1(
     def _build_runner(use_t2: bool) -> torch.nn.Module:
         mod: torch.nn.Module = _DualTierRunner(model) if use_t2 else _Tier1OnlyRunner(model)
         if compile_model and device.type == "cuda":
-            return torch.compile(mod)
+            return torch.compile(mod, mode=compile_mode)
         return mod
 
     runner_t1: torch.nn.Module | None = None
@@ -891,6 +1013,57 @@ def train_stage1(
         runner_t1 = _build_runner(False)
     if tier2_start_step < steps or steps <= 0:
         runner_t2 = _build_runner(True)
+
+    teacher_model: LoopedSmolgenNet | None = None
+    teacher_t1: torch.nn.Module | None = None
+    teacher_t2: torch.nn.Module | None = None
+    if teacher_ckpt is not None and distill_alpha > 0.0:
+        if not teacher_ckpt.is_file():
+            raise FileNotFoundError(f"teacher_ckpt not found: {teacher_ckpt}")
+        if teacher_config == "frontier":
+            t_cfg = LoopedSmolgenConfig.frontier()
+        elif teacher_config == "looped_deep":
+            t_cfg = LoopedSmolgenConfig.looped_deep()
+        elif teacher_config == "medium":
+            t_cfg = LoopedSmolgenConfig.medium()
+        else:
+            t_cfg = LoopedSmolgenConfig.micro()
+        teacher_model = LoopedSmolgenNet(t_cfg).to(device)
+        t_ckpt = torch.load(teacher_ckpt, map_location=device, weights_only=True)
+        if isinstance(t_ckpt, dict) and "ema_model" in t_ckpt:
+            t_state = t_ckpt["ema_model"]
+        elif isinstance(t_ckpt, dict) and "model" in t_ckpt:
+            t_state = t_ckpt["model"]
+        else:
+            t_state = t_ckpt
+        teacher_model.load_state_dict(t_state)
+        teacher_model.eval()
+        for tp in teacher_model.parameters():
+            tp.requires_grad_(False)
+        print(
+            f"online distillation enabled: teacher={teacher_config} ckpt={teacher_ckpt} "
+            f"alpha={distill_alpha:.2f} temp={distill_temp:.2f}",
+            flush=True,
+        )
+
+    def _get_teacher_runner(use_t2: bool) -> torch.nn.Module:
+        nonlocal teacher_t1, teacher_t2
+        assert teacher_model is not None
+        if use_t2:
+            if teacher_t2 is None:
+                mod: torch.nn.Module = _DualTierRunner(teacher_model)
+                if compile_model and device.type == "cuda":
+                    teacher_t2 = torch.compile(mod, mode=compile_mode)
+                else:
+                    teacher_t2 = mod
+            return teacher_t2
+        if teacher_t1 is None:
+            mod = _Tier1OnlyRunner(teacher_model)
+            if compile_model and device.type == "cuda":
+                teacher_t1 = torch.compile(mod, mode=compile_mode)
+            else:
+                teacher_t1 = mod
+        return teacher_t1
 
     dataset: NpzShardDataset | None = None
     n_samples = 0
@@ -901,6 +1074,9 @@ def train_stage1(
     priority_shards: list[Path] = []
     shard_cursor = 0
     shard_rng = np.random.default_rng(seed)
+
+    active_keep_prob = float(decided_keep_prob)
+    active_weight_boost = 1.0
 
     def _load_next_window() -> None:
         nonlocal dataset, n_samples, perm, cursor, shard_cursor
@@ -920,8 +1096,9 @@ def train_stage1(
         perm = _build_window_perm(
             dataset,
             perm_gen,
-            decided_keep_prob=decided_keep_prob,
+            decided_keep_prob=active_keep_prob,
             decided_q_thresh=decided_q_thresh,
+            weight_boost=active_weight_boost,
         )
         cursor = 0
 
@@ -943,8 +1120,9 @@ def train_stage1(
             perm = _build_window_perm(
                 dataset,
                 perm_gen,
-                decided_keep_prob=decided_keep_prob,
+                decided_keep_prob=active_keep_prob,
                 decided_q_thresh=decided_q_thresh,
+                weight_boost=active_weight_boost,
             )
             cursor = 0
 
@@ -962,13 +1140,15 @@ def train_stage1(
             shard_cursor=shard_cursor,
             shard_rng=shard_rng,
             perm_gen=perm_gen,
-            decided_keep_prob=decided_keep_prob,
+            decided_keep_prob=active_keep_prob,
             decided_q_thresh=decided_q_thresh,
+            weight_boost=active_weight_boost,
         )
 
     decay_steps_wsd = max(1, int(round(steps * min(0.5, max(0.0, decay_frac)))))
     decay_start_wsd = max(warmup_steps, steps - decay_steps_wsd)
     tier2_rng = random.Random(seed ^ 0x517CC1B7)
+    cooldown_switched = False
 
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
@@ -981,12 +1161,69 @@ def train_stage1(
                 model.set_qat(True)
                 if compile_model and device.type == "cuda":
                     torch._dynamo.reset()
+                    teacher_t1 = None
+                    teacher_t2 = None
                 if runner_t1 is not None:
                     runner_t1 = _build_runner(False)
                 if runner_t2 is not None:
                     runner_t2 = _build_runner(True)
 
             in_wsd_decay = lr_schedule == "wsd" and step >= decay_start_wsd
+            if in_wsd_decay and not cooldown_switched:
+                cooldown_switched = True
+                if cooldown_decided_keep is not None or cooldown_weight_boost > 1.0:
+                    if cooldown_decided_keep is not None:
+                        active_keep_prob = float(cooldown_decided_keep)
+                    active_weight_boost = float(cooldown_weight_boost)
+                    if prefetcher is not None:
+                        prefetcher.set_sampling(
+                            decided_keep_prob=active_keep_prob,
+                            weight_boost=active_weight_boost,
+                        )
+                    elif dataset is not None:
+                        perm = _build_window_perm(
+                            dataset,
+                            perm_gen,
+                            decided_keep_prob=active_keep_prob,
+                            decided_q_thresh=decided_q_thresh,
+                            weight_boost=active_weight_boost,
+                        )
+                        cursor = 0
+                    print(
+                        f"wsd cooldown sampling active @ step {step + 1}: "
+                        f"decided_keep={active_keep_prob:.2f} weight_boost={active_weight_boost:.2f}",
+                        flush=True,
+                    )
+                if fp8_active and fp8_bf16_cooldown:
+                    n_unwrapped = _unwrap_fp8_linear_inplace(model)
+                    fp8_active = False
+                    if ema_state is not None:
+                        cur_sd = model.state_dict()
+                        ema_float_dst.clear()
+                        ema_float_src.clear()
+                        ema_nonfloat_dst.clear()
+                        ema_nonfloat_src.clear()
+                        for k, dst_t in ema_state.items():
+                            src_t = cur_sd[k]
+                            if src_t.is_floating_point():
+                                ema_float_dst.append(dst_t)
+                                ema_float_src.append(src_t)
+                            else:
+                                ema_nonfloat_dst.append(dst_t)
+                                ema_nonfloat_src.append(src_t)
+                        ema_src_all_f32 = all(t.dtype == torch.float32 for t in ema_float_src)
+                    if compile_model and device.type == "cuda":
+                        torch._dynamo.reset()
+                        teacher_t1 = None
+                        teacher_t2 = None
+                    runner_t1 = None
+                    runner_t2 = _build_runner(True)
+                    print(
+                        f"wsd cooldown switched to full BF16 @ step {step + 1} "
+                        f"(unwrapped {n_unwrapped} FP8 Linear layers).",
+                        flush=True,
+                    )
+
             if step < tier2_start_step:
                 step_tier2 = False
             elif tier2_prob >= 1.0 or in_wsd_decay or step + 1 == steps:
@@ -1035,8 +1272,9 @@ def train_stage1(
                         perm = _build_window_perm(
                             dataset,
                             perm_gen,
-                            decided_keep_prob=decided_keep_prob,
+                            decided_keep_prob=active_keep_prob,
                             decided_q_thresh=decided_q_thresh,
+                            weight_boost=active_weight_boost,
                         )
                         cursor = 0
                     n_perm = int(perm.numel())
@@ -1073,6 +1311,23 @@ def train_stage1(
                     hard_mine_gamma=hard_mine_gamma,
                     use_tier2=step_tier2,
                 )
+                if teacher_model is not None and distill_alpha > 0.0:
+                    with torch.no_grad():
+                        t_runner = _get_teacher_runner(step_tier2)
+                        t_out1, t_out2 = t_runner(batch.planes)
+                    d_loss = compute_distill_loss_tensor(
+                        out_t1, t_out1, temp=distill_temp
+                    )
+                    if step_tier2:
+                        d_loss = 0.5 * (
+                            d_loss
+                            + compute_distill_loss_tensor(
+                                out_t2, t_out2, temp=distill_temp
+                            )
+                        )
+                    loss = (1.0 - distill_alpha) * loss + distill_alpha * d_loss
+                    metrics_t["distill"] = d_loss.detach()
+                    metrics_t["total"] = loss.detach()
 
             loss.backward()
             if symmetric_stm and model.input_proj.weight.grad is not None:
@@ -1253,6 +1508,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="|W-L| threshold defining dead-decided positions when --decided-keep-prob < 1.0",
     )
     parser.add_argument(
+        "--cooldown-decided-keep",
+        type=float,
+        default=None,
+        help="Optional --decided-keep-prob override activated on entering WSD decay",
+    )
+    parser.add_argument(
+        "--cooldown-weight-boost",
+        type=float,
+        default=1.0,
+        help="Sampling multiplier for weight > 1 high-signal positions during WSD decay",
+    )
+    parser.add_argument(
         "--hard-mine-gamma",
         type=float,
         default=0.0,
@@ -1267,6 +1534,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-finn", type=Path, default=None)
     parser.add_argument("--quant-mode", choices=("int8", "fp16"), default="int8")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA")
+    parser.add_argument(
+        "--compile-mode",
+        choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+        default="default",
+        help="torch.compile optimization mode when --compile is enabled",
+    )
     parser.add_argument(
         "--zero-history-init",
         action="store_true",
@@ -1293,6 +1566,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--fp8",
         action="store_true",
         help="Enable optional torchao dynamic tensorwise FP8 training on SM >= 8.9 GPUs",
+    )
+    parser.add_argument(
+        "--fp8-bf16-cooldown",
+        action="store_true",
+        help="Unwrap FP8 Linear layers back to full BF16 in-place upon entering WSD decay",
+    )
+    parser.add_argument(
+        "--teacher-ckpt",
+        type=Path,
+        default=None,
+        help="Optional frozen teacher checkpoint path for online soft-target distillation",
+    )
+    parser.add_argument(
+        "--teacher-config",
+        choices=("micro", "medium", "looped_deep", "frontier"),
+        default="frontier",
+        help="Architecture config for --teacher-ckpt",
+    )
+    parser.add_argument(
+        "--distill-alpha",
+        type=float,
+        default=0.0,
+        help="Blend weight [0, 1] for online soft-target distillation loss",
+    )
+    parser.add_argument(
+        "--distill-temp",
+        type=float,
+        default=1.5,
+        help="Softmax temperature for policy distillation KL divergence",
     )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -1321,6 +1623,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tier2_prob=args.tier2_prob,
         decided_keep_prob=args.decided_keep_prob,
         decided_q_thresh=args.decided_q_thresh,
+        cooldown_decided_keep=args.cooldown_decided_keep,
+        cooldown_weight_boost=args.cooldown_weight_boost,
         hard_mine_gamma=args.hard_mine_gamma,
         qat_start_step=args.qat_start_step,
         resume_ckpt=args.resume_ckpt,
@@ -1331,11 +1635,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_finn=args.output_finn,
         quant_mode=args.quant_mode,
         compile_model=args.compile,
+        compile_mode=args.compile_mode,
         zero_history_init=args.zero_history_init,
         symmetric_stm=args.symmetric_stm,
         ema_decay=args.ema_decay,
         ema_every=args.ema_every,
         use_fp8=args.fp8,
+        fp8_bf16_cooldown=args.fp8_bf16_cooldown,
+        teacher_ckpt=args.teacher_ckpt,
+        teacher_config=args.teacher_config,
+        distill_alpha=args.distill_alpha,
+        distill_temp=args.distill_temp,
         seed=args.seed,
     )
     print(
