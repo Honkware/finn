@@ -26,6 +26,14 @@ THREAT_FEATURES = 2 * 6 * THREAT_SQ_BUCKETS * 2
 NUM_FEATURES = HALF_PS_FEATURES + THREAT_FEATURES
 NUM_FEATURES_V3 = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEATURES
 
+KING_BUCKETS_V5 = 12
+THREAT_FEATURES_V5 = 2 * 6 * 4 * 64
+NUM_FEATURES_V5 = KING_BUCKETS_V5 * HALF_PS_FEATURES + THREAT_FEATURES_V5
+L2_SIZE_V5 = 16
+L3_SIZE_V5 = 32
+Q_ACT_V5 = 127
+Q_L_V5 = 64
+
 QA = 255
 QB = 64
 EVAL_SCALE = 400
@@ -35,6 +43,7 @@ MAGIC = b"FNNUE001"
 MAGIC_V2 = b"FNNUE002"
 MAGIC_V3 = b"FNNUE003"
 MAGIC_V4 = b"FNNUE004"
+MAGIC_V5 = b"FNNUE005"
 HEADER_LEN = 24
 PAYLOAD_LEN = L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4
 FILE_LEN = HEADER_LEN + PAYLOAD_LEN + 4
@@ -117,6 +126,24 @@ def king_bucket_and_mirror_osq(osq: int) -> tuple[int, bool]:
     return bucket, mirror
 
 
+def king_bucket_and_mirror_v5_osq(osq: int) -> tuple[int, bool]:
+    file_idx = osq & 7
+    rank = osq >> 3
+    mirror = file_idx >= 4
+    mf = (7 - file_idx) if mirror else file_idx
+    if rank == 0:
+        bucket = mf
+    elif rank == 1:
+        bucket = 4 + (mf >> 1)
+    elif rank in (2, 3):
+        bucket = 6 + (mf >> 1)
+    elif rank in (4, 5):
+        bucket = 8 + (mf >> 1)
+    else:
+        bucket = 10 + (mf >> 1)
+    return bucket, mirror
+
+
 def remap_v1_features_to_v3(feats: Sequence[int]) -> list[int]:
     """Remap 1-king-bucket feature indices (0..960) to 8-mirrored-king-bucket FNNUE003 indices."""
     king_osq = 0
@@ -167,6 +194,24 @@ def threat_feature(
     )
 
 
+def threat_feature_v5(
+    threat_base: int,
+    persp: int,
+    mirror: bool,
+    victim_color: int,
+    victim_piece: int,
+    sq: int,
+    defended: bool,
+    by_pawn: bool,
+) -> int:
+    rel_owner = 0 if victim_color == persp else 1
+    osq = orient_square(persp, sq)
+    if mirror:
+        osq ^= 7
+    kind = ((1 if defended else 0) << 1) | (1 if by_pawn else 0)
+    return threat_base + (((rel_owner * 6 + victim_piece) * 4 + kind) * 64) + osq
+
+
 def _slider_attacks(sq: int, occ: int, dirs: tuple[tuple[int, int], ...]) -> int:
     r0 = sq >> 3
     f0 = sq & 7
@@ -184,8 +229,8 @@ def _slider_attacks(sq: int, occ: int, dirs: tuple[tuple[int, int], ...]) -> int
     return atk
 
 
-def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
-    """Parse a FEN string into (white_features, black_features, stm) matching finn-ab."""
+def _parse_fen_state(fen: str) -> tuple[list[int], list[int], list[int], list[int], int]:
+    """Parse a FEN string into (color_bb, piece_bb, threats, pawn_threats, stm)."""
     fields = fen.strip().split()
     if len(fields) < 2:
         raise ValueError(f"invalid FEN (expected at least board and stm): {fen!r}")
@@ -225,13 +270,20 @@ def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
 
     occ = color_bb[WHITE] | color_bb[BLACK]
     threats = [0, 0]
+    pawn_threats = [0, 0]
     for c in (WHITE, BLACK):
         ours = color_bb[c]
         pawns = ours & piece_bb[PAWN]
         if c == WHITE:
-            atk = (((pawns & (~_FILE_A & _MASK_64)) << 7) | ((pawns & (~_FILE_H & _MASK_64)) << 9)) & _MASK_64
+            p_atk = (
+                ((pawns & (~_FILE_A & _MASK_64)) << 7) | ((pawns & (~_FILE_H & _MASK_64)) << 9)
+            ) & _MASK_64
         else:
-            atk = (((pawns & (~_FILE_H & _MASK_64)) >> 7) | ((pawns & (~_FILE_A & _MASK_64)) >> 9)) & _MASK_64
+            p_atk = (
+                ((pawns & (~_FILE_H & _MASK_64)) >> 7) | ((pawns & (~_FILE_A & _MASK_64)) >> 9)
+            ) & _MASK_64
+        pawn_threats[c] = p_atk
+        atk = p_atk
 
         knights = ours & piece_bb[KNIGHT]
         while knights:
@@ -257,6 +309,13 @@ def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
             ortho ^= lsb
 
         threats[c] = atk
+
+    return color_bb, piece_bb, threats, pawn_threats, stm
+
+
+def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
+    """Parse a FEN string into (white_features, black_features, stm) matching finn-ab."""
+    color_bb, piece_bb, threats, _, stm = _parse_fen_state(fen)
 
     white_feats: list[int] = []
     black_feats: list[int] = []
@@ -289,6 +348,61 @@ def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
                 white_feats.append(threat_feature(WHITE, c, piece, sq, True))
                 black_feats.append(threat_feature(BLACK, c, piece, sq, True))
                 defended ^= lsb
+
+    return white_feats, black_feats, stm
+
+
+def extract_fen_features_v5(fen: str) -> tuple[list[int], list[int], int]:
+    """Parse a FEN string into FNNUE005 (white_features, black_features, stm) matching finn-ab."""
+    color_bb, piece_bb, threats, pawn_threats, stm = _parse_fen_state(fen)
+    wk_bb = color_bb[WHITE] & piece_bb[KING]
+    bk_bb = color_bb[BLACK] & piece_bb[KING]
+    w_kb, w_mir = king_bucket_and_mirror_v5_osq((wk_bb & -wk_bb).bit_length() - 1) if wk_bb else (0, False)
+    b_kb, b_mir = (
+        king_bucket_and_mirror_v5_osq(((bk_bb & -bk_bb).bit_length() - 1) ^ 56) if bk_bb else (0, False)
+    )
+    threat_base = KING_BUCKETS_V5 * HALF_PS_FEATURES
+
+    white_feats: list[int] = []
+    black_feats: list[int] = []
+    for c in (WHITE, BLACK):
+        opp_atk = threats[1 - c]
+        own_atk = threats[c]
+        opp_pawn = pawn_threats[1 - c]
+        for piece in range(6):
+            cp_bb = color_bb[c] & piece_bb[piece]
+
+            bb = cp_bb
+            while bb:
+                lsb = bb & -bb
+                sq = lsb.bit_length() - 1
+                w_osq = orient_square(WHITE, sq) ^ (7 if w_mir else 0)
+                b_osq = orient_square(BLACK, sq) ^ (7 if b_mir else 0)
+                w_rel = 0 if c == WHITE else 1
+                b_rel = 0 if c == BLACK else 1
+                white_feats.append(w_kb * HALF_PS_FEATURES + w_rel * 384 + piece * 64 + w_osq)
+                black_feats.append(b_kb * HALF_PS_FEATURES + b_rel * 384 + piece * 64 + b_osq)
+                bb ^= lsb
+
+            opp_hit = cp_bb & opp_atk
+            masks = (
+                (False, False, opp_hit & (~own_atk & _MASK_64) & (~opp_pawn & _MASK_64)),
+                (False, True, opp_hit & (~own_atk & _MASK_64) & opp_pawn),
+                (True, False, opp_hit & own_atk & (~opp_pawn & _MASK_64)),
+                (True, True, opp_hit & own_atk & opp_pawn),
+            )
+            for defended, by_pawn, mask in masks:
+                m = mask
+                while m:
+                    lsb = m & -m
+                    sq = lsb.bit_length() - 1
+                    white_feats.append(
+                        threat_feature_v5(threat_base, WHITE, w_mir, c, piece, sq, defended, by_pawn)
+                    )
+                    black_feats.append(
+                        threat_feature_v5(threat_base, BLACK, b_mir, c, piece, sq, defended, by_pawn)
+                    )
+                    m ^= lsb
 
     return white_feats, black_feats, stm
 
@@ -449,6 +563,170 @@ class ThreatNnue(nn.Module):
         return float(self.forward_padded(s_t, n_t).item())
 
 
+def _ste_round_clamp(x: Tensor, scale: float, q_min: float, q_max: float) -> Tensor:
+    x_c = torch.clamp(x, q_min / scale, q_max / scale)
+    q = torch.clamp(torch.round(x_c * scale), q_min, q_max) / scale
+    return x_c + (q - x_c).detach()
+
+
+class DeepThreatNnue(nn.Module):
+    """FNNUE005 deep NNUE with virtual 768 PS factorizer and L1 -> 16 (15+skip) -> 32 -> 1 head."""
+
+    def __init__(self, l1_size: int = 1024, num_buckets: int = OUTPUT_BUCKETS) -> None:
+        super().__init__()
+        if l1_size < 64 or l1_size > L1_MAX or l1_size % 64 != 0:
+            raise ValueError(f"FNNUE005 l1_size must be a multiple of 64 in [64, {L1_MAX}], got {l1_size}")
+        if num_buckets != OUTPUT_BUCKETS:
+            raise ValueError(f"FNNUE005 requires num_buckets == {OUTPUT_BUCKETS}, got {num_buckets}")
+        self.king_buckets = KING_BUCKETS_V5
+        self.ps_limit = KING_BUCKETS_V5 * HALF_PS_FEATURES
+        self.num_features = NUM_FEATURES_V5
+        self.l1_size = l1_size
+        self.num_buckets = num_buckets
+        self.pairwise = True
+
+        self.ft = nn.EmbeddingBag(NUM_FEATURES_V5, l1_size, mode="sum", include_last_offset=True)
+        self.ft_virtual_ps = nn.EmbeddingBag(
+            HALF_PS_FEATURES, l1_size, mode="sum", include_last_offset=True
+        )
+        self.ft_bias = nn.Parameter(torch.zeros(l1_size))
+        self.fc0_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, l1_size, L2_SIZE_V5))
+        self.fc0_bias = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, L2_SIZE_V5))
+        self.fc1_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, L3_SIZE_V5, 30))
+        self.fc1_bias = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, L3_SIZE_V5))
+        self.fc2_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, L3_SIZE_V5))
+        self.fc2_bias = nn.Parameter(torch.zeros(OUTPUT_BUCKETS))
+
+        nn.init.normal_(self.ft.weight, mean=0.0, std=0.03)
+        nn.init.normal_(self.ft_virtual_ps.weight, mean=0.0, std=0.04)
+        nn.init.normal_(self.fc0_weight, mean=0.0, std=0.05)
+        nn.init.normal_(self.fc1_weight, mean=0.0, std=0.05)
+        nn.init.normal_(self.fc2_weight, mean=0.0, std=0.05)
+
+    def _forward_acc(self, acc_stm: Tensor, acc_ntm: Tensor, buckets: Tensor) -> Tensor:
+        batch = acc_stm.shape[0]
+        row_idx = torch.arange(batch, device=acc_stm.device)
+        half = self.l1_size // 2
+        s_c = _ste_round_clamp(acc_stm, float(QA), 0.0, float(QA))
+        n_c = _ste_round_clamp(acc_ntm, float(QA), 0.0, float(QA))
+        raw_ft_out = torch.cat(
+            (s_c[..., :half] * s_c[..., half:], n_c[..., :half] * n_c[..., half:]),
+            dim=-1,
+        )
+        ft_out = _ste_round_clamp(raw_ft_out, float(Q_ACT_V5), 0.0, float(Q_ACT_V5))
+        fc0_w_q = _ste_round_clamp(self.fc0_weight, float(Q_L_V5), -127.0, 127.0)
+        fc0_b_q = _ste_round_clamp(
+            self.fc0_bias, float(Q_ACT_V5 * Q_L_V5), -2_147_483_648.0, 2_147_483_647.0
+        )
+        fc0_mat = fc0_w_q.permute(1, 0, 2).reshape(self.l1_size, self.num_buckets * L2_SIZE_V5)
+        acc0 = (
+            torch.matmul(ft_out, fc0_mat).view(batch, self.num_buckets, L2_SIZE_V5)[row_idx, buckets]
+            + fc0_b_q[buckets]
+        )
+        skip = acc0[:, 15]
+        crelu = _ste_round_clamp(acc0[:, :15], float(Q_ACT_V5), 0.0, float(Q_ACT_V5))
+        crelu_sq = _ste_round_clamp(crelu.square(), float(Q_ACT_V5), 0.0, float(Q_ACT_V5))
+        h1 = torch.cat((crelu, crelu_sq), dim=-1)
+        fc1_w_q = _ste_round_clamp(self.fc1_weight, float(Q_L_V5), -127.0, 127.0)
+        fc1_b_q = _ste_round_clamp(
+            self.fc1_bias, float(Q_ACT_V5 * Q_L_V5), -2_147_483_648.0, 2_147_483_647.0
+        )
+        fc1_mat = fc1_w_q.permute(2, 0, 1).reshape(30, self.num_buckets * L3_SIZE_V5)
+        acc1 = (
+            torch.matmul(h1, fc1_mat).view(batch, self.num_buckets, L3_SIZE_V5)[row_idx, buckets]
+            + fc1_b_q[buckets]
+        )
+        h2 = _ste_round_clamp(acc1, float(Q_ACT_V5), 0.0, float(Q_ACT_V5))
+        fc2_w_q = _ste_round_clamp(self.fc2_weight, float(Q_L_V5), -127.0, 127.0)
+        fc2_b_q = _ste_round_clamp(
+            self.fc2_bias, float(Q_ACT_V5 * Q_L_V5), -2_147_483_648.0, 2_147_483_647.0
+        )
+        fc2 = torch.matmul(h2, fc2_w_q.transpose(0, 1))[row_idx, buckets] + fc2_b_q[buckets]
+        return (fc2 + skip) * float(EVAL_SCALE)
+
+    def forward(
+        self,
+        stm_indices: Tensor,
+        stm_offsets: Tensor,
+        ntm_indices: Tensor,
+        ntm_offsets: Tensor,
+        buckets: Tensor | None = None,
+    ) -> Tensor:
+        pad_vps = torch.cat(
+            (self.ft_virtual_ps.weight, self.ft_virtual_ps.weight.new_zeros((1, self.l1_size))),
+            dim=0,
+        )
+        v_stm = torch.where(stm_indices < self.ps_limit, stm_indices % HALF_PS_FEATURES, HALF_PS_FEATURES)
+        v_ntm = torch.where(ntm_indices < self.ps_limit, ntm_indices % HALF_PS_FEATURES, HALF_PS_FEATURES)
+        acc_stm = (
+            self.ft(stm_indices, stm_offsets)
+            + torch.nn.functional.embedding_bag(
+                v_stm, pad_vps, stm_offsets, mode="sum", include_last_offset=True
+            )
+            + self.ft_bias
+        )
+        acc_ntm = (
+            self.ft(ntm_indices, ntm_offsets)
+            + torch.nn.functional.embedding_bag(
+                v_ntm, pad_vps, ntm_offsets, mode="sum", include_last_offset=True
+            )
+            + self.ft_bias
+        )
+        if buckets is None:
+            n = acc_stm.shape[0]
+            counts = torch.empty(n, dtype=torch.long, device=stm_indices.device)
+            for i in range(n):
+                seg = stm_indices[int(stm_offsets[i]) : int(stm_offsets[i + 1])]
+                counts[i] = (seg < self.ps_limit).sum()
+            buckets = torch.clamp((counts - 2) // 4, 0, self.num_buckets - 1)
+        return self._forward_acc(acc_stm, acc_ntm, buckets)
+
+    @torch.no_grad()
+    def clamp_quant_ranges(self) -> None:
+        ft_lim = 32767.0 / float(QA)
+        half_ft_lim = 0.5 * (32767.0 / float(QA))
+        dense_lim = 127.0 / float(Q_L_V5)
+        self.ft.weight.clamp_(-half_ft_lim, half_ft_lim)
+        self.ft_virtual_ps.weight.clamp_(-half_ft_lim, half_ft_lim)
+        self.ft_bias.clamp_(-ft_lim, ft_lim)
+        self.fc0_weight.clamp_(-dense_lim, dense_lim)
+        self.fc1_weight.clamp_(-dense_lim, dense_lim)
+        self.fc2_weight.clamp_(-dense_lim, dense_lim)
+
+    def forward_padded(self, stm_pad: Tensor, ntm_pad: Tensor) -> Tensor:
+        pad_ft = torch.cat(
+            (self.ft.weight, self.ft.weight.new_zeros((1, self.l1_size))),
+            dim=0,
+        )
+        pad_vps = torch.cat(
+            (self.ft_virtual_ps.weight, self.ft_virtual_ps.weight.new_zeros((1, self.l1_size))),
+            dim=0,
+        )
+        v_stm = torch.where(stm_pad < self.ps_limit, stm_pad % HALF_PS_FEATURES, HALF_PS_FEATURES)
+        v_ntm = torch.where(ntm_pad < self.ps_limit, ntm_pad % HALF_PS_FEATURES, HALF_PS_FEATURES)
+        acc_stm = (
+            torch.nn.functional.embedding_bag(stm_pad, pad_ft, mode="sum")
+            + torch.nn.functional.embedding_bag(v_stm, pad_vps, mode="sum")
+            + self.ft_bias
+        )
+        acc_ntm = (
+            torch.nn.functional.embedding_bag(ntm_pad, pad_ft, mode="sum")
+            + torch.nn.functional.embedding_bag(v_ntm, pad_vps, mode="sum")
+            + self.ft_bias
+        )
+        piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
+        buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
+        return self._forward_acc(acc_stm, acc_ntm, buckets)
+
+    @torch.no_grad()
+    def evaluate_fen_cp(self, fen: str, device: torch.device) -> float:
+        wf, bf, stm = extract_fen_features_v5(fen)
+        sf, nf = (wf, bf) if stm == WHITE else (bf, wf)
+        s_t = torch.tensor([sf], dtype=torch.long, device=device)
+        n_t = torch.tensor([nf], dtype=torch.long, device=device)
+        return float(self.forward_padded(s_t, n_t).item())
+
+
 def wdl_sigmoid_mse(
     eval_cp: Tensor,
     wdl_target: Tensor,
@@ -465,10 +743,13 @@ def wdl_sigmoid_mse(
 def sample_from_fen(
     fen: str, wdl_target: float, weight: float = 1.0, king_buckets: int = 1
 ) -> NnueSample:
-    white_feats, black_feats, stm = extract_fen_features(fen)
-    if king_buckets == KING_BUCKETS:
-        white_feats = remap_v1_features_to_v3(white_feats)
-        black_feats = remap_v1_features_to_v3(black_feats)
+    if king_buckets == KING_BUCKETS_V5:
+        white_feats, black_feats, stm = extract_fen_features_v5(fen)
+    else:
+        white_feats, black_feats, stm = extract_fen_features(fen)
+        if king_buckets == KING_BUCKETS:
+            white_feats = remap_v1_features_to_v3(white_feats)
+            black_feats = remap_v1_features_to_v3(black_feats)
     return NnueSample(
         white_feats=tuple(white_feats),
         black_feats=tuple(black_feats),
@@ -546,9 +827,9 @@ def collate_sparse_batch(
 def train_nnue(
     samples: Sequence[NnueSample],
     config: NnueTrainConfig,
-    model: ThreatNnue | None = None,
-) -> tuple[ThreatNnue, list[float]]:
-    """Train ThreatNnue with AdamW on WDL sigmoid MSE loss and return per-step losses."""
+    model: ThreatNnue | DeepThreatNnue | None = None,
+) -> tuple[ThreatNnue | DeepThreatNnue, list[float]]:
+    """Train ThreatNnue / DeepThreatNnue with AdamW on WDL sigmoid MSE loss and return per-step losses."""
     if not samples:
         raise ValueError("samples must be non-empty")
 
@@ -582,8 +863,86 @@ def train_nnue(
     return net, losses
 
 
-def pack_fnnue_bytes(model: ThreatNnue) -> bytes:
-    """Serialize ThreatNnue to FNNUE001, FNNUE002, FNNUE003, or FNNUE004 (pairwise variable L1)."""
+def pack_fnnue_v5_bytes(model: DeepThreatNnue) -> bytes:
+    """Coalesce virtual 768 PS factorizer and serialize DeepThreatNnue to FNNUE005 bytes."""
+    l1 = model.l1_size
+    if l1 < 64 or l1 > L1_MAX or l1 % 64 != 0:
+        raise ValueError(f"unsupported FNNUE005 l1_size={l1}")
+    if model.num_buckets != OUTPUT_BUCKETS:
+        raise ValueError(f"FNNUE005 requires num_buckets == {OUTPUT_BUCKETS}, got {model.num_buckets}")
+
+    with torch.no_grad():
+        ft_biases_f = model.ft_bias.detach().cpu().to(torch.float64).numpy()
+        ft_raw_f = model.ft.weight.detach().cpu().to(torch.float64).numpy()
+        vps_f = model.ft_virtual_ps.weight.detach().cpu().to(torch.float64).numpy()
+        fc0_w_f = model.fc0_weight.detach().cpu().to(torch.float64).numpy()
+        fc0_b_f = model.fc0_bias.detach().cpu().to(torch.float64).numpy()
+        fc1_w_f = model.fc1_weight.detach().cpu().to(torch.float64).numpy()
+        fc1_b_f = model.fc1_bias.detach().cpu().to(torch.float64).numpy()
+        fc2_w_f = model.fc2_weight.detach().cpu().to(torch.float64).numpy()
+        fc2_b_f = model.fc2_bias.detach().cpu().to(torch.float64).numpy()
+
+    ps_limit = KING_BUCKETS_V5 * HALF_PS_FEATURES
+    eff_ft = ft_raw_f.copy()
+    eff_ft[:ps_limit] = (
+        eff_ft[:ps_limit].reshape(KING_BUCKETS_V5, HALF_PS_FEATURES, l1) + vps_f[None, :, :]
+    ).reshape(ps_limit, l1)
+
+    ft_biases_i16 = np.clip(np.rint(ft_biases_f * QA), -32767, 32767).astype("<i2")
+    ft_weights_i16 = np.clip(np.rint(eff_ft * QA), -32767, 32767).astype("<i2")
+
+    # Reshape fc0 weights from [8, L1, 16] into NNZ-SIMD order [8, L1 // 4, 16, 4].
+    fc0_w_chunk = fc0_w_f.reshape(OUTPUT_BUCKETS, l1 // 4, 4, L2_SIZE_V5).transpose(0, 1, 3, 2)
+    fc0_w_i8 = np.clip(np.rint(fc0_w_chunk * Q_L_V5), -127, 127).astype("<i1")
+    fc0_b_i32 = np.clip(
+        np.rint(fc0_b_f * Q_ACT_V5 * Q_L_V5), -2_147_483_648, 2_147_483_647
+    ).astype("<i4")
+
+    fc1_padded = np.zeros((OUTPUT_BUCKETS, L3_SIZE_V5, 32), dtype=np.float64)
+    fc1_padded[:, :, :30] = fc1_w_f
+    fc1_w_i8 = np.clip(np.rint(fc1_padded * Q_L_V5), -127, 127).astype("<i1")
+    fc1_b_i32 = np.clip(
+        np.rint(fc1_b_f * Q_ACT_V5 * Q_L_V5), -2_147_483_648, 2_147_483_647
+    ).astype("<i4")
+
+    fc2_w_i8 = np.clip(np.rint(fc2_w_f * Q_L_V5), -127, 127).astype("<i1")
+    fc2_b_i32 = np.clip(
+        np.rint(fc2_b_f * Q_ACT_V5 * Q_L_V5), -2_147_483_648, 2_147_483_647
+    ).astype("<i4")
+
+    header = struct.pack(
+        "<8sIIHHHH", MAGIC_V5, NUM_FEATURES_V5, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
+    )
+    parts: list[bytes] = [
+        header,
+        ft_biases_i16.tobytes(order="C"),
+        ft_weights_i16.tobytes(order="C"),
+    ]
+    for b in range(OUTPUT_BUCKETS):
+        parts.extend(
+            (
+                fc0_w_i8[b].tobytes(order="C"),
+                fc0_b_i32[b].tobytes(order="C"),
+                fc1_w_i8[b].tobytes(order="C"),
+                fc1_b_i32[b].tobytes(order="C"),
+                fc2_w_i8[b].tobytes(order="C"),
+                fc2_b_i32[b].tobytes(order="C"),
+            )
+        )
+    body = b"".join(parts)
+    per_bucket = l1 * L2_SIZE_V5 + L2_SIZE_V5 * 4 + L3_SIZE_V5 * 32 + L3_SIZE_V5 * 4 + L3_SIZE_V5 + 4
+    expected_len = HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4
+    crc = zlib.crc32(body) & 0xFFFF_FFFF
+    blob = body + struct.pack("<I", crc)
+    if len(blob) != expected_len:
+        raise ValueError(f"internal FNNUE005 packing size mismatch: {len(blob)} != {expected_len}")
+    return blob
+
+
+def pack_fnnue_bytes(model: ThreatNnue | DeepThreatNnue) -> bytes:
+    """Serialize ThreatNnue (FNNUE001-004) or DeepThreatNnue (FNNUE005) weights to bytes."""
+    if isinstance(model, DeepThreatNnue):
+        return pack_fnnue_v5_bytes(model)
     is_v4 = model.pairwise
     is_v3 = (not is_v4) and (model.king_buckets == KING_BUCKETS)
     expected_feats = NUM_FEATURES_V3 if (is_v4 or is_v3) else NUM_FEATURES
@@ -691,8 +1050,8 @@ def pack_fnnue_bytes(model: ThreatNnue) -> bytes:
     return blob
 
 
-def export_fnnue(model: ThreatNnue, path: Path | str) -> Path:
-    """Quantize and write ThreatNnue weights to a validated .fnnue file."""
+def export_fnnue(model: ThreatNnue | DeepThreatNnue, path: Path | str) -> Path:
+    """Quantize and write NNUE weights to a validated .fnnue file."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(pack_fnnue_bytes(model))
@@ -701,6 +1060,159 @@ def export_fnnue(model: ThreatNnue, path: Path | str) -> Path:
 
 _KB_LUT = np.array([king_bucket_and_mirror_osq(s)[0] for s in range(64)], dtype=np.int16)
 _MIR_LUT = np.array([7 if king_bucket_and_mirror_osq(s)[1] else 0 for s in range(64)], dtype=np.int16)
+_KB_V5_LUT = np.array([king_bucket_and_mirror_v5_osq(s)[0] for s in range(64)], dtype=np.int16)
+_MIR_V5_LUT = np.array([7 if king_bucket_and_mirror_v5_osq(s)[1] else 0 for s in range(64)], dtype=np.int16)
+
+_NP_NOT_A = np.uint64(0xFEFE_FEFE_FEFE_FEFE)
+_NP_NOT_H = np.uint64(0x7F7F_7F7F_7F7F_7F7F)
+_NP_NOT_AB = np.uint64(0xFCFC_FCFC_FCFC_FCFC)
+_NP_NOT_GH = np.uint64(0x3F3F_3F3F_3F3F_3F3F)
+_DEBRUIJN_MUL = np.uint64(0x03F79D71B4CB0A89)
+_DEBRUIJN_TABLE = np.full(64, -1, dtype=np.int32)
+for _db_i in range(64):
+    _DEBRUIJN_TABLE[(((1 << _db_i) * 0x03F79D71B4CB0A89) & _MASK_64) >> 58] = _db_i
+
+
+def _kogge_ray(
+    g: np.ndarray,
+    empty_2: np.ndarray,
+    shift: int,
+    left: bool,
+    step_mask: np.uint64 | None,
+) -> np.ndarray:
+    pr = empty_2 if step_mask is None else (empty_2 & step_mask)
+    s1 = np.uint64(shift)
+    s2 = np.uint64(shift * 2)
+    s4 = np.uint64(shift * 4)
+    if left:
+        g = g | (pr & (g << s1))
+        pr = pr & (pr << s1)
+        g = g | (pr & (g << s2))
+        pr = pr & (pr << s2)
+        g = g | (pr & (g << s4))
+        atk = g << s1
+    else:
+        g = g | (pr & (g >> s1))
+        pr = pr & (pr >> s1)
+        g = g | (pr & (g >> s2))
+        pr = pr & (pr >> s2)
+        g = g | (pr & (g >> s4))
+        atk = g >> s1
+    return atk if step_mask is None else (atk & step_mask)
+
+
+def _reconstruct_v5_from_v1_padded(pad_mat: np.ndarray) -> np.ndarray:
+    """Vectorized V1->V5 reconstruction computing exact attacks via NumPy uint64 Kogge-Stone."""
+    n, cols = pad_mat.shape
+    if n == 0:
+        return np.empty((0, 1), dtype=np.int16)
+
+    vals = pad_mat.astype(np.int32)
+    bb = np.zeros((n, 12), dtype=np.uint64)
+    row_idx = np.arange(n, dtype=np.int64)
+    one = np.uint64(1)
+    for c in range(cols):
+        v = vals[:, c]
+        m = (v >= 0) & (v < HALF_PS_FEATURES)
+        if np.any(m):
+            vm = v[m]
+            bb[row_idx[m], vm >> 6] |= one << (vm & 63).astype(np.uint64)
+
+    is_king = (vals >= 320) & (vals < 384)
+    has_king = is_king.any(axis=1)
+    first_king_col = np.argmax(is_king, axis=1)
+    king_osq = np.where(has_king, vals[row_idx, first_king_col] - 320, 0).astype(np.int64)
+    kb_arr = _KB_V5_LUT[king_osq].astype(np.int32)
+    mir_xor = _MIR_V5_LUT[king_osq].astype(np.int32)
+
+    ps_mask = (vals >= 0) & (vals < HALF_PS_FEATURES)
+    ps_counts = ps_mask.sum(axis=1)
+    max_ps = max(1, int(ps_counts.max()))
+    ps_col = np.cumsum(ps_mask, axis=1) - 1
+    r_sel, c_sel = np.nonzero(ps_mask)
+    v_sel = vals[r_sel, c_sel]
+    ps_vals = kb_arr[r_sel] * HALF_PS_FEATURES + (v_sel & ~63) + ((v_sel & 63) ^ mir_xor[r_sel])
+    ps_mat = np.full((n, max_ps), NUM_FEATURES_V5, dtype=np.int16)
+    ps_mat[r_sel, ps_col[r_sel, c_sel]] = ps_vals.astype(np.int16)
+
+    occ = bb[:, 0]
+    for pt in range(1, 12):
+        occ = occ | bb[:, pt]
+    empty = ~occ
+    empty_2 = np.broadcast_to(empty[None, :], (2, n))
+
+    diag = np.stack((bb[:, BISHOP] | bb[:, QUEEN], bb[:, 6 + BISHOP] | bb[:, 6 + QUEEN]), axis=0)
+    diag_atk = (
+        _kogge_ray(diag, empty_2, 9, True, _NP_NOT_A)
+        | _kogge_ray(diag, empty_2, 7, True, _NP_NOT_H)
+        | _kogge_ray(diag, empty_2, 7, False, _NP_NOT_A)
+        | _kogge_ray(diag, empty_2, 9, False, _NP_NOT_H)
+    )
+    ortho = np.stack((bb[:, ROOK] | bb[:, QUEEN], bb[:, 6 + ROOK] | bb[:, 6 + QUEEN]), axis=0)
+    ortho_atk = (
+        _kogge_ray(ortho, empty_2, 8, True, None)
+        | _kogge_ray(ortho, empty_2, 8, False, None)
+        | _kogge_ray(ortho, empty_2, 1, True, _NP_NOT_A)
+        | _kogge_ray(ortho, empty_2, 1, False, _NP_NOT_H)
+    )
+    kn = np.stack((bb[:, KNIGHT], bb[:, 6 + KNIGHT]), axis=0)
+    kn_atk = (
+        ((kn & _NP_NOT_H) << np.uint64(17))
+        | ((kn & _NP_NOT_A) << np.uint64(15))
+        | ((kn & _NP_NOT_GH) << np.uint64(10))
+        | ((kn & _NP_NOT_AB) << np.uint64(6))
+        | ((kn & _NP_NOT_A) >> np.uint64(17))
+        | ((kn & _NP_NOT_H) >> np.uint64(15))
+        | ((kn & _NP_NOT_AB) >> np.uint64(10))
+        | ((kn & _NP_NOT_GH) >> np.uint64(6))
+    )
+    kg = np.stack((bb[:, KING], bb[:, 6 + KING]), axis=0)
+    k_lr = ((kg & _NP_NOT_A) >> np.uint64(1)) | ((kg & _NP_NOT_H) << np.uint64(1))
+    k_any = kg | k_lr
+    kg_atk = k_lr | (k_any << np.uint64(8)) | (k_any >> np.uint64(8))
+
+    pawn_atk_0 = ((bb[:, PAWN] & _NP_NOT_A) << np.uint64(7)) | ((bb[:, PAWN] & _NP_NOT_H) << np.uint64(9))
+    pawn_atk_1 = ((bb[:, 6 + PAWN] & _NP_NOT_H) >> np.uint64(7)) | ((bb[:, 6 + PAWN] & _NP_NOT_A) >> np.uint64(9))
+    atk_0 = pawn_atk_0 | kn_atk[0] | kg_atk[0] | diag_atk[0] | ortho_atk[0]
+    atk_1 = pawn_atk_1 | kn_atk[1] | kg_atk[1] | diag_atk[1] | ortho_atk[1]
+
+    threat_base = KING_BUCKETS_V5 * HALF_PS_FEATURES
+    t_mat = np.full((n, 32), NUM_FEATURES_V5, dtype=np.int16)
+    t_col = np.zeros(n, dtype=np.int32)
+    rel_all = (
+        bb[:, 0] | bb[:, 1] | bb[:, 2] | bb[:, 3] | bb[:, 4] | bb[:, 5],
+        bb[:, 6] | bb[:, 7] | bb[:, 8] | bb[:, 9] | bb[:, 10] | bb[:, 11],
+    )
+    for rel in (0, 1):
+        opp_atk = atk_1 if rel == 0 else atk_0
+        own_atk = atk_0 if rel == 0 else atk_1
+        opp_pawn = pawn_atk_1 if rel == 0 else pawn_atk_0
+        hit = rel_all[rel] & opp_atk
+        while True:
+            idx = np.flatnonzero(hit)
+            if idx.size == 0:
+                break
+            h = hit[idx]
+            lsb = h & (~h + one)
+            with np.errstate(over="ignore"):
+                osq = _DEBRUIJN_TABLE[((lsb * _DEBRUIJN_MUL) >> np.uint64(58)).astype(np.int64)]
+            v_piece = np.zeros(idx.size, dtype=np.int32)
+            for p in range(1, 6):
+                v_piece = np.where((bb[idx, rel * 6 + p] & lsb) != 0, p, v_piece)
+            defended = ((own_atk[idx] & lsb) != 0).astype(np.int32)
+            by_pawn = ((opp_pawn[idx] & lsb) != 0).astype(np.int32)
+            kind = (defended << 1) | by_pawn
+            osq_mir = osq ^ mir_xor[idx]
+            feat = threat_base + (((rel * 6 + v_piece) * 4 + kind) * 64) + osq_mir
+            col = t_col[idx]
+            t_mat[idx, col] = feat.astype(np.int16)
+            t_col[idx] = col + 1
+            hit[idx] = h ^ lsb
+
+    max_t = int(t_col.max())
+    if max_t == 0:
+        return ps_mat
+    return np.concatenate((ps_mat, t_mat[:, :max_t]), axis=1)
 
 
 def _remap_padded_v1_to_v3(pad_mat: np.ndarray) -> np.ndarray:
@@ -835,7 +1347,10 @@ def _load_padded_nnue_shard(
         w_idx, w_off, b_idx, b_off, stms_i, pad_idx=NUM_FEATURES
     )
     del w_idx, b_idx, w_off, b_off, stms_i
-    if king_buckets == KING_BUCKETS:
+    if king_buckets == KING_BUCKETS_V5:
+        stm_p = _reconstruct_v5_from_v1_padded(stm_p)
+        ntm_p = _reconstruct_v5_from_v1_padded(ntm_p)
+    elif king_buckets == KING_BUCKETS:
         stm_p = _remap_padded_v1_to_v3(stm_p)
         ntm_p = _remap_padded_v1_to_v3(ntm_p)
     return stm_p, ntm_p, t_i, wt_i
@@ -845,26 +1360,27 @@ def _train_nnue_streaming_shards(
     valid_paths: Sequence[tuple[Path, int]],
     config: NnueTrainConfig,
     epochs: int,
-    model: ThreatNnue | None,
+    model: ThreatNnue | DeepThreatNnue | None,
     val_frac: float,
     num_buckets: int,
     king_buckets: int,
     l1_size: int,
     pairwise: bool,
-) -> tuple[ThreatNnue, list[float]]:
+) -> tuple[ThreatNnue | DeepThreatNnue, list[float]]:
     """Train on >25M multi-shard NNUE datasets by loading one shard at a time into GPU VRAM."""
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
-    net = (
-        model.to(device)
-        if model is not None
-        else ThreatNnue(
+    if model is not None:
+        net = model.to(device)
+    elif king_buckets == KING_BUCKETS_V5:
+        net = DeepThreatNnue(l1_size=l1_size, num_buckets=num_buckets).to(device)
+    else:
+        net = ThreatNnue(
             l1_size=l1_size,
             num_buckets=num_buckets,
             king_buckets=king_buckets,
             pairwise=pairwise,
         ).to(device)
-    )
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
@@ -1059,7 +1575,12 @@ def train_nnue_packed_npz(
         target_parts.append(t_i)
         weight_parts.append(wt_i)
 
-    pad_val = NUM_FEATURES_V3 if king_buckets == KING_BUCKETS else NUM_FEATURES
+    if king_buckets == KING_BUCKETS_V5:
+        pad_val = NUM_FEATURES_V5
+    elif king_buckets == KING_BUCKETS:
+        pad_val = NUM_FEATURES_V3
+    else:
+        pad_val = NUM_FEATURES
     n = sum(int(p.shape[0]) for p in stm_pad_parts)
     stm_pad_np = np.full((n, max_cols), pad_val, dtype=np.int16)
     ntm_pad_np = np.full((n, max_cols), pad_val, dtype=np.int16)
@@ -1090,16 +1611,17 @@ def train_nnue_packed_npz(
 
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
-    net = (
-        model.to(device)
-        if model is not None
-        else ThreatNnue(
+    if model is not None:
+        net = model.to(device)
+    elif king_buckets == KING_BUCKETS_V5:
+        net = DeepThreatNnue(l1_size=l1_size, num_buckets=num_buckets).to(device)
+    else:
+        net = ThreatNnue(
             l1_size=l1_size,
             num_buckets=num_buckets,
             king_buckets=king_buckets,
             pairwise=pairwise,
         ).to(device)
-    )
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
     )
@@ -1218,16 +1740,17 @@ def train_nnue_packed_npz(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Train Finn Threat-Input SCReLU / Pairwise-SCReLU NNUE and export FNNUE001-004."
+        description="Train Finn Threat-Input SCReLU / Pairwise-SCReLU NNUE and export FNNUE001-005."
     )
     parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL or .npz shard paths")
     parser.add_argument("--out", type=Path, required=True, help="Output .fnnue file path")
+    parser.add_argument("--arch", type=str, choices=("v4", "v5"), default="v4")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--l1-size", type=int, default=L1_SIZE)
+    parser.add_argument("--l1-size", type=int, default=None)
     parser.add_argument("--pairwise", action="store_true", help="Enable FNNUE004 Pairwise SCReLU")
     parser.add_argument("--buckets", type=int, choices=(1, OUTPUT_BUCKETS), default=1)
     parser.add_argument("--king-buckets", type=int, choices=(1, KING_BUCKETS), default=1)
@@ -1244,8 +1767,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         device=args.device,
     )
-    king_buckets = KING_BUCKETS if args.pairwise else args.king_buckets
-    num_buckets = OUTPUT_BUCKETS if (args.pairwise or king_buckets == KING_BUCKETS) else args.buckets
+    if args.arch == "v5":
+        l1_size = args.l1_size if args.l1_size is not None else 1024
+        king_buckets = KING_BUCKETS_V5
+        num_buckets = OUTPUT_BUCKETS
+        pairwise = True
+    else:
+        l1_size = args.l1_size if args.l1_size is not None else L1_SIZE
+        king_buckets = KING_BUCKETS if args.pairwise else args.king_buckets
+        num_buckets = OUTPUT_BUCKETS if (args.pairwise or king_buckets == KING_BUCKETS) else args.buckets
+        pairwise = args.pairwise
+
     if all(p.suffix == ".npz" for p in args.shards):
         model, losses = train_nnue_packed_npz(
             args.shards,
@@ -1253,30 +1785,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             epochs=args.epochs,
             num_buckets=num_buckets,
             king_buckets=king_buckets,
-            l1_size=args.l1_size,
-            pairwise=args.pairwise,
+            l1_size=l1_size,
+            pairwise=pairwise,
         )
         sample_label = (
             f"{len(args.shards)} packed npz shard(s) x {args.epochs} epochs "
-            f"(l1={args.l1_size}, pairwise={args.pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
+            f"(arch={args.arch}, l1={l1_size}, pairwise={pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
         )
     else:
         samples = load_jsonl_samples(
             args.shards, max_samples=args.max_samples, king_buckets=king_buckets
         )
-        model, losses = train_nnue(
-            samples,
-            cfg,
-            model=ThreatNnue(
-                l1_size=args.l1_size,
+        init_model: ThreatNnue | DeepThreatNnue = (
+            DeepThreatNnue(l1_size=l1_size, num_buckets=num_buckets)
+            if args.arch == "v5"
+            else ThreatNnue(
+                l1_size=l1_size,
                 num_buckets=num_buckets,
                 king_buckets=king_buckets,
-                pairwise=args.pairwise,
-            ),
+                pairwise=pairwise,
+            )
         )
+        model, losses = train_nnue(samples, cfg, model=init_model)
         sample_label = (
             f"{len(samples)} JSONL samples x {cfg.steps} steps "
-            f"(l1={args.l1_size}, pairwise={args.pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
+            f"(arch={args.arch}, l1={l1_size}, pairwise={pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
         )
 
     out_path = export_fnnue(model, args.out)

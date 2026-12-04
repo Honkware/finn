@@ -13,6 +13,14 @@ pub const THREAT_FEATURES: usize = 2 * 6 * THREAT_SQ_BUCKETS * 2;
 pub const NUM_FEATURES: usize = HALF_PS_FEATURES + THREAT_FEATURES;
 pub const NUM_FEATURES_V3: usize = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEATURES;
 
+pub const KING_BUCKETS_V5: usize = 12;
+pub const THREAT_FEATURES_V5: usize = 2 * 6 * 4 * 64;
+pub const NUM_FEATURES_V5: usize = KING_BUCKETS_V5 * HALF_PS_FEATURES + THREAT_FEATURES_V5;
+pub const L2_SIZE_V5: usize = 16;
+pub const L3_SIZE_V5: usize = 32;
+pub const Q_ACT_V5: i32 = 127;
+pub const Q_L_V5: i32 = 64;
+
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 pub const EVAL_SCALE: i32 = 400;
@@ -22,6 +30,7 @@ pub const MAGIC: &[u8; 8] = b"FNNUE001";
 pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
 pub const MAGIC_V3: &[u8; 8] = b"FNNUE003";
 pub const MAGIC_V4: &[u8; 8] = b"FNNUE004";
+pub const MAGIC_V5: &[u8; 8] = b"FNNUE005";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
@@ -75,6 +84,24 @@ pub const fn king_bucket_and_mirror(persp: Color, king_sq: Square) -> (usize, bo
     (bucket, mirror)
 }
 
+/// Maps a perspective's king square to a 12-bucket horizontally-mirrored slot in `0..12`.
+#[inline]
+pub const fn king_bucket_and_mirror_v5(persp: Color, king_sq: Square) -> (usize, bool) {
+    let osq = orient_square(persp, king_sq);
+    let file = osq & 7;
+    let rank = osq >> 3;
+    let mirror = file >= 4;
+    let mf = if mirror { 7 - file } else { file };
+    let bucket = match rank {
+        0 => mf,
+        1 => 4 + (mf >> 1),
+        2 | 3 => 6 + (mf >> 1),
+        4 | 5 => 8 + (mf >> 1),
+        _ => 10 + (mf >> 1),
+    };
+    (bucket, mirror)
+}
+
 #[inline]
 pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (usize, bool) {
     if king_buckets <= 1 {
@@ -84,7 +111,22 @@ pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (us
     if kbb == 0 {
         return (0, false);
     }
-    king_bucket_and_mirror(persp, Square(kbb.trailing_zeros() as u8))
+    let ksq = Square(kbb.trailing_zeros() as u8);
+    if king_buckets == KING_BUCKETS_V5 {
+        king_bucket_and_mirror_v5(persp, ksq)
+    } else {
+        king_bucket_and_mirror(persp, ksq)
+    }
+}
+
+#[inline]
+pub const fn pawn_attacks_bb(color: Color, pawns: u64) -> u64 {
+    const NOT_FILE_A: u64 = 0xfefe_fefe_fefe_fefe;
+    const NOT_FILE_H: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    match color {
+        Color::White => ((pawns & NOT_FILE_A) << 7) | ((pawns & NOT_FILE_H) << 9),
+        Color::Black => ((pawns & NOT_FILE_H) >> 7) | ((pawns & NOT_FILE_A) >> 9),
+    }
 }
 
 #[repr(C, align(64))]
@@ -113,9 +155,38 @@ impl Default for AlignedOutWeights {
     }
 }
 
+/// FNNUE005 deep head (`L1 -> 16 (15 nonlinear + 1 skip) -> 32 -> 1`) per output bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepHeadV5 {
+    pub fc0_weights: Box<[i8]>,
+    pub fc0_biases: [[i32; L2_SIZE_V5]; OUTPUT_BUCKETS],
+    pub fc1_weights: [[[i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS],
+    pub fc1_biases: [[i32; L3_SIZE_V5]; OUTPUT_BUCKETS],
+    pub fc2_weights: [[i8; L3_SIZE_V5]; OUTPUT_BUCKETS],
+    pub fc2_biases: [i32; OUTPUT_BUCKETS],
+}
+
+impl DeepHeadV5 {
+    #[inline]
+    pub fn fc0_bucket(&self, bucket: usize, l1_size: usize) -> &[i8] {
+        let stride = l1_size * L2_SIZE_V5;
+        let start = bucket * stride;
+        &self.fc0_weights[start..start + stride]
+    }
+
+    #[inline]
+    pub fn fc0_weight(&self, bucket: usize, l1_size: usize, in_idx: usize, out_j: usize) -> i8 {
+        let chunk = in_idx >> 2;
+        let lane = in_idx & 3;
+        let idx = (bucket * (l1_size >> 2) + chunk) * (L2_SIZE_V5 * 4) + out_j * 4 + lane;
+        self.fc0_weights[idx]
+    }
+}
+
 /// Threat-Input SCReLU / Pairwise-SCReLU NNUE weights supporting FNNUE001 (1-bucket),
 /// FNNUE002 (8 output buckets), FNNUE003 (8 mirrored king buckets x 8 output buckets),
-/// and FNNUE004 (variable L1 up to 1536, Pairwise SCReLU, 8 mirrored king x 8 output buckets).
+/// FNNUE004 (variable L1 up to 1536, Pairwise SCReLU, 8 mirrored king x 8 output buckets),
+/// and FNNUE005 (12 king buckets, 3,072 exact-square pawn/non-pawn threats, deep L2/L3 head).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnueWeights {
     pub l1_size: usize,
@@ -125,6 +196,8 @@ pub struct NnueWeights {
     pub ft_weights: Box<[i16]>,
     pub out_weights: Box<[i8]>,
     pub out_biases: [i32; OUTPUT_BUCKETS],
+    pub threat_v5: bool,
+    pub deep_head: Option<Box<DeepHeadV5>>,
 }
 
 /// Perspective-split L1 accumulator refreshed from scratch or incrementally per move.
@@ -223,6 +296,32 @@ pub const fn threat_feature_with_offset(
         + (defended as usize)
 }
 
+/// Exact-square horizontally-mirrored FNNUE005 threat feature index.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn threat_feature_v5(
+    threat_base: usize,
+    persp: Color,
+    mirror: bool,
+    victim_color: Color,
+    victim_piece: Piece,
+    sq: Square,
+    defended: bool,
+    by_pawn: bool,
+) -> usize {
+    let rel_owner = if (victim_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    let mut osq = orient_square(persp, sq);
+    if mirror {
+        osq ^= 7;
+    }
+    let kind = ((defended as usize) << 1) | (by_pawn as usize);
+    threat_base + (((rel_owner * 6 + victim_piece.index()) * 4 + kind) * 64) + osq
+}
+
 /// Per-(perspective, king_bucket, mirror) cached L1 accumulator ("Finny Table") that
 /// converts full board refreshes into incremental bitboard-diff updates.
 #[repr(C, align(64))]
@@ -232,6 +331,7 @@ struct FinnyEntry {
     color_bb: [u64; 2],
     piece_bb: [u64; 6],
     threats: [u64; 2],
+    pawn_threats: [u64; 2],
     initialized: bool,
 }
 
@@ -242,13 +342,14 @@ impl Default for FinnyEntry {
             color_bb: [0; 2],
             piece_bb: [0; 6],
             threats: [0; 2],
+            pawn_threats: [0; 2],
             initialized: false,
         }
     }
 }
 
 pub struct FinnyTable {
-    entries: [[[FinnyEntry; 2]; KING_BUCKETS]; 2],
+    entries: [[[FinnyEntry; 2]; KING_BUCKETS_V5]; 2],
 }
 
 impl Default for FinnyTable {
@@ -260,7 +361,7 @@ impl Default for FinnyTable {
 impl FinnyTable {
     pub fn new() -> Self {
         Self {
-            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS]; 2],
+            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS_V5]; 2],
         }
     }
 
@@ -285,11 +386,27 @@ impl Accumulator {
         let mut n_add = 0usize;
         let mut src_init: Option<&[i16]> = Some(&weights.ft_biases[..l1]);
         let dst = &mut self.sides[pi][..l1];
+        let pawn_threats = if weights.threat_v5 {
+            [
+                pawn_attacks_bb(
+                    Color::White,
+                    pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()],
+                ),
+                pawn_attacks_bb(
+                    Color::Black,
+                    pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
+                ),
+            ]
+        } else {
+            [0, 0]
+        };
 
         for c in [Color::White, Color::Black] {
             let ci = c.index();
-            let opp_atk = pos.threats[c.flip().index()];
+            let oi = c.flip().index();
+            let opp_atk = pos.threats[oi];
             let own_atk = pos.threats[ci];
+            let opp_pawn = pawn_threats[oi];
             for piece in Piece::ALL {
                 let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
                 let mut bb = cp_bb;
@@ -304,28 +421,67 @@ impl Accumulator {
                     bb &= bb - 1;
                 }
 
-                let mut hanging = cp_bb & opp_atk & !own_atk;
-                while hanging != 0 {
-                    let sq = Square(hanging.trailing_zeros() as u8);
-                    adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
-                    n_add += 1;
-                    if n_add == DELTA_BATCH_CAP {
-                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
-                        n_add = 0;
+                if weights.threat_v5 {
+                    let opp_hit = cp_bb & opp_atk;
+                    let masks = [
+                        (false, false, opp_hit & !own_atk & !opp_pawn),
+                        (false, true, opp_hit & !own_atk & opp_pawn),
+                        (true, false, opp_hit & own_atk & !opp_pawn),
+                        (true, true, opp_hit & own_atk & opp_pawn),
+                    ];
+                    for (defended, by_pawn, mut m) in masks {
+                        while m != 0 {
+                            let sq = Square(m.trailing_zeros() as u8);
+                            adds[n_add] = threat_feature_v5(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                piece,
+                                sq,
+                                defended,
+                                by_pawn,
+                            );
+                            n_add += 1;
+                            if n_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    dst,
+                                    src_init.take(),
+                                    &[],
+                                    &adds[..n_add],
+                                    weights,
+                                );
+                                n_add = 0;
+                            }
+                            m &= m - 1;
+                        }
                     }
-                    hanging &= hanging - 1;
-                }
+                } else {
+                    let mut hanging = cp_bb & opp_atk & !own_atk;
+                    while hanging != 0 {
+                        let sq = Square(hanging.trailing_zeros() as u8);
+                        adds[n_add] =
+                            threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                            n_add = 0;
+                        }
+                        hanging &= hanging - 1;
+                    }
 
-                let mut defended = cp_bb & opp_atk & own_atk;
-                while defended != 0 {
-                    let sq = Square(defended.trailing_zeros() as u8);
-                    adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
-                    n_add += 1;
-                    if n_add == DELTA_BATCH_CAP {
-                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
-                        n_add = 0;
+                    let mut defended = cp_bb & opp_atk & own_atk;
+                    while defended != 0 {
+                        let sq = Square(defended.trailing_zeros() as u8);
+                        adds[n_add] =
+                            threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                            n_add = 0;
+                        }
+                        defended &= defended - 1;
                     }
-                    defended &= defended - 1;
                 }
             }
         }
@@ -349,10 +505,26 @@ impl Accumulator {
         let threat_base = weights.threat_offset();
         let entry = &mut finny.entries[pi][kb][mirror as usize];
 
+        let new_pawn_threats = if weights.threat_v5 {
+            [
+                pawn_attacks_bb(
+                    Color::White,
+                    pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()],
+                ),
+                pawn_attacks_bb(
+                    Color::Black,
+                    pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
+                ),
+            ]
+        } else {
+            [0, 0]
+        };
+
         let mut src_init: Option<&[i16]> = if !entry.initialized {
             entry.color_bb = [0; 2];
             entry.piece_bb = [0; 6];
             entry.threats = [0; 2];
+            entry.pawn_threats = [0; 2];
             entry.initialized = true;
             Some(&weights.ft_biases[..l1])
         } else {
@@ -375,10 +547,15 @@ impl Accumulator {
             let new_opp = pos.threats[oi];
             let new_own = pos.threats[ci];
 
-            let old_hang_all = old_c & old_opp & !old_own;
-            let new_hang_all = new_c & new_opp & !new_own;
-            let old_def_all = old_c & old_opp & old_own;
-            let new_def_all = new_c & new_opp & new_own;
+            let old_opp_hit = old_c & old_opp;
+            let new_opp_hit = new_c & new_opp;
+            let old_opp_pawn = entry.pawn_threats[oi];
+            let new_opp_pawn = new_pawn_threats[oi];
+
+            let old_hang_all = old_opp_hit & !old_own;
+            let new_hang_all = new_opp_hit & !new_own;
+            let old_def_all = old_opp_hit & old_own;
+            let new_def_all = new_opp_hit & new_own;
 
             for piece in Piece::ALL {
                 let pidx = piece.index();
@@ -411,14 +588,35 @@ impl Accumulator {
                     }
                 }
 
-                if (old_hang_all | new_hang_all) != 0 {
-                    let old_h = old_hang_all & entry.piece_bb[pidx];
-                    let new_h = new_hang_all & pos.piece_bb[pidx];
-                    if old_h != new_h {
-                        let mut rem = old_h & !new_h;
+                if weights.threat_v5 {
+                    let kinds = [
+                        (false, false, old_hang_all & !old_opp_pawn, new_hang_all & !new_opp_pawn),
+                        (false, true, old_hang_all & old_opp_pawn, new_hang_all & new_opp_pawn),
+                        (true, false, old_def_all & !old_opp_pawn, new_def_all & !new_opp_pawn),
+                        (true, true, old_def_all & old_opp_pawn, new_def_all & new_opp_pawn),
+                    ];
+                    for (defended, by_pawn, old_mask, new_mask) in kinds {
+                        if (old_mask | new_mask) == 0 {
+                            continue;
+                        }
+                        let old_t = old_mask & entry.piece_bb[pidx];
+                        let new_t = new_mask & pos.piece_bb[pidx];
+                        if old_t == new_t {
+                            continue;
+                        }
+                        let mut rem = old_t & !new_t;
                         while rem != 0 {
                             let rsq = Square(rem.trailing_zeros() as u8);
-                            subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
+                            subs[n_sub] = threat_feature_v5(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                piece,
+                                rsq,
+                                defended,
+                                by_pawn,
+                            );
                             n_sub += 1;
                             if n_sub == DELTA_BATCH_CAP {
                                 apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
@@ -427,10 +625,19 @@ impl Accumulator {
                             }
                             rem &= rem - 1;
                         }
-                        let mut add = new_h & !old_h;
+                        let mut add = new_t & !old_t;
                         while add != 0 {
                             let asq = Square(add.trailing_zeros() as u8);
-                            adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
+                            adds[n_add] = threat_feature_v5(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                piece,
+                                asq,
+                                defended,
+                                by_pawn,
+                            );
                             n_add += 1;
                             if n_add == DELTA_BATCH_CAP {
                                 apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
@@ -440,35 +647,66 @@ impl Accumulator {
                             add &= add - 1;
                         }
                     }
-                }
-
-                if (old_def_all | new_def_all) != 0 {
-                    let old_d = old_def_all & entry.piece_bb[pidx];
-                    let new_d = new_def_all & pos.piece_bb[pidx];
-                    if old_d != new_d {
-                        let mut rem = old_d & !new_d;
-                        while rem != 0 {
-                            let rsq = Square(rem.trailing_zeros() as u8);
-                            subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
-                            n_sub += 1;
-                            if n_sub == DELTA_BATCH_CAP {
-                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
-                                n_sub = 0;
-                                n_add = 0;
+                } else {
+                    if (old_hang_all | new_hang_all) != 0 {
+                        let old_h = old_hang_all & entry.piece_bb[pidx];
+                        let new_h = new_hang_all & pos.piece_bb[pidx];
+                        if old_h != new_h {
+                            let mut rem = old_h & !new_h;
+                            while rem != 0 {
+                                let rsq = Square(rem.trailing_zeros() as u8);
+                                subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
+                                n_sub += 1;
+                                if n_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    n_sub = 0;
+                                    n_add = 0;
+                                }
+                                rem &= rem - 1;
                             }
-                            rem &= rem - 1;
+                            let mut add = new_h & !old_h;
+                            while add != 0 {
+                                let asq = Square(add.trailing_zeros() as u8);
+                                adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
+                                n_add += 1;
+                                if n_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    n_sub = 0;
+                                    n_add = 0;
+                                }
+                                add &= add - 1;
+                            }
                         }
-                        let mut add = new_d & !old_d;
-                        while add != 0 {
-                            let asq = Square(add.trailing_zeros() as u8);
-                            adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
-                            n_add += 1;
-                            if n_add == DELTA_BATCH_CAP {
-                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
-                                n_sub = 0;
-                                n_add = 0;
+                    }
+
+                    if (old_def_all | new_def_all) != 0 {
+                        let old_d = old_def_all & entry.piece_bb[pidx];
+                        let new_d = new_def_all & pos.piece_bb[pidx];
+                        if old_d != new_d {
+                            let mut rem = old_d & !new_d;
+                            while rem != 0 {
+                                let rsq = Square(rem.trailing_zeros() as u8);
+                                subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
+                                n_sub += 1;
+                                if n_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    n_sub = 0;
+                                    n_add = 0;
+                                }
+                                rem &= rem - 1;
                             }
-                            add &= add - 1;
+                            let mut add = new_d & !old_d;
+                            while add != 0 {
+                                let asq = Square(add.trailing_zeros() as u8);
+                                adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
+                                n_add += 1;
+                                if n_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    n_sub = 0;
+                                    n_add = 0;
+                                }
+                                add &= add - 1;
+                            }
                         }
                     }
                 }
@@ -482,6 +720,7 @@ impl Accumulator {
         entry.color_bb = pos.color_bb;
         entry.piece_bb = pos.piece_bb;
         entry.threats = pos.threats;
+        entry.pawn_threats = new_pawn_threats;
         self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
     }
 
@@ -717,6 +956,35 @@ impl Accumulator {
             }
         }
 
+        let prev_pawn_threats = if weights.threat_v5 {
+            [
+                pawn_attacks_bb(
+                    Color::White,
+                    prev.color_bb[Color::White.index()] & prev.piece_bb[Piece::Pawn.index()],
+                ),
+                pawn_attacks_bb(
+                    Color::Black,
+                    prev.color_bb[Color::Black.index()] & prev.piece_bb[Piece::Pawn.index()],
+                ),
+            ]
+        } else {
+            [0, 0]
+        };
+        let next_pawn_threats = if weights.threat_v5 {
+            [
+                pawn_attacks_bb(
+                    Color::White,
+                    next.color_bb[Color::White.index()] & next.piece_bb[Piece::Pawn.index()],
+                ),
+                pawn_attacks_bb(
+                    Color::Black,
+                    next.color_bb[Color::Black.index()] & next.piece_bb[Piece::Pawn.index()],
+                ),
+            ]
+        } else {
+            [0, 0]
+        };
+
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
@@ -724,6 +992,159 @@ impl Accumulator {
             let old_own_atk = prev.threats[ci];
             let new_opp_atk = next.threats[oi];
             let new_own_atk = next.threats[ci];
+
+            if weights.threat_v5 {
+                let old_opp_hit = prev.color_bb[ci] & old_opp_atk;
+                let new_opp_hit = next.color_bb[ci] & new_opp_atk;
+                let old_opp_pawn = prev_pawn_threats[oi];
+                let new_opp_pawn = next_pawn_threats[oi];
+                let kinds = [
+                    (
+                        false,
+                        false,
+                        old_opp_hit & !old_own_atk & !old_opp_pawn,
+                        new_opp_hit & !new_own_atk & !new_opp_pawn,
+                    ),
+                    (
+                        false,
+                        true,
+                        old_opp_hit & !old_own_atk & old_opp_pawn,
+                        new_opp_hit & !new_own_atk & new_opp_pawn,
+                    ),
+                    (
+                        true,
+                        false,
+                        old_opp_hit & old_own_atk & !old_opp_pawn,
+                        new_opp_hit & new_own_atk & !new_opp_pawn,
+                    ),
+                    (
+                        true,
+                        true,
+                        old_opp_hit & old_own_atk & old_opp_pawn,
+                        new_opp_hit & new_own_atk & new_opp_pawn,
+                    ),
+                ];
+                for (defended, by_pawn, old_all, new_all) in kinds {
+                    if (old_all | new_all) == 0 {
+                        continue;
+                    }
+                    for piece in Piece::ALL {
+                        let pidx = piece.index();
+                        let old_p = old_all & prev.piece_bb[pidx];
+                        let new_p = new_all & next.piece_bb[pidx];
+                        if old_p == new_p {
+                            continue;
+                        }
+                        let mut removed = old_p & !new_p;
+                        while removed != 0 {
+                            let sq = Square(removed.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_subs[wn_sub] = threat_feature_v5(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    piece,
+                                    sq,
+                                    defended,
+                                    by_pawn,
+                                );
+                                wn_sub += 1;
+                                if wn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_subs[bn_sub] = threat_feature_v5(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    piece,
+                                    sq,
+                                    defended,
+                                    by_pawn,
+                                );
+                                bn_sub += 1;
+                                if bn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            removed &= removed - 1;
+                        }
+                        let mut added = new_p & !old_p;
+                        while added != 0 {
+                            let sq = Square(added.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_adds[wn_add] = threat_feature_v5(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    piece,
+                                    sq,
+                                    defended,
+                                    by_pawn,
+                                );
+                                wn_add += 1;
+                                if wn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_adds[bn_add] = threat_feature_v5(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    piece,
+                                    sq,
+                                    defended,
+                                    by_pawn,
+                                );
+                                bn_add += 1;
+                                if bn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            added &= added - 1;
+                        }
+                    }
+                }
+                continue;
+            }
 
             let old_hang_all = prev.color_bb[ci] & old_opp_atk & !old_own_atk;
             let new_hang_all = next.color_bb[ci] & new_opp_atk & !new_own_atk;
@@ -967,6 +1388,14 @@ impl NnueWeights {
         let stm_idx = stm.index();
         let ntm_idx = stm.flip().index();
         let l1 = self.l1_size;
+        if let Some(head) = self.deep_head.as_deref() {
+            return eval_deep_v5_dispatch(
+                &acc.sides[stm_idx][..l1],
+                &acc.sides[ntm_idx][..l1],
+                head,
+                bucket,
+            );
+        }
         let sum = if self.pairwise {
             pairwise_screlu_dot_dispatch(
                 &acc.sides[stm_idx][..l1],
@@ -1008,6 +1437,8 @@ impl NnueWeights {
             ft_weights: vec![0i16; NUM_FEATURES * L1_SIZE].into_boxed_slice(),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: false,
+            deep_head: None,
         };
 
         // Operating point b0 = 124 with W = 21 yields 4 * 124 * 21 / 10404 = 1.00115 cp/unit.
@@ -1303,10 +1734,27 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
     let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
     let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
     let threat_base = weights.threat_offset();
+    let pawn_threats = if weights.threat_v5 {
+        [
+            pawn_attacks_bb(
+                Color::White,
+                pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()],
+            ),
+            pawn_attacks_bb(
+                Color::Black,
+                pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
+            ),
+        ]
+    } else {
+        [0, 0]
+    };
+
     for c in [Color::White, Color::Black] {
         let ci = c.index();
-        let opp_atk = pos.threats[c.flip().index()];
+        let oi = c.flip().index();
+        let opp_atk = pos.threats[oi];
         let own_atk = pos.threats[ci];
+        let opp_pawn = pawn_threats[oi];
         for piece in Piece::ALL {
             let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
             let mut bb = cp_bb;
@@ -1318,29 +1766,74 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
                 add_l1_scalar(&mut sides[1], weights.ft_row(bf));
                 bb &= bb - 1;
             }
-            let mut hanging = cp_bb & opp_atk & !own_atk;
-            while hanging != 0 {
-                let sq = Square(hanging.trailing_zeros() as u8);
-                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                add_l1_scalar(&mut sides[0], weights.ft_row(wf));
-                add_l1_scalar(&mut sides[1], weights.ft_row(bf));
-                hanging &= hanging - 1;
-            }
-            let mut defended = cp_bb & opp_atk & own_atk;
-            while defended != 0 {
-                let sq = Square(defended.trailing_zeros() as u8);
-                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                add_l1_scalar(&mut sides[0], weights.ft_row(wf));
-                add_l1_scalar(&mut sides[1], weights.ft_row(bf));
-                defended &= defended - 1;
+            if weights.threat_v5 {
+                let opp_hit = cp_bb & opp_atk;
+                let masks = [
+                    (false, false, opp_hit & !own_atk & !opp_pawn),
+                    (false, true, opp_hit & !own_atk & opp_pawn),
+                    (true, false, opp_hit & own_atk & !opp_pawn),
+                    (true, true, opp_hit & own_atk & opp_pawn),
+                ];
+                for (defended, by_pawn, mut m) in masks {
+                    while m != 0 {
+                        let sq = Square(m.trailing_zeros() as u8);
+                        let wf = threat_feature_v5(
+                            threat_base,
+                            Color::White,
+                            w_mir,
+                            c,
+                            piece,
+                            sq,
+                            defended,
+                            by_pawn,
+                        );
+                        let bf = threat_feature_v5(
+                            threat_base,
+                            Color::Black,
+                            b_mir,
+                            c,
+                            piece,
+                            sq,
+                            defended,
+                            by_pawn,
+                        );
+                        add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                        add_l1_scalar(&mut sides[1], weights.ft_row(bf));
+                        m &= m - 1;
+                    }
+                }
+            } else {
+                let mut hanging = cp_bb & opp_atk & !own_atk;
+                while hanging != 0 {
+                    let sq = Square(hanging.trailing_zeros() as u8);
+                    let wf =
+                        threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                    let bf =
+                        threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                    add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                    add_l1_scalar(&mut sides[1], weights.ft_row(bf));
+                    hanging &= hanging - 1;
+                }
+                let mut defended = cp_bb & opp_atk & own_atk;
+                while defended != 0 {
+                    let sq = Square(defended.trailing_zeros() as u8);
+                    let wf =
+                        threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                    let bf =
+                        threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                    add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                    add_l1_scalar(&mut sides[1], weights.ft_row(bf));
+                    defended &= defended - 1;
+                }
             }
         }
     }
     let bucket = output_bucket(pos.occupancy().count_ones());
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
+    if let Some(head) = weights.deep_head.as_deref() {
+        return eval_deep_v5_scalar(&sides[stm_i], &sides[ntm_i], head, bucket);
+    }
     let sum = if weights.pairwise {
         pairwise_screlu_dot_scalar(
             &sides[stm_i],
@@ -1366,6 +1859,20 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     let (w_kb, w_mir) = side_king_state(pos, Color::White, weights.king_buckets);
     let (b_kb, b_mir) = side_king_state(pos, Color::Black, weights.king_buckets);
     let threat_base = weights.threat_offset();
+    let pawn_threats = if weights.threat_v5 {
+        [
+            pawn_attacks_bb(
+                Color::White,
+                pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()],
+            ),
+            pawn_attacks_bb(
+                Color::Black,
+                pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
+            ),
+        ]
+    } else {
+        [0, 0]
+    };
     for i in 0..l1 {
         let b = weights.ft_biases[i] as f32;
         sides[0][i] = b;
@@ -1373,8 +1880,10 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     }
     for c in [Color::White, Color::Black] {
         let ci = c.index();
-        let opp_atk = pos.threats[c.flip().index()];
+        let oi = c.flip().index();
+        let opp_atk = pos.threats[oi];
         let own_atk = pos.threats[ci];
+        let opp_pawn = pawn_threats[oi];
         for piece in Piece::ALL {
             let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
             let mut bb = cp_bb;
@@ -1390,31 +1899,77 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
                 }
                 bb &= bb - 1;
             }
-            let mut hanging = cp_bb & opp_atk & !own_atk;
-            while hanging != 0 {
-                let sq = Square(hanging.trailing_zeros() as u8);
-                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
-                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
-                let wr = weights.ft_row(wf);
-                let br = weights.ft_row(bf);
-                for i in 0..l1 {
-                    sides[0][i] += wr[i] as f32;
-                    sides[1][i] += br[i] as f32;
+            if weights.threat_v5 {
+                let opp_hit = cp_bb & opp_atk;
+                let masks = [
+                    (false, false, opp_hit & !own_atk & !opp_pawn),
+                    (false, true, opp_hit & !own_atk & opp_pawn),
+                    (true, false, opp_hit & own_atk & !opp_pawn),
+                    (true, true, opp_hit & own_atk & opp_pawn),
+                ];
+                for (defended, by_pawn, mut m) in masks {
+                    while m != 0 {
+                        let sq = Square(m.trailing_zeros() as u8);
+                        let wf = threat_feature_v5(
+                            threat_base,
+                            Color::White,
+                            w_mir,
+                            c,
+                            piece,
+                            sq,
+                            defended,
+                            by_pawn,
+                        );
+                        let bf = threat_feature_v5(
+                            threat_base,
+                            Color::Black,
+                            b_mir,
+                            c,
+                            piece,
+                            sq,
+                            defended,
+                            by_pawn,
+                        );
+                        let wr = weights.ft_row(wf);
+                        let br = weights.ft_row(bf);
+                        for i in 0..l1 {
+                            sides[0][i] += wr[i] as f32;
+                            sides[1][i] += br[i] as f32;
+                        }
+                        m &= m - 1;
+                    }
                 }
-                hanging &= hanging - 1;
-            }
-            let mut defended = cp_bb & opp_atk & own_atk;
-            while defended != 0 {
-                let sq = Square(defended.trailing_zeros() as u8);
-                let wf = threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
-                let bf = threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
-                let wr = weights.ft_row(wf);
-                let br = weights.ft_row(bf);
-                for i in 0..l1 {
-                    sides[0][i] += wr[i] as f32;
-                    sides[1][i] += br[i] as f32;
+            } else {
+                let mut hanging = cp_bb & opp_atk & !own_atk;
+                while hanging != 0 {
+                    let sq = Square(hanging.trailing_zeros() as u8);
+                    let wf =
+                        threat_feature_with_offset(threat_base, Color::White, c, piece, sq, false);
+                    let bf =
+                        threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, false);
+                    let wr = weights.ft_row(wf);
+                    let br = weights.ft_row(bf);
+                    for i in 0..l1 {
+                        sides[0][i] += wr[i] as f32;
+                        sides[1][i] += br[i] as f32;
+                    }
+                    hanging &= hanging - 1;
                 }
-                defended &= defended - 1;
+                let mut defended = cp_bb & opp_atk & own_atk;
+                while defended != 0 {
+                    let sq = Square(defended.trailing_zeros() as u8);
+                    let wf =
+                        threat_feature_with_offset(threat_base, Color::White, c, piece, sq, true);
+                    let bf =
+                        threat_feature_with_offset(threat_base, Color::Black, c, piece, sq, true);
+                    let wr = weights.ft_row(wf);
+                    let br = weights.ft_row(bf);
+                    for i in 0..l1 {
+                        sides[0][i] += wr[i] as f32;
+                        sides[1][i] += br[i] as f32;
+                    }
+                    defended &= defended - 1;
+                }
             }
         }
     }
@@ -1423,6 +1978,51 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
     let inv_qa = 1.0f32 / (QA as f32);
+    if let Some(head) = weights.deep_head.as_deref() {
+        let half = l1 / 2;
+        let mut ft_out = vec![0.0f32; l1];
+        for i in 0..half {
+            let s0 = (sides[stm_i][i] * inv_qa).clamp(0.0, 1.0);
+            let s1 = (sides[stm_i][i + half] * inv_qa).clamp(0.0, 1.0);
+            ft_out[i] = s0 * s1;
+            let n0 = (sides[ntm_i][i] * inv_qa).clamp(0.0, 1.0);
+            let n1 = (sides[ntm_i][i + half] * inv_qa).clamp(0.0, 1.0);
+            ft_out[half + i] = n0 * n1;
+        }
+        let ql_inv = 1.0f32 / (Q_L_V5 as f32);
+        let b_inv = 1.0f32 / ((Q_ACT_V5 * Q_L_V5) as f32);
+        let mut acc0 = [0.0f32; L2_SIZE_V5];
+        for j in 0..L2_SIZE_V5 {
+            let mut sum = (head.fc0_biases[bucket][j] as f32) * b_inv;
+            for (i, &act) in ft_out.iter().enumerate() {
+                if act != 0.0 {
+                    sum += act * (head.fc0_weight(bucket, l1, i, j) as f32 * ql_inv);
+                }
+            }
+            acc0[j] = sum;
+        }
+        let skip = acc0[15];
+        let mut h1 = [0.0f32; 30];
+        for j in 0..15 {
+            let t = acc0[j].clamp(0.0, 1.0);
+            h1[j] = t;
+            h1[15 + j] = t * t;
+        }
+        let mut h2 = [0.0f32; L3_SIZE_V5];
+        for m in 0..L3_SIZE_V5 {
+            let mut acc1 = (head.fc1_biases[bucket][m] as f32) * b_inv;
+            for (i, &act) in h1.iter().enumerate() {
+                acc1 += act * (head.fc1_weights[bucket][m][i] as f32 * ql_inv);
+            }
+            h2[m] = acc1.clamp(0.0, 1.0);
+        }
+        let mut fc2 = (head.fc2_biases[bucket] as f32) * b_inv;
+        for m in 0..L3_SIZE_V5 {
+            fc2 += h2[m] * (head.fc2_weights[bucket][m] as f32 * ql_inv);
+        }
+        return (fc2 + skip) * (EVAL_SCALE as f32);
+    }
+
     let inv_qb = 1.0f32 / (QB as f32);
     let ws = weights.out_slice(bucket, 0);
     let wn = weights.out_slice(bucket, 1);
@@ -2006,6 +2606,344 @@ unsafe fn pairwise_screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_n
     total
 }
 
+#[repr(align(64))]
+struct AlignedActV5 {
+    vals: [u8; L1_MAX],
+}
+
+impl Default for AlignedActV5 {
+    fn default() -> Self {
+        Self { vals: [0; L1_MAX] }
+    }
+}
+
+#[inline]
+fn scale_deep_v5_i64(total: i64) -> i32 {
+    let denom = (Q_ACT_V5 * Q_L_V5) as i64;
+    let scaled = total * (EVAL_SCALE as i64);
+    let half = denom / 2;
+    let rounded = if scaled >= 0 {
+        (scaled + half) / denom
+    } else {
+        (scaled - half) / denom
+    };
+    rounded as i32
+}
+
+#[inline]
+fn dot_u8_i8_32_scalar(a: &[u8; 32], b: &[i8; 32]) -> i32 {
+    let mut sum = 0i32;
+    for i in 0..32 {
+        sum += (a[i] as i32) * (b[i] as i32);
+    }
+    sum
+}
+
+#[inline]
+fn eval_deep_v5_tail_scalar(head: &DeepHeadV5, bucket: usize, acc0: &[i32; L2_SIZE_V5]) -> i32 {
+    let skip = acc0[15];
+    let mut h1 = [0u8; 32];
+    for j in 0..15 {
+        let t = ((acc0[j] + 32) >> 6).clamp(0, Q_ACT_V5);
+        h1[j] = t as u8;
+        h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
+    }
+    let mut h2 = [0u8; L3_SIZE_V5];
+    for m in 0..L3_SIZE_V5 {
+        let acc1 =
+            head.fc1_biases[bucket][m] + dot_u8_i8_32_scalar(&h1, &head.fc1_weights[bucket][m]);
+        h2[m] = ((acc1 + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+    }
+    let fc2 = head.fc2_biases[bucket] + dot_u8_i8_32_scalar(&h2, &head.fc2_weights[bucket]);
+    scale_deep_v5_i64((fc2 as i64) + (skip as i64))
+}
+
+fn eval_deep_v5_scalar(
+    stm: &[i16],
+    ntm: &[i16],
+    head: &DeepHeadV5,
+    bucket: usize,
+) -> i32 {
+    let l1 = stm.len();
+    debug_assert_eq!(ntm.len(), l1);
+    debug_assert_eq!(l1 % 64, 0);
+    let half = l1 / 2;
+    let mut ft_out = AlignedActV5::default();
+    for i in 0..half {
+        let s0 = (stm[i] as i32).clamp(0, QA);
+        let s1 = (stm[i + half] as i32).clamp(0, QA);
+        ft_out.vals[i] = ((s0 * s1 + 256) >> 9) as u8;
+        let n0 = (ntm[i] as i32).clamp(0, QA);
+        let n1 = (ntm[i + half] as i32).clamp(0, QA);
+        ft_out.vals[half + i] = ((n0 * n1 + 256) >> 9) as u8;
+    }
+
+    let mut acc0 = head.fc0_biases[bucket];
+    let fc0_b = head.fc0_bucket(bucket, l1);
+    let n_chunks = l1 / 4;
+    for c in 0..n_chunks {
+        let off = c * 4;
+        let chunk = u32::from_ne_bytes([
+            ft_out.vals[off],
+            ft_out.vals[off + 1],
+            ft_out.vals[off + 2],
+            ft_out.vals[off + 3],
+        ]);
+        if chunk == 0 {
+            continue;
+        }
+        let u0 = ft_out.vals[off] as i32;
+        let u1 = ft_out.vals[off + 1] as i32;
+        let u2 = ft_out.vals[off + 2] as i32;
+        let u3 = ft_out.vals[off + 3] as i32;
+        let w_chunk = &fc0_b[c * 64..(c + 1) * 64];
+        for j in 0..L2_SIZE_V5 {
+            let wj = &w_chunk[j * 4..j * 4 + 4];
+            acc0[j] += u0 * (wj[0] as i32)
+                + u1 * (wj[1] as i32)
+                + u2 * (wj[2] as i32)
+                + u3 * (wj[3] as i32);
+        }
+    }
+    eval_deep_v5_tail_scalar(head, bucket, &acc0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_u8_i8_32_avx2(
+    a: &[u8; 32],
+    b: &[i8; 32],
+    ones16: std::arch::x86_64::__m256i,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm_add_epi32, _mm_cvtsi128_si32,
+        _mm_shuffle_epi32,
+    };
+    // SAFETY: `a` has elements in `[0, 127]` so pairwise maddubs cannot saturate signed `i16`.
+    unsafe {
+        let va = _mm256_loadu_si256(a.as_ptr().cast());
+        let vb = _mm256_loadu_si256(b.as_ptr().cast());
+        let p16 = _mm256_maddubs_epi16(va, vb);
+        let p32 = _mm256_madd_epi16(p16, ones16);
+        let lo = _mm256_castsi256_si128(p32);
+        let hi = _mm256_extracti128_si256::<1>(p32);
+        let sum4 = _mm_add_epi32(lo, hi);
+        let sum2 = _mm_add_epi32(sum4, _mm_shuffle_epi32::<0x4E>(sum4));
+        let sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32::<0xB1>(sum2));
+        _mm_cvtsi128_si32(sum1)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eval_deep_v5_avx2(
+    stm: &[i16],
+    ntm: &[i16],
+    head: &DeepHeadV5,
+    bucket: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16,
+        _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_slli_epi16, _mm256_storeu_si256,
+    };
+
+    let l1 = stm.len();
+    debug_assert_eq!(ntm.len(), l1);
+    debug_assert_eq!(l1 % 64, 0);
+    let half = l1 / 2;
+    let mut ft_out = AlignedActV5::default();
+    let mut acc0 = [0i32; L2_SIZE_V5];
+
+    // SAFETY: CPU feature detection verified AVX2, `l1 % 64 == 0` (`half % 32 == 0`), and all buffers match length.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa_vec = _mm256_set1_epi16(QA as i16);
+        let ones16 = _mm256_set1_epi16(1);
+
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let out_stm = ft_out.vals.as_mut_ptr();
+        let out_ntm = ft_out.vals.as_mut_ptr().add(half);
+
+        let mut i = 0usize;
+        while i < half {
+            let s0_a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i).cast()), zero), qa_vec);
+            let s0_b = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i).cast()), zero), qa_vec);
+            let s0_p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(s0_a), s0_b);
+
+            let s1_a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_lo.add(i + 16).cast()), zero), qa_vec);
+            let s1_b = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(stm_hi.add(i + 16).cast()), zero), qa_vec);
+            let s1_p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(s1_a), s1_b);
+            let s_packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0_p, s1_p));
+            _mm256_storeu_si256(out_stm.add(i).cast(), s_packed);
+
+            let n0_a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n0_b = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i).cast()), zero), qa_vec);
+            let n0_p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(n0_a), n0_b);
+
+            let n1_a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i + 16).cast()), zero), qa_vec);
+            let n1_b = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i + 16).cast()), zero), qa_vec);
+            let n1_p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(n1_a), n1_b);
+            let n_packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(n0_p, n1_p));
+            _mm256_storeu_si256(out_ntm.add(i).cast(), n_packed);
+
+            i += 32;
+        }
+
+        let mut acc0_lo = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().cast());
+        let mut acc0_hi = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().add(8).cast());
+        let fc0_b = head.fc0_bucket(bucket, l1);
+        let chunk_ptr = ft_out.vals.as_ptr().cast::<u32>();
+        let n_chunks = l1 / 4;
+        for c in 0..n_chunks {
+            let chunk = chunk_ptr.add(c).read();
+            if chunk == 0 {
+                continue;
+            }
+            let u_vec = _mm256_set1_epi32(chunk as i32);
+            let w_ptr = fc0_b.as_ptr().add(c * 64);
+            let p0 = _mm256_maddubs_epi16(u_vec, _mm256_loadu_si256(w_ptr.cast()));
+            let p1 = _mm256_maddubs_epi16(u_vec, _mm256_loadu_si256(w_ptr.add(32).cast()));
+            acc0_lo = _mm256_add_epi32(acc0_lo, _mm256_madd_epi16(p0, ones16));
+            acc0_hi = _mm256_add_epi32(acc0_hi, _mm256_madd_epi16(p1, ones16));
+        }
+        _mm256_storeu_si256(acc0.as_mut_ptr().cast(), acc0_lo);
+        _mm256_storeu_si256(acc0.as_mut_ptr().add(8).cast(), acc0_hi);
+
+        let skip = acc0[15];
+        let mut h1 = [0u8; 32];
+        for j in 0..15 {
+            let t = ((acc0[j] + 32) >> 6).clamp(0, Q_ACT_V5);
+            h1[j] = t as u8;
+            h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
+        }
+        let mut h2 = [0u8; L3_SIZE_V5];
+        for m in 0..L3_SIZE_V5 {
+            let acc1 =
+                head.fc1_biases[bucket][m] + dot_u8_i8_32_avx2(&h1, &head.fc1_weights[bucket][m], ones16);
+            h2[m] = ((acc1 + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+        }
+        let fc2 = head.fc2_biases[bucket] + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16);
+        scale_deep_v5_i64((fc2 as i64) + (skip as i64))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn eval_deep_v5_avx512(
+    stm: &[i16],
+    ntm: &[i16],
+    head: &DeepHeadV5,
+    bucket: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_set1_epi16, _mm256_storeu_si256, _mm512_add_epi32, _mm512_cvtepi16_epi8,
+        _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_max_epi16,
+        _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16, _mm512_set1_epi32,
+        _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
+    };
+
+    let l1 = stm.len();
+    debug_assert_eq!(ntm.len(), l1);
+    debug_assert_eq!(l1 % 64, 0);
+    let half = l1 / 2;
+    let mut ft_out = AlignedActV5::default();
+    let mut acc0 = [0i32; L2_SIZE_V5];
+
+    // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, and `l1 % 64 == 0` (`half % 32 == 0`).
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let qa_vec = _mm512_set1_epi16(QA as i16);
+        let ones16 = _mm512_set1_epi16(1);
+
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let out_stm = ft_out.vals.as_mut_ptr();
+        let out_ntm = ft_out.vals.as_mut_ptr().add(half);
+
+        let mut i = 0usize;
+        while i < half {
+            let s_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
+            let s_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
+            let s_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(s_a), s_b);
+            _mm256_storeu_si256(out_stm.add(i).cast(), _mm512_cvtepi16_epi8(s_p));
+
+            let n_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
+            let n_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(n_a), n_b);
+            _mm256_storeu_si256(out_ntm.add(i).cast(), _mm512_cvtepi16_epi8(n_p));
+
+            i += 32;
+        }
+
+        let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
+        let fc0_b = head.fc0_bucket(bucket, l1);
+        let chunk_ptr = ft_out.vals.as_ptr().cast::<u32>();
+        let n_chunks = l1 / 4;
+        for c in 0..n_chunks {
+            let chunk = chunk_ptr.add(c).read();
+            if chunk == 0 {
+                continue;
+            }
+            let u_vec = _mm512_set1_epi32(chunk as i32);
+            let w_ptr = fc0_b.as_ptr().add(c * 64);
+            let p = _mm512_maddubs_epi16(u_vec, _mm512_loadu_si512(w_ptr.cast()));
+            acc0_vec = _mm512_add_epi32(acc0_vec, _mm512_madd_epi16(p, ones16));
+        }
+        _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_vec);
+
+        let ones16_256 = _mm256_set1_epi16(1);
+        let skip = acc0[15];
+        let mut h1 = [0u8; 32];
+        for j in 0..15 {
+            let t = ((acc0[j] + 32) >> 6).clamp(0, Q_ACT_V5);
+            h1[j] = t as u8;
+            h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
+        }
+        let mut h2 = [0u8; L3_SIZE_V5];
+        for m in 0..L3_SIZE_V5 {
+            let acc1 = head.fc1_biases[bucket][m]
+                + dot_u8_i8_32_avx2(&h1, &head.fc1_weights[bucket][m], ones16_256);
+            h2[m] = ((acc1 + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+        }
+        let fc2 = head.fc2_biases[bucket]
+            + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16_256);
+        scale_deep_v5_i64((fc2 as i64) + (skip as i64))
+    }
+}
+
+#[inline]
+fn eval_deep_v5_dispatch(
+    stm: &[i16],
+    ntm: &[i16],
+    head: &DeepHeadV5,
+    bucket: usize,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let l1 = stm.len();
+        if l1.is_multiple_of(64)
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, and `l1 % 64 == 0`.
+            return unsafe { eval_deep_v5_avx512(stm, ntm, head, bucket) };
+        }
+        if l1.is_multiple_of(64) && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection verified AVX2 and `l1 % 64 == 0`.
+            return unsafe { eval_deep_v5_avx2(stm, ntm, head, bucket) };
+        }
+    }
+    eval_deep_v5_scalar(stm, ntm, head, bucket)
+}
+
 /// IEEE 802.3 CRC32 (polynomial 0xEDB88320).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
@@ -2037,6 +2975,74 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
     let l1 = weights.l1_size;
+    if let Some(head) = weights.deep_head.as_deref() {
+        if !weights.threat_v5
+            || !weights.pairwise
+            || weights.king_buckets != KING_BUCKETS_V5
+            || !(64..=L1_MAX).contains(&l1)
+            || !l1.is_multiple_of(64)
+            || weights.ft_biases.len() != l1
+            || weights.ft_weights.len() != NUM_FEATURES_V5 * l1
+            || head.fc0_weights.len() != OUTPUT_BUCKETS * l1 * L2_SIZE_V5
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid FNNUE005 weight dimensions",
+            ));
+        }
+        let per_bucket = l1 * L2_SIZE_V5
+            + L2_SIZE_V5 * 4
+            + L3_SIZE_V5 * 32
+            + L3_SIZE_V5 * 4
+            + L3_SIZE_V5
+            + 4;
+        let expected_len =
+            HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4;
+        let mut buf = Vec::with_capacity(expected_len);
+        buf.extend_from_slice(MAGIC_V5);
+        buf.extend_from_slice(&(NUM_FEATURES_V5 as u32).to_le_bytes());
+        buf.extend_from_slice(&(l1 as u32).to_le_bytes());
+        buf.extend_from_slice(&(QA as u16).to_le_bytes());
+        buf.extend_from_slice(&(Q_L_V5 as u16).to_le_bytes());
+        buf.extend_from_slice(&(EVAL_SCALE as u16).to_le_bytes());
+        buf.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
+
+        for &v in weights.ft_biases.iter() {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in weights.ft_weights.iter() {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for b in 0..OUTPUT_BUCKETS {
+            for &v in head.fc0_bucket(b, l1) {
+                buf.push(v as u8);
+            }
+            for &v in &head.fc0_biases[b] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for row in &head.fc1_weights[b] {
+                for &v in row {
+                    buf.push(v as u8);
+                }
+            }
+            for &v in &head.fc1_biases[b] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &head.fc2_weights[b] {
+                buf.push(v as u8);
+            }
+            buf.extend_from_slice(&head.fc2_biases[b].to_le_bytes());
+        }
+
+        let crc = crc32_ieee(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(buf.len(), expected_len);
+
+        let mut file = File::create(path)?;
+        file.write_all(&buf)?;
+        return Ok(());
+    }
+
     let is_v4 = weights.pairwise;
     let is_v3 = !is_v4 && weights.king_buckets == KING_BUCKETS;
     let magic = if is_v4 {
@@ -2095,7 +3101,9 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V4 {
+    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V5 {
+        (5u8, NUM_FEATURES_V5, KING_BUCKETS_V5, true)
+    } else if &buf[0..8] == MAGIC_V4 {
         (4u8, NUM_FEATURES_V3, KING_BUCKETS, true)
     } else if &buf[0..8] == MAGIC_V3 {
         (3u8, NUM_FEATURES_V3, KING_BUCKETS, false)
@@ -2117,15 +3125,16 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     let scale = u16::from_le_bytes(buf[20..22].try_into().unwrap()) as i32;
     let file_buckets = u16::from_le_bytes(buf[22..24].try_into().unwrap()) as usize;
 
-    let valid_l1 = if format_ver == 4 {
+    let valid_l1 = if format_ver >= 4 {
         (64..=L1_MAX).contains(&l1_size) && l1_size.is_multiple_of(64)
     } else {
         l1_size == L1_SIZE
     };
+    let expected_qb = if format_ver == 5 { Q_L_V5 } else { QB };
     if num_features != expected_features
         || !valid_l1
         || qa != QA
-        || qb != QB
+        || qb != expected_qb
         || scale != EVAL_SCALE
         || (format_ver >= 2 && file_buckets != OUTPUT_BUCKETS)
     {
@@ -2140,7 +3149,22 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         1 => FILE_LEN,
         2 => FILE_LEN_V2,
         3 => FILE_LEN_V3,
-        _ => HEADER_LEN + l1_size * 2 + expected_features * l1_size * 2 + OUTPUT_BUCKETS * (2 * out_width + 4) + 4,
+        4 => {
+            HEADER_LEN
+                + l1_size * 2
+                + expected_features * l1_size * 2
+                + OUTPUT_BUCKETS * (2 * out_width + 4)
+                + 4
+        }
+        _ => {
+            let per_bucket = l1_size * L2_SIZE_V5
+                + L2_SIZE_V5 * 4
+                + L3_SIZE_V5 * 32
+                + L3_SIZE_V5 * 4
+                + L3_SIZE_V5
+                + 4;
+            HEADER_LEN + l1_size * 2 + expected_features * l1_size * 2 + OUTPUT_BUCKETS * per_bucket + 4
+        }
     };
 
     if buf.len() != expected_len {
@@ -2161,25 +3185,84 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
+    let mut ft_biases = vec![0i16; l1_size].into_boxed_slice();
+    let mut ft_weights = vec![0i16; expected_features * l1_size].into_boxed_slice();
+    let mut off = HEADER_LEN;
+    for v in ft_biases.iter_mut() {
+        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+        off += 2;
+    }
+    for v in ft_weights.iter_mut() {
+        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+        off += 2;
+    }
+
+    if format_ver == 5 {
+        let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1_size * L2_SIZE_V5].into_boxed_slice();
+        let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+        let fc0_stride = l1_size * L2_SIZE_V5;
+        for b in 0..OUTPUT_BUCKETS {
+            for dst in &mut fc0_weights[b * fc0_stride..(b + 1) * fc0_stride] {
+                *dst = buf[off] as i8;
+                off += 1;
+            }
+            for dst in &mut fc0_biases[b] {
+                *dst = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                off += 4;
+            }
+            for row in &mut fc1_weights[b] {
+                for dst in row.iter_mut() {
+                    *dst = buf[off] as i8;
+                    off += 1;
+                }
+            }
+            for dst in &mut fc1_biases[b] {
+                *dst = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                off += 4;
+            }
+            for dst in &mut fc2_weights[b] {
+                *dst = buf[off] as i8;
+                off += 1;
+            }
+            fc2_biases[b] = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            off += 4;
+        }
+        return Ok(NnueWeights {
+            l1_size,
+            king_buckets,
+            pairwise,
+            ft_biases,
+            ft_weights,
+            out_weights: Box::new([]),
+            out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: true,
+            deep_head: Some(Box::new(DeepHeadV5 {
+                fc0_weights,
+                fc0_biases,
+                fc1_weights,
+                fc1_biases,
+                fc2_weights,
+                fc2_biases,
+            })),
+        });
+    }
+
     let mut weights = NnueWeights {
         l1_size,
         king_buckets,
         pairwise,
-        ft_biases: vec![0i16; l1_size].into_boxed_slice(),
-        ft_weights: vec![0i16; expected_features * l1_size].into_boxed_slice(),
+        ft_biases,
+        ft_weights,
         out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_width].into_boxed_slice(),
         out_biases: [0; OUTPUT_BUCKETS],
+        threat_v5: false,
+        deep_head: None,
     };
 
-    let mut off = HEADER_LEN;
-    for v in weights.ft_biases.iter_mut() {
-        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
-        off += 2;
-    }
-    for v in weights.ft_weights.iter_mut() {
-        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
-        off += 2;
-    }
     if format_ver >= 2 {
         for v in weights.out_weights.iter_mut() {
             *v = buf[off] as i8;
@@ -2293,6 +3376,8 @@ mod v3_tests {
             ft_weights: vec![0i16; NUM_FEATURES_V3 * L1_SIZE].into_boxed_slice(),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: false,
+            deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 7) % 61) as i16 - 30;
@@ -2369,6 +3454,8 @@ mod v3_tests {
             ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: false,
+            deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 11) % 83) as i16 - 20;
@@ -2440,6 +3527,8 @@ mod v3_tests {
             ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: false,
+            deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 13) % 79) as i16 - 35;
@@ -2531,6 +3620,237 @@ mod v3_tests {
                 assert_eq!(inc, fresh, "Finny edge mismatch on {fen} {}", mv.to_uci());
             }
         }
+    }
+
+    #[test]
+    fn fnnue_v5_incremental_finny_simd_and_roundtrip() {
+        let l1 = 1024usize;
+        let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5].into_boxed_slice();
+        let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+
+        let n_chunks = l1 / 4;
+        for b in 0..OUTPUT_BUCKETS {
+            for c in 0..n_chunks {
+                for j in 0..L2_SIZE_V5 {
+                    for lane in 0..4 {
+                        let idx = ((b * n_chunks + c) * L2_SIZE_V5 + j) * 4 + lane;
+                        let val = (((b * 13 + c * 7 + j * 11 + lane * 5) % 81) as i32) - 40;
+                        fc0_weights[idx] = val as i8;
+                    }
+                }
+            }
+            for (j, bias) in fc0_biases[b].iter_mut().enumerate() {
+                *bias = ((b as i32) * 19 + (j as i32) * 37 - 120) * Q_L_V5;
+            }
+            for m in 0..L3_SIZE_V5 {
+                for (k, w) in fc1_weights[b][m].iter_mut().enumerate().take(30) {
+                    *w = ((((b * 17 + m * 9 + k * 7) % 63) as i32) - 31) as i8;
+                }
+                fc1_biases[b][m] = ((b as i32) * 23 + (m as i32) * 29 - 210) * Q_L_V5;
+                fc2_weights[b][m] = ((((b * 11 + m * 13) % 71) as i32) - 35) as i8;
+            }
+            fc2_biases[b] = ((b as i32) * 47 - 180) * Q_L_V5;
+        }
+
+        let head = Box::new(DeepHeadV5 {
+            fc0_weights,
+            fc0_biases,
+            fc1_weights,
+            fc1_biases,
+            fc2_weights,
+            fc2_biases,
+        });
+
+        let mut weights = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS_V5,
+            pairwise: true,
+            ft_biases: vec![0i16; l1].into_boxed_slice(),
+            ft_weights: vec![0i16; NUM_FEATURES_V5 * l1].into_boxed_slice(),
+            out_weights: Box::new([]),
+            out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: true,
+            deep_head: Some(head),
+        };
+        for (i, v) in weights.ft_biases.iter_mut().enumerate() {
+            // Mix positive and negative biases so pairwise outputs cover both zero and active chunks.
+            *v = if (i & 3) == 0 {
+                -90
+            } else {
+                ((i * 19) % 121) as i16 - 40
+            };
+        }
+        for f in 0..NUM_FEATURES_V5 {
+            let row = weights.ft_row_mut(f);
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = (((f * 29 + k * 13) % 73) as i16) - 36;
+            }
+        }
+
+        let start = Position::from_fen(
+            "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+        )
+        .expect("valid start FEN");
+        let mut finny = FinnyTable::new();
+        let mut cur_acc = Accumulator::default();
+        cur_acc.refresh_cached(&start, &weights, &mut finny);
+
+        let mut fresh_start = Accumulator::default();
+        fresh_start.refresh(&start, &weights);
+        assert_eq!(cur_acc, fresh_start);
+
+        let sequence = [
+            "e1g1", // White kingside castle (rank 0 outer bucket + rook transition)
+            "e8c8", // Black queenside castle (mirror + rank 0 bucket + rook transition)
+            "b2b4", // Pawn advance changing pawn threats
+            "c5b4", // Capture altering hanging/defended threat states
+            "g1h1", // White king corner bucket step
+            "c8b8", // Black king bucket step
+            "c4e6", // Bishop capture removing e6 blocker and altering threat sets
+            "f7e6", // Pawn recapture changing pawn attack ownership
+            "h1g1", // Cached Finny return hit
+        ];
+        let mut pos = start;
+        for uci in sequence {
+            let mut moves = MoveList::new();
+            pos.generate_legal_moves(&mut moves);
+            let mv = moves
+                .as_slice()
+                .iter()
+                .copied()
+                .find(|m| m.to_uci() == uci)
+                .unwrap_or_else(|| panic!("missing expected legal move {uci}"));
+            let mut next = pos;
+            next.make_move(mv);
+
+            let mut inc_acc = cur_acc;
+            inc_acc.update_for_move(&pos, mv, &next, &weights);
+            let mut cached_acc = Accumulator::default();
+            cached_acc.update_from_cached(&cur_acc, &pos, mv, &next, &weights, &mut finny);
+            let mut fresh = Accumulator::default();
+            fresh.refresh(&next, &weights);
+
+            assert_eq!(inc_acc, fresh, "V5 update_for_move mismatch after {uci}");
+            assert_eq!(cached_acc, fresh, "V5 Finny mismatch after {uci}");
+
+            let simd_eval =
+                weights.evaluate_bucket(&cached_acc, next.side, next.occupancy().count_ones());
+            let scalar_eval = eval_scalar_i32(&next, &weights);
+            let f32_eval = eval_scalar_f32(&next, &weights);
+            assert_eq!(simd_eval, scalar_eval, "V5 SIMD vs scalar mismatch after {uci}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let b_idx = output_bucket(next.occupancy().count_ones());
+                let hd = weights.deep_head.as_deref().expect("v5 deep head");
+                let stm_s = &cached_acc.sides[next.side.index()][..l1];
+                let ntm_s = &cached_acc.sides[next.side.flip().index()][..l1];
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: `avx2` verified at runtime and `l1 == 1024`.
+                    let avx2_eval = unsafe { eval_deep_v5_avx2(stm_s, ntm_s, hd, b_idx) };
+                    assert_eq!(avx2_eval, scalar_eval, "V5 AVX2 mismatch after {uci}");
+                }
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                {
+                    // SAFETY: `avx512f` + `avx512bw` verified at runtime and `l1 == 1024`.
+                    let avx512_eval = unsafe { eval_deep_v5_avx512(stm_s, ntm_s, hd, b_idx) };
+                    assert_eq!(avx512_eval, scalar_eval, "V5 AVX-512 mismatch after {uci}");
+                }
+            }
+            assert!(
+                (simd_eval as f32 - f32_eval).abs() <= 2.0 + 0.015 * f32_eval.abs(),
+                "V5 scalar i32 {simd_eval} drifted from f32 {f32_eval} after {uci}"
+            );
+
+            pos = next;
+            cur_acc = cached_acc;
+        }
+
+        for fen in [
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "3r2k1/1P3ppp/8/8/8/8/5PPP/6K1 w - - 0 1",
+        ] {
+            let p = Position::from_fen(fen).expect("valid edge FEN");
+            let mut base = Accumulator::default();
+            base.refresh_cached(&p, &weights, &mut finny);
+            let mut moves = MoveList::new();
+            p.generate_legal_moves(&mut moves);
+            for &mv in moves.as_slice() {
+                let mut next = p;
+                next.make_move(mv);
+                let mut inc = Accumulator::default();
+                inc.update_from_cached(&base, &p, mv, &next, &weights, &mut finny);
+                let mut fresh = Accumulator::default();
+                fresh.refresh(&next, &weights);
+                assert_eq!(inc, fresh, "V5 edge mismatch on {fen} {}", mv.to_uci());
+                assert_eq!(
+                    weights.evaluate_bucket(&inc, next.side, next.occupancy().count_ones()),
+                    eval_scalar_i32(&next, &weights),
+                    "V5 edge SIMD mismatch on {fen} {}",
+                    mv.to_uci()
+                );
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("finn_test_v5_1024_roundtrip.fnnue");
+        write_nnue_file(&tmp, &weights).expect("write V5");
+        let loaded = load_nnue_file(&tmp).expect("load V5");
+        assert!(loaded.threat_v5);
+        assert!(loaded.pairwise);
+        assert_eq!(loaded.king_buckets, KING_BUCKETS_V5);
+        assert_eq!(loaded.l1_size, l1);
+        assert_eq!(loaded, weights);
+
+        let mut corrupt = std::fs::read(&tmp).expect("read V5 bytes");
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0x5A;
+        std::fs::write(&tmp, &corrupt).expect("write corrupt V5");
+        assert!(load_nnue_file(&tmp).is_err(), "corrupt V5 CRC should fail");
+        std::fs::remove_file(&tmp).expect("remove V5 temp file");
+    }
+
+    #[test]
+    #[ignore]
+    fn fnnue_v5_python_parity_env() {
+        let tsv_path = std::env::var("FINN_V5_PARITY_JSON")
+            .expect("FINN_V5_PARITY_JSON must point to test TSV file");
+        let content = std::fs::read_to_string(&tsv_path).expect("read FINN_V5_PARITY_JSON");
+        let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+        let fnnue_path = lines.next().expect("line 1 must be .fnnue path").trim();
+        let weights = load_nnue_file(fnnue_path).expect("load V5 parity file");
+        assert!(weights.threat_v5);
+        assert!(weights.deep_head.is_some());
+
+        let mut max_diff = 0.0f32;
+        let mut count = 0usize;
+        for line in lines {
+            let mut parts = line.split('\t');
+            let fen = parts.next().expect("FEN column");
+            let py_cp: f32 = parts
+                .next()
+                .expect("py_cp column")
+                .parse()
+                .expect("valid float py_cp");
+            let pos = Position::from_fen(fen).expect("valid FEN");
+            let rust_simd = weights.evaluate_position(&pos);
+            let rust_scalar = eval_scalar_i32(&pos, &weights);
+            assert_eq!(rust_simd, rust_scalar, "SIMD vs scalar mismatch on {fen}");
+            let diff = (rust_simd as f32 - py_cp).abs();
+            if diff > max_diff {
+                max_diff = diff;
+            }
+            assert!(
+                diff <= 2.0,
+                "V5 Python->Rust parity diff {diff:.3} cp > 2.0 on {fen} (py={py_cp:.3}, rust={rust_simd})"
+            );
+            count += 1;
+        }
+        assert!(count >= 10, "expected >= 10 parity positions, got {count}");
+        eprintln!("V5_PY_RUST_PARITY_OK positions={count} max_diff_cp={max_diff:.3}");
     }
 }
 

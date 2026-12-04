@@ -675,6 +675,8 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
         ft_weights: ft_weights.into_boxed_slice(),
         out_weights: vec![1i8; finn_ab::nnue::OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
         out_biases: [0; finn_ab::nnue::OUTPUT_BUCKETS],
+        threat_v5: false,
+        deep_head: None,
     };
 
     let mut finny_v4 = FinnyTable::new();
