@@ -713,6 +713,27 @@ impl McgsSearch {
         }
     }
 
+    /// Lock-free monotonic floor boost on a single expanded edge's policy prior,
+    /// used to graft deep CPU alpha-beta PV moves into existing MCGS nodes without
+    /// altering clamps or allocating new nodes.
+    #[inline]
+    pub fn boost_edge_prior(&self, node_id: NodeId, mv: Move, min_prior: f32) -> bool {
+        let node = self.arena.node(node_id);
+        if !node.is_expanded() || node.bound_kind().is_proved() {
+            return false;
+        }
+        let target_q15 = (min_prior.clamp(0.0, 1.0) * PRIOR_Q15_SCALE)
+            .round()
+            .clamp(0.0, PRIOR_Q15_SCALE) as u16;
+        for edge in self.arena.edges(node) {
+            if edge.mv == mv {
+                edge.prior_q15.fetch_max(target_q15, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Propagates bounds and minimax values upward along `path` without modifying visit counts.
     pub fn propagate_path_bounds(&self, path: &[PathStep]) {
         for step in path.iter().rev() {

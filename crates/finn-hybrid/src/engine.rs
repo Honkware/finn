@@ -2857,9 +2857,17 @@ fn cpu_root_ab_worker(
                 if let Some(cid) = child_id
                     && !arena.node(cid).bound_kind().is_proved()
                 {
+                    let child_refutation = tt
+                        .probe(child_pos.hash)
+                        .filter(|e| {
+                            e.depth >= 4
+                                && e.best_move != Move::NONE
+                                && child_pos.is_legal_move(e.best_move)
+                        })
+                        .map(|e| e.best_move);
                     let child_probe = TacticalProbe {
                         score_cp: -probe.score_cp,
-                        best_move: Move::NONE,
+                        best_move: child_refutation.unwrap_or(Move::NONE),
                         depth: probe.depth.saturating_sub(1),
                         bound: ProbeBound::Exact,
                         nodes: probe.nodes,
@@ -2875,8 +2883,8 @@ fn cpu_root_ab_worker(
                         c_hi,
                         clamp_cp_i16(child_probe.score_cp),
                         child_probe.depth,
-                        None,
-                        0.0,
+                        child_refutation,
+                        if child_refutation.is_some() { 0.30 } else { 0.0 },
                     );
                     let path = [PathStep {
                         parent: root_id,
@@ -2886,6 +2894,40 @@ fn cpu_root_ab_worker(
                     }];
                     mcgs.propagate_path_bounds(&path);
                     stats.ab_clamps.fetch_add(1, Ordering::Relaxed);
+
+                    // Graft deep AB PV moves (plies 2..=6) from the shared TT into already-expanded
+                    // MCGS nodes so GPU PUCT immediately explores critical forcing continuations.
+                    if let Some(first_reply) = child_refutation {
+                        let mut pv_pos = child_pos;
+                        pv_pos.make_move(first_reply);
+                        let mut seen = [0u64; 6];
+                        seen[0] = root_pos.hash;
+                        seen[1] = child_pos.hash;
+                        let mut seen_len = 2usize;
+                        for ply_off in 0..4usize {
+                            if seen[..seen_len].contains(&pv_pos.hash) {
+                                break;
+                            }
+                            if seen_len < seen.len() {
+                                seen[seen_len] = pv_pos.hash;
+                                seen_len += 1;
+                            }
+                            let Some(entry) = tt.probe(pv_pos.hash) else {
+                                break;
+                            };
+                            if entry.depth < 4
+                                || entry.best_move == Move::NONE
+                                || !pv_pos.is_legal_move(entry.best_move)
+                            {
+                                break;
+                            }
+                            if let Some(nid) = arena.lookup_node(pv_pos.hash) {
+                                let floor = (0.28 - 0.03 * ply_off as f32).max(0.16);
+                                mcgs.boost_edge_prior(nid, entry.best_move, floor);
+                            }
+                            pv_pos.make_move(entry.best_move);
+                        }
+                    }
                 }
             }
 
