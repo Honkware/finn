@@ -44,6 +44,92 @@ __global__ void finn_smol_ln_silu_kernel(
 
     __half* row = data + static_cast<size_t>(b) * smol_hidden;
 
+    __shared__ float s_sum[8];
+    __shared__ float s_sq[8];
+    __shared__ float s_mean;
+    __shared__ float s_inv_std;
+
+    const bool fast_vec4 = ((smol_hidden & 7) == 0)
+        && (smol_hidden <= 1024)
+        && (blockDim.x == 128)
+        && ((reinterpret_cast<size_t>(row) & 15u) == 0);
+
+    if (fast_vec4) {
+        const int vec_n = smol_hidden >> 3;
+        float4* row_v4 = reinterpret_cast<float4*>(row);
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+        float local_sum = 0.0f;
+        float local_sq = 0.0f;
+        if (tid < vec_n) {
+            const float4 in4 = row_v4[tid];
+            const __half2* ih = reinterpret_cast<const __half2*>(&in4);
+            const float2 f0 = __half22float2(ih[0]);
+            const float2 f1 = __half22float2(ih[1]);
+            const float2 f2 = __half22float2(ih[2]);
+            const float2 f3 = __half22float2(ih[3]);
+            v0 = f0.x;
+            v1 = f0.y;
+            v2 = f1.x;
+            v3 = f1.y;
+            v4 = f2.x;
+            v5 = f2.y;
+            v6 = f3.x;
+            v7 = f3.y;
+            local_sum = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7));
+            local_sq = ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3))
+                     + ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+        }
+
+        local_sum = warp_reduce_sum(local_sum);
+        local_sq = warp_reduce_sum(local_sq);
+        if (lane == 0) {
+            s_sum[warp] = local_sum;
+            s_sq[warp] = local_sq;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float total_sum = 0.0f;
+            float total_sq = 0.0f;
+            for (int w = 0; w < nwarps; ++w) {
+                total_sum += s_sum[w];
+                total_sq += s_sq[w];
+            }
+            const float inv_n = 1.0f / static_cast<float>(smol_hidden);
+            const float mean = total_sum * inv_n;
+            const float var = fmaxf(total_sq * inv_n - mean * mean, 0.0f);
+            s_mean = mean;
+            s_inv_std = rsqrtf(var + 1e-5f);
+        }
+        __syncthreads();
+
+        if (tid < vec_n) {
+            const float mean = s_mean;
+            const float inv_std = s_inv_std;
+            float4 out4;
+            __half2* oh = reinterpret_cast<__half2*>(&out4);
+            oh[0] = __floats2half2_rn(
+                silu_f((v0 - mean) * inv_std),
+                silu_f((v1 - mean) * inv_std)
+            );
+            oh[1] = __floats2half2_rn(
+                silu_f((v2 - mean) * inv_std),
+                silu_f((v3 - mean) * inv_std)
+            );
+            oh[2] = __floats2half2_rn(
+                silu_f((v4 - mean) * inv_std),
+                silu_f((v5 - mean) * inv_std)
+            );
+            oh[3] = __floats2half2_rn(
+                silu_f((v6 - mean) * inv_std),
+                silu_f((v7 - mean) * inv_std)
+            );
+            row_v4[tid] = out4;
+        }
+        return;
+    }
+
     float local_sum = 0.0f;
     float local_sq = 0.0f;
     for (int h = tid; h < smol_hidden; h += blockDim.x) {
@@ -55,16 +141,12 @@ __global__ void finn_smol_ln_silu_kernel(
     local_sum = warp_reduce_sum(local_sum);
     local_sq = warp_reduce_sum(local_sq);
 
-    __shared__ float s_sum[8];
-    __shared__ float s_sq[8];
     if (lane == 0) {
         s_sum[warp] = local_sum;
         s_sq[warp] = local_sq;
     }
     __syncthreads();
 
-    __shared__ float s_mean;
-    __shared__ float s_inv_std;
     if (tid == 0) {
         float total_sum = 0.0f;
         float total_sq = 0.0f;
@@ -95,6 +177,29 @@ __global__ void finn_silu_f16_kernel(
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n_elems) {
         data[idx] = __float2half(silu_f(__half2float(data[idx])));
+    }
+}
+
+__global__ void finn_silu_f16_vec4_kernel(
+    __half* __restrict__ data,
+    size_t n_vecs
+) {
+    const size_t v = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (v < n_vecs) {
+        float4* data_v4 = reinterpret_cast<float4*>(data);
+        const float4 in4 = data_v4[v];
+        const __half2* ih = reinterpret_cast<const __half2*>(&in4);
+        const float2 f0 = __half22float2(ih[0]);
+        const float2 f1 = __half22float2(ih[1]);
+        const float2 f2 = __half22float2(ih[2]);
+        const float2 f3 = __half22float2(ih[3]);
+        float4 out4;
+        __half2* oh = reinterpret_cast<__half2*>(&out4);
+        oh[0] = __floats2half2_rn(silu_f(f0.x), silu_f(f0.y));
+        oh[1] = __floats2half2_rn(silu_f(f1.x), silu_f(f1.y));
+        oh[2] = __floats2half2_rn(silu_f(f2.x), silu_f(f2.y));
+        oh[3] = __floats2half2_rn(silu_f(f3.x), silu_f(f3.y));
+        data_v4[v] = out4;
     }
 }
 
@@ -396,7 +501,11 @@ cublasStatus_t finn_launch_smolgen_bias(
         return st;
     }
 
-    finn_smol_ln_silu_kernel<<<batch, 256, 0, stream>>>(d_smol_mid, smolgen_hidden);
+    const bool ln_fast_vec4 = ((smolgen_hidden & 7) == 0)
+        && (smolgen_hidden <= 1024)
+        && ((reinterpret_cast<size_t>(d_smol_mid) & 15u) == 0);
+    const int ln_threads = ln_fast_vec4 ? 128 : 256;
+    finn_smol_ln_silu_kernel<<<batch, ln_threads, 0, stream>>>(d_smol_mid, smolgen_hidden);
 
     // 3. Row-major: d_smol_gen[B, H*sg] = d_smol_mid[B, sh] @ w_fc2[H*sg, sh]^T
     //    Col-major: C^T[H*sg, B] = (B_cm)^T[H*sg, sh] @ A^T[sh, B]
@@ -426,8 +535,14 @@ cublasStatus_t finn_launch_smolgen_bias(
     }
 
     const size_t gen_elems = static_cast<size_t>(batch) * static_cast<size_t>(head_gen);
-    const int silu_blocks = static_cast<int>((gen_elems + 255) / 256);
-    finn_silu_f16_kernel<<<silu_blocks, 256, 0, stream>>>(d_smol_gen, gen_elems);
+    if (((gen_elems & 7u) == 0) && ((reinterpret_cast<size_t>(d_smol_gen) & 15u) == 0)) {
+        const size_t n_vecs = gen_elems >> 3;
+        const int silu_blocks = static_cast<int>((n_vecs + 255) / 256);
+        finn_silu_f16_vec4_kernel<<<silu_blocks, 256, 0, stream>>>(d_smol_gen, n_vecs);
+    } else {
+        const int silu_blocks = static_cast<int>((gen_elems + 255) / 256);
+        finn_silu_f16_kernel<<<silu_blocks, 256, 0, stream>>>(d_smol_gen, gen_elems);
+    }
 
     // 4. Row-major: out_bias[B*H, 4096] (FP16) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
     //    Col-major: C^T[4096, B*H] = B^T[4096, sg] @ A^T[sg, B*H]

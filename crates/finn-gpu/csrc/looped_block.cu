@@ -70,12 +70,66 @@ __global__ void finn_embed_planes_kernel(
     __syncthreads();
 
     const int nz_n = s_nz_n;
-    for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
-        float acc = __half2float(pos_embed[sq * d_model + d]);
-        for (int i = 0; i < nz_n; ++i) {
-            acc += s_nz_v[i] * __half2float(w_embed[static_cast<int>(s_nz_p[i]) * d_model + d]);
+    const __half* pos_row = pos_embed + static_cast<size_t>(sq) * d_model;
+    const bool vec4_ok = ((d_model & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(dst)
+              | reinterpret_cast<uintptr_t>(pos_row)
+              | reinterpret_cast<uintptr_t>(w_embed)) & 15u) == 0);
+    if (vec4_ok) {
+        const int vec_n = d_model >> 3;
+        const float4* pos_v4 = reinterpret_cast<const float4*>(pos_row);
+        float4* dst_v4 = reinterpret_cast<float4*>(dst);
+        for (int v = threadIdx.x; v < vec_n; v += blockDim.x) {
+            const float4 p4 = pos_v4[v];
+            const __half2* ph = reinterpret_cast<const __half2*>(&p4);
+            const float2 pf0 = __half22float2(ph[0]);
+            const float2 pf1 = __half22float2(ph[1]);
+            const float2 pf2 = __half22float2(ph[2]);
+            const float2 pf3 = __half22float2(ph[3]);
+            float a0 = pf0.x, a1 = pf0.y;
+            float a2 = pf1.x, a3 = pf1.y;
+            float a4 = pf2.x, a5 = pf2.y;
+            float a6 = pf3.x, a7 = pf3.y;
+            for (int i = 0; i < nz_n; ++i) {
+                const float val = s_nz_v[i];
+                const float4* w_v4 = reinterpret_cast<const float4*>(
+                    w_embed + static_cast<size_t>(static_cast<int>(s_nz_p[i])) * d_model
+                );
+                const float4 w4 = w_v4[v];
+                const __half2* wh = reinterpret_cast<const __half2*>(&w4);
+                const float2 wf0 = __half22float2(wh[0]);
+                const float2 wf1 = __half22float2(wh[1]);
+                const float2 wf2 = __half22float2(wh[2]);
+                const float2 wf3 = __half22float2(wh[3]);
+                a0 = fmaf(val, wf0.x, a0);
+                a1 = fmaf(val, wf0.y, a1);
+                a2 = fmaf(val, wf1.x, a2);
+                a3 = fmaf(val, wf1.y, a3);
+                a4 = fmaf(val, wf2.x, a4);
+                a5 = fmaf(val, wf2.y, a5);
+                a6 = fmaf(val, wf3.x, a6);
+                a7 = fmaf(val, wf3.y, a7);
+            }
+            float4 out4;
+            __half2* oh = reinterpret_cast<__half2*>(&out4);
+            oh[0] = __floats2half2_rn(a0, a1);
+            oh[1] = __floats2half2_rn(a2, a3);
+            oh[2] = __floats2half2_rn(a4, a5);
+            oh[3] = __floats2half2_rn(a6, a7);
+            dst_v4[v] = out4;
         }
-        dst[d] = __float2half(acc);
+    } else {
+        for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
+            float acc = __half2float(pos_row[d]);
+            for (int i = 0; i < nz_n; ++i) {
+                acc = fmaf(
+                    s_nz_v[i],
+                    __half2float(w_embed[static_cast<size_t>(static_cast<int>(s_nz_p[i])) * d_model + d]),
+                    acc
+                );
+            }
+            dst[d] = __float2half(acc);
+        }
     }
 }
 
@@ -86,8 +140,33 @@ __global__ void finn_add_loop_step_embed_kernel(
 ) {
     const int token = blockIdx.x;
     __half* row = hidden + static_cast<size_t>(token) * d_model;
-    for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
-        row[d] = __float2half(__half2float(row[d]) + __half2float(step_embed[d]));
+    const bool vec4_ok = ((d_model & 7) == 0)
+        && (((reinterpret_cast<uintptr_t>(row) | reinterpret_cast<uintptr_t>(step_embed)) & 15u) == 0);
+    if (vec4_ok) {
+        const int vec_n = d_model >> 3;
+        float4* row_v4 = reinterpret_cast<float4*>(row);
+        const float4* step_v4 = reinterpret_cast<const float4*>(step_embed);
+        for (int v = threadIdx.x; v < vec_n; v += blockDim.x) {
+            const float4 r4 = row_v4[v];
+            const float4 s4 = step_v4[v];
+            const __half2* rh = reinterpret_cast<const __half2*>(&r4);
+            const __half2* sh = reinterpret_cast<const __half2*>(&s4);
+            const float2 rf0 = __half22float2(rh[0]), sf0 = __half22float2(sh[0]);
+            const float2 rf1 = __half22float2(rh[1]), sf1 = __half22float2(sh[1]);
+            const float2 rf2 = __half22float2(rh[2]), sf2 = __half22float2(sh[2]);
+            const float2 rf3 = __half22float2(rh[3]), sf3 = __half22float2(sh[3]);
+            float4 out4;
+            __half2* oh = reinterpret_cast<__half2*>(&out4);
+            oh[0] = __floats2half2_rn(rf0.x + sf0.x, rf0.y + sf0.y);
+            oh[1] = __floats2half2_rn(rf1.x + sf1.x, rf1.y + sf1.y);
+            oh[2] = __floats2half2_rn(rf2.x + sf2.x, rf2.y + sf2.y);
+            oh[3] = __floats2half2_rn(rf3.x + sf3.x, rf3.y + sf3.y);
+            row_v4[v] = out4;
+        }
+    } else {
+        for (int d = threadIdx.x; d < d_model; d += blockDim.x) {
+            row[d] = __float2half(__half2float(row[d]) + __half2float(step_embed[d]));
+        }
     }
 }
 
@@ -579,14 +658,34 @@ __global__ void finn_output_heads_kernel(
     }
     __syncthreads();
 
-    if (tid == 0) {
-        // 5 scalar head outputs: [w_logit, d_logit, l_logit, unc_logvar, mlh_raw].
-        float head_out[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float local_head[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = tid; d < pool_dim; d += nthreads) {
+        const float pv = s_pool[d];
+        #pragma unroll
         for (int k = 0; k < 5; ++k) {
             const __half* w_row = value_head_w + static_cast<size_t>(k) * pool_dim;
+            local_head[k] = fmaf(pv, __half2float(w_row[d]), local_head[k]);
+        }
+    }
+
+    __shared__ float s_head_warp[5][8];
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const float wsum = warp_sum(local_head[k]);
+        if (lane == 0) {
+            s_head_warp[k][warp_id] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        // 5 scalar head outputs: [w_logit, d_logit, l_logit, unc_logvar, mlh_raw].
+        float head_out[5];
+        const int nwarps = nthreads >> 5;
+        for (int k = 0; k < 5; ++k) {
             float acc = __half2float(value_head_b[k]);
-            for (int d = 0; d < pool_dim; ++d) {
-                acc += s_pool[d] * __half2float(w_row[d]);
+            for (int w = 0; w < nwarps; ++w) {
+                acc += s_head_warp[k][w];
             }
             head_out[k] = acc;
         }
