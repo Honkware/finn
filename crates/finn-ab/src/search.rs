@@ -24,6 +24,10 @@ const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
 
 const SEE_VALUES: [i32; 6] = [100, 320, 330, 500, 950, 20_000];
 const MVV_LVA_VICTIM: [i32; 6] = [100, 320, 330, 500, 950, 10_000];
+const TT_MOVE_SCORE: i32 = 4_000_000;
+const TACTICAL_UNCHECKED_BASE: i32 = 2_000_000;
+const TACTICAL_UNCHECKED_THRESHOLD: i32 = 1_500_000;
+const BAD_CAPTURE_BASE: i32 = -500_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TacticalProbe {
@@ -1159,13 +1163,25 @@ impl TacticalSearcher {
                 n
             };
 
-            for move_idx in 0..len {
+            let mut move_idx = 0usize;
+            while move_idx < len {
                 let mv = if stage == 0 {
                     list.as_slice()[0]
                 } else {
                     pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
-                    list.as_slice()[move_idx]
+                    let candidate = list.as_slice()[move_idx];
+                    if candidate != excluded
+                        && candidate != tried_tt
+                        && scores[move_idx] >= TACTICAL_UNCHECKED_THRESHOLD
+                        && !see_ge(pos, candidate, 0)
+                    {
+                        scores[move_idx] =
+                            BAD_CAPTURE_BASE + (scores[move_idx] - TACTICAL_UNCHECKED_BASE);
+                        continue;
+                    }
+                    candidate
                 };
+                move_idx += 1;
                 if mv == excluded || (stage == 1 && mv == tried_tt) {
                     continue;
                 }
@@ -1781,12 +1797,11 @@ impl TacticalSearcher {
 
         for (i, &mv) in moves.iter().enumerate() {
             if mv == tt_move {
-                out_scores[i] = 2_000_000;
+                out_scores[i] = TT_MOVE_SCORE;
                 continue;
             }
 
             let mut score = if mv.is_capture() || mv.is_promotion() {
-                let see = static_exchange_eval(pos, mv);
                 let mvv = score_tactical_move(pos, mv);
                 let mover_p6 = pos
                     .piece_on(mv.from())
@@ -1803,11 +1818,7 @@ impl TacticalSearcher {
                 };
                 let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6]
                     as i32;
-                if see >= 0 {
-                    1_000_000 + mvv + see + cap_h / 16
-                } else {
-                    -500_000 + see + cap_h / 16
-                }
+                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16
             } else if mv == k0 {
                 900_000
             } else if mv == k1 {
