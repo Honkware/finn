@@ -37,6 +37,29 @@ def newton_schulz_5(grad: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> to
     return x.to(dtype=grad.dtype)
 
 
+def newton_schulz_5_batched(grads: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz orthogonalization over [N, R, C] matrices."""
+    if grads.ndim != 3:
+        raise ValueError(f"newton_schulz_5_batched expects a 3D tensor, got shape {tuple(grads.shape)}")
+
+    work_dtype = torch.bfloat16 if grads.is_cuda else torch.float32
+    x = grads.to(dtype=work_dtype)
+    transposed = x.shape[1] > x.shape[2]
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+
+    inv_norm = (x.float().flatten(1).norm(dim=1) + eps).reciprocal().to(dtype=work_dtype).view(-1, 1, 1)
+    x = x * inv_norm
+    for _ in range(steps):
+        gram = torch.bmm(x, x.transpose(1, 2))
+        poly = _NS_B * gram + _NS_C * torch.bmm(gram, gram)
+        x = _NS_A * x + torch.bmm(poly, x)
+
+    if transposed:
+        x = x.transpose(1, 2)
+    return x.to(dtype=grads.dtype)
+
+
 class MuonAdamW(Optimizer):
     """Hybrid optimizer: Muon on 2D hidden matrices (min dim >= 32), AdamW everywhere else."""
 
@@ -167,6 +190,15 @@ class MuonAdamW(Optimizer):
             min_dim: int = group["min_muon_dim"]
             group_muon: bool | None = group["use_muon"]
 
+            muon_buckets: dict[
+                tuple[tuple[int, ...], torch.dtype, torch.device],
+                tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
+            adamw_buckets: dict[
+                tuple[int, torch.dtype, torch.device, bool],
+                tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
+
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -184,33 +216,59 @@ class MuonAdamW(Optimizer):
                 if use_muon:
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(p)
-                    buf = state["momentum_buffer"]
-                    buf.mul_(momentum).add_(grad)
-                    update = grad.add(buf, alpha=momentum) if nesterov else buf
-                    ortho = newton_schulz_5(update, steps=ns_steps)
-                    aspect_scale = max(1.0, p.shape[0] / p.shape[1]) ** 0.5
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(ortho, alpha=-lr * aspect_scale)
+                    bkey = (tuple(p.shape), p.dtype, p.device)
+                    bucket = muon_buckets.get(bkey)
+                    if bucket is None:
+                        bucket = ([], [], [])
+                        muon_buckets[bkey] = bucket
+                    bucket[0].append(p)
+                    bucket[1].append(grad)
+                    bucket[2].append(state["momentum_buffer"])
                 else:
                     if "step" not in state:
                         state["step"] = 0
                         state["exp_avg"] = torch.zeros_like(p)
                         state["exp_avg_sq"] = torch.zeros_like(p)
                     state["step"] += 1
-                    step_num = state["step"]
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
+                    step_num = int(state["step"])
+                    apply_wd = wd != 0.0 and p.ndim >= 2
+                    akey = (step_num, p.dtype, p.device, apply_wd)
+                    abucket = adamw_buckets.get(akey)
+                    if abucket is None:
+                        abucket = ([], [], [], [])
+                        adamw_buckets[akey] = abucket
+                    abucket[0].append(p)
+                    abucket[1].append(grad)
+                    abucket[2].append(state["exp_avg"])
+                    abucket[3].append(state["exp_avg_sq"])
 
-                    if wd != 0.0 and p.ndim >= 2:
-                        p.mul_(1.0 - lr * wd)
+            for (shape, _dtype, _dev), (params, grads, bufs) in muon_buckets.items():
+                torch._foreach_mul_(bufs, momentum)
+                torch._foreach_add_(bufs, grads)
+                updates = torch._foreach_add(grads, bufs, alpha=momentum) if nesterov else bufs
+                orthos = newton_schulz_5_batched(torch.stack(updates, dim=0), steps=ns_steps).unbind(0)
+                aspect_scale = max(1.0, shape[0] / shape[1]) ** 0.5
+                if wd != 0.0:
+                    torch._foreach_mul_(params, 1.0 - lr * wd)
+                torch._foreach_add_(params, orthos, alpha=-lr * aspect_scale)
 
-                    exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
-
-                    bias_c1 = 1.0 - beta1**step_num
-                    bias_c2 = 1.0 - beta2**step_num
-                    denom = (exp_avg_sq.sqrt() / (bias_c2**0.5)).add_(eps)
-                    p.addcdiv_(exp_avg, denom, value=-lr / bias_c1)
+            for (step_num, _dtype, _dev, apply_wd), (
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+            ) in adamw_buckets.items():
+                if apply_wd:
+                    torch._foreach_mul_(params, 1.0 - lr * wd)
+                torch._foreach_mul_(exp_avgs, beta1)
+                torch._foreach_add_(exp_avgs, grads, alpha=1.0 - beta1)
+                torch._foreach_mul_(exp_avg_sqs, beta2)
+                torch._foreach_addcmul_(exp_avg_sqs, grads, grads, 1.0 - beta2)
+                bias_c1 = 1.0 - beta1**step_num
+                bias_c2 = 1.0 - beta2**step_num
+                denoms = torch._foreach_sqrt(exp_avg_sqs)
+                torch._foreach_div_(denoms, bias_c2**0.5)
+                torch._foreach_add_(denoms, eps)
+                torch._foreach_addcdiv_(params, exp_avgs, denoms, -lr / bias_c1)
 
         return loss

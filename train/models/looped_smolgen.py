@@ -188,6 +188,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(dtype=x.dtype)
+            return F.rms_norm(x, (self.weight.shape[0],), weight, self.eps)
         orig_dtype = x.dtype
         x_f32 = x.float()
         rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
