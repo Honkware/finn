@@ -786,6 +786,7 @@ def train_stage1(
         with torch.no_grad():
             model.input_proj.weight[:, 108].zero_()
 
+    plain_ref_keys: set[str] | None = set(model.state_dict().keys()) if use_fp8 else None
     fp8_active = False
     if use_fp8:
         if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
@@ -818,10 +819,8 @@ def train_stage1(
                 print("fp8 dynamic training enabled via torchao.", flush=True)
             except ImportError:
                 print("fp8 requested but torchao not installed; using bf16 fallback.", flush=True)
-
-    plain_ref_keys: set[str] | None = (
-        set(LoopedSmolgenNet(cfg).state_dict().keys()) if fp8_active else None
-    )
+    if not fp8_active:
+        plain_ref_keys = None
 
     use_ema = 0.0 < ema_decay < 1.0
     raw_state = model.state_dict()
@@ -1099,9 +1098,8 @@ def train_stage1(
                         )
                         torch._foreach_lerp_(ema_float_dst, srcs, alpha)
                     if ema_nonfloat_dst:
-                        torch._foreach_copy_(
-                            ema_nonfloat_dst, [t.detach() for t in ema_nonfloat_src]
-                        )
+                        for dst_t, src_t in zip(ema_nonfloat_dst, ema_nonfloat_src, strict=True):
+                            dst_t.copy_(src_t.detach())
                     if symmetric_stm and "input_proj.weight" in ema_state:
                         ema_state["input_proj.weight"][:, 108].zero_()
 
