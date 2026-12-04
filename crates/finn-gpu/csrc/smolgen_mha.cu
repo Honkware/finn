@@ -211,12 +211,15 @@ __global__ void finn_mha_64x64_kernel(
     const __half* __restrict__ smolgen_bias,
     __half* __restrict__ out,
     int n_heads,
-    int d_head
+    int d_head,
+    float* __restrict__ d_amax_out,
+    float* __restrict__ d_amax_zero
 ) {
     extern __shared__ __half smem[];
     __half* s_k = smem;
     __half* s_v = smem + kBoardSquares * d_head;
     __shared__ float s_w[4][kBoardSquares];
+    __shared__ float s_out_max[4];
 
     const int head = blockIdx.x;
     const int b = blockIdx.y;
@@ -248,6 +251,7 @@ __global__ void finn_mha_64x64_kernel(
 
     const int q_start = warp * 16;
     const int q_end = q_start + 16;
+    float local_max = 0.0f;
 
     for (int q = q_start; q < q_end; ++q) {
         const __half* q_ptr =
@@ -283,8 +287,26 @@ __global__ void finn_mha_64x64_kernel(
                 acc += s_w[warp][k] * __half2float(s_v[k * d_head + d]);
             }
             out_row[d] = __float2half(acc);
+            local_max = fmaxf(local_max, fabsf(acc));
         }
         __syncwarp();
+    }
+
+    if (d_amax_out != nullptr) {
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) {
+            s_out_max[warp] = local_max;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float bmax = fmaxf(fmaxf(s_out_max[0], s_out_max[1]), fmaxf(s_out_max[2], s_out_max[3]));
+            if (bmax > 0.0f) {
+                atomicMax(reinterpret_cast<unsigned int*>(d_amax_out), __float_as_uint(bmax));
+            }
+        }
+    }
+    if (d_amax_zero != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+        *d_amax_zero = 0.0f;
     }
 }
 
@@ -296,7 +318,9 @@ __global__ void finn_mha_64x64_wmma_kernel(
     const __half* __restrict__ smolgen_bias,
     __half* __restrict__ out,
     int n_heads,
-    int d_head
+    int d_head,
+    float* __restrict__ d_amax_out,
+    float* __restrict__ d_amax_zero
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
@@ -311,6 +335,7 @@ __global__ void finn_mha_64x64_wmma_kernel(
     __half* s_v = reinterpret_cast<__half*>(s_scores + 4 * 16 * kBoardSquares);
     __half* s_q = s_v + kBoardSquares * ld_d;
     __half* s_k = s_q + kBoardSquares * ld_d;
+    __shared__ float s_out_max[4];
 
     const int head = blockIdx.x;
     const int b = blockIdx.y;
@@ -399,16 +424,35 @@ __global__ void finn_mha_64x64_wmma_kernel(
 
     const int half2_per_row = d_head >> 1;
     const int total_h2 = 16 * half2_per_row;
+    float local_max = 0.0f;
     for (int idx = lane; idx < total_h2; idx += 32) {
         const int r = idx / half2_per_row;
         const int d2 = idx - r * half2_per_row;
         const int s_off = r * d_head + (d2 << 1);
+        const float v0 = s_scores_w[s_off];
+        const float v1 = s_scores_w[s_off + 1];
+        local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
         __half* out_ptr = out
             + (static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model
             + head * d_head
             + (d2 << 1);
-        *reinterpret_cast<__half2*>(out_ptr) =
-            __floats2half2_rn(s_scores_w[s_off], s_scores_w[s_off + 1]);
+        *reinterpret_cast<__half2*>(out_ptr) = __floats2half2_rn(v0, v1);
+    }
+    if (d_amax_out != nullptr) {
+        local_max = warp_reduce_max(local_max);
+        if (lane == 0) {
+            s_out_max[warp] = local_max;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float bmax = fmaxf(fmaxf(s_out_max[0], s_out_max[1]), fmaxf(s_out_max[2], s_out_max[3]));
+            if (bmax > 0.0f) {
+                atomicMax(reinterpret_cast<unsigned int*>(d_amax_out), __float_as_uint(bmax));
+            }
+        }
+    }
+    if (d_amax_zero != nullptr && blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
+        *d_amax_zero = 0.0f;
     }
 #else
     (void)qkv;
@@ -416,6 +460,8 @@ __global__ void finn_mha_64x64_wmma_kernel(
     (void)out;
     (void)n_heads;
     (void)d_head;
+    (void)d_amax_out;
+    (void)d_amax_zero;
 #endif
 }
 
@@ -607,7 +653,9 @@ void finn_launch_mha_64x64(
     int batch,
     int n_heads,
     int d_head,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float* d_amax_out,
+    float* d_amax_zero
 ) {
     dim3 grid(n_heads, batch);
     dim3 block(32, 4);
@@ -625,7 +673,9 @@ void finn_launch_mha_64x64(
             smolgen_bias,
             out,
             n_heads,
-            d_head
+            d_head,
+            d_amax_out,
+            d_amax_zero
         );
         return;
     }
@@ -635,7 +685,9 @@ void finn_launch_mha_64x64(
         smolgen_bias,
         out,
         n_heads,
-        d_head
+        d_head,
+        d_amax_out,
+        d_amax_zero
     );
 }
 

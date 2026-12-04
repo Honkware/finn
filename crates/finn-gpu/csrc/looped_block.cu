@@ -174,7 +174,9 @@ __global__ void finn_rmsnorm_kernel(
     const __half* __restrict__ x,
     const __half* __restrict__ gamma,
     __half* __restrict__ out,
-    int d_model
+    int d_model,
+    float* __restrict__ d_amax_out,
+    float* __restrict__ d_amax_zero
 ) {
     const int token = blockIdx.x;
     const __half* row = x + static_cast<size_t>(token) * d_model;
@@ -183,6 +185,7 @@ __global__ void finn_rmsnorm_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int nwarps = blockDim.x >> 5;
+    float local_amax = 0.0f;
 
     const bool fast_f4 =
         ((d_model & 7) == 0)
@@ -226,10 +229,10 @@ __global__ void finn_rmsnorm_kernel(
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const float2 gv = __half22float2(gh2[k]);
-                    oh2[k] = __floats2half2_rn(
-                        v[2 * k] * inv_rms * gv.x,
-                        v[2 * k + 1] * inv_rms * gv.y
-                    );
+                    const float o0 = v[2 * k] * inv_rms * gv.x;
+                    const float o1 = v[2 * k + 1] * inv_rms * gv.y;
+                    local_amax = fmaxf(local_amax, fmaxf(fabsf(o0), fabsf(o1)));
+                    oh2[k] = __floats2half2_rn(o0, o1);
                 }
             } else {
                 const int base = tid << 3;
@@ -237,80 +240,106 @@ __global__ void finn_rmsnorm_kernel(
                 for (int k = 0; k < 4; ++k) {
                     const float g0 = __half2float(gamma[base + 2 * k]);
                     const float g1 = __half2float(gamma[base + 2 * k + 1]);
-                    oh2[k] = __floats2half2_rn(
-                        v[2 * k] * inv_rms * g0,
-                        v[2 * k + 1] * inv_rms * g1
-                    );
+                    const float o0 = v[2 * k] * inv_rms * g0;
+                    const float o1 = v[2 * k + 1] * inv_rms * g1;
+                    local_amax = fmaxf(local_amax, fmaxf(fabsf(o0), fabsf(o1)));
+                    oh2[k] = __floats2half2_rn(o0, o1);
                 }
             }
             reinterpret_cast<float4*>(dst)[tid] = out_raw;
         }
-        return;
-    }
-
-    const bool row_aligned2 =
-        ((d_model & 1) == 0) && ((reinterpret_cast<uintptr_t>(row) & 3u) == 0);
-    float local = 0.0f;
-    if (row_aligned2) {
-        const int half2_n = d_model >> 1;
-        const __half2* row2 = reinterpret_cast<const __half2*>(row);
-        for (int i = tid; i < half2_n; i += blockDim.x) {
-            const float2 fv = __half22float2(row2[i]);
-            local += fv.x * fv.x + fv.y * fv.y;
-        }
     } else {
-        for (int d = tid; d < d_model; d += blockDim.x) {
-            const float v = __half2float(row[d]);
-            local += v * v;
+        const bool row_aligned2 =
+            ((d_model & 1) == 0) && ((reinterpret_cast<uintptr_t>(row) & 3u) == 0);
+        float local = 0.0f;
+        if (row_aligned2) {
+            const int half2_n = d_model >> 1;
+            const __half2* row2 = reinterpret_cast<const __half2*>(row);
+            for (int i = tid; i < half2_n; i += blockDim.x) {
+                const float2 fv = __half22float2(row2[i]);
+                local += fv.x * fv.x + fv.y * fv.y;
+            }
+        } else {
+            for (int d = tid; d < d_model; d += blockDim.x) {
+                const float v = __half2float(row[d]);
+                local += v * v;
+            }
+        }
+
+        local = warp_sum(local);
+        __shared__ float s_warp[8];
+        if (lane == 0) {
+            s_warp[warp] = local;
+        }
+        __syncthreads();
+
+        __shared__ float s_inv_rms;
+        if (tid == 0) {
+            float total = 0.0f;
+            for (int w = 0; w < nwarps; ++w) {
+                total += s_warp[w];
+            }
+            s_inv_rms = rsqrtf(total / static_cast<float>(d_model) + 1e-5f);
+        }
+        __syncthreads();
+
+        const float inv_rms = s_inv_rms;
+        const bool dst_aligned2 =
+            row_aligned2 && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0);
+        const bool gam_aligned2 =
+            dst_aligned2 && ((reinterpret_cast<uintptr_t>(gamma) & 3u) == 0);
+        if (gam_aligned2) {
+            const int half2_n = d_model >> 1;
+            const __half2* row2 = reinterpret_cast<const __half2*>(row);
+            const __half2* gam2 = reinterpret_cast<const __half2*>(gamma);
+            __half2* dst2 = reinterpret_cast<__half2*>(dst);
+            for (int i = tid; i < half2_n; i += blockDim.x) {
+                const float2 xv = __half22float2(row2[i]);
+                const float2 gv = __half22float2(gam2[i]);
+                const float o0 = xv.x * inv_rms * gv.x;
+                const float o1 = xv.y * inv_rms * gv.y;
+                local_amax = fmaxf(local_amax, fmaxf(fabsf(o0), fabsf(o1)));
+                dst2[i] = __floats2half2_rn(o0, o1);
+            }
+        } else if (dst_aligned2) {
+            const int half2_n = d_model >> 1;
+            const __half2* row2 = reinterpret_cast<const __half2*>(row);
+            __half2* dst2 = reinterpret_cast<__half2*>(dst);
+            for (int i = tid; i < half2_n; i += blockDim.x) {
+                const float2 xv = __half22float2(row2[i]);
+                const float g0 = __half2float(gamma[i * 2]);
+                const float g1 = __half2float(gamma[i * 2 + 1]);
+                const float o0 = xv.x * inv_rms * g0;
+                const float o1 = xv.y * inv_rms * g1;
+                local_amax = fmaxf(local_amax, fmaxf(fabsf(o0), fabsf(o1)));
+                dst2[i] = __floats2half2_rn(o0, o1);
+            }
+        } else {
+            for (int d = tid; d < d_model; d += blockDim.x) {
+                const float o = __half2float(row[d]) * inv_rms * __half2float(gamma[d]);
+                local_amax = fmaxf(local_amax, fabsf(o));
+                dst[d] = __float2half(o);
+            }
         }
     }
 
-    local = warp_sum(local);
-    __shared__ float s_warp[8];
-    if (lane == 0) {
-        s_warp[warp] = local;
+    if (d_amax_out != nullptr) {
+        local_amax = warp_max(local_amax);
+        __shared__ float s_amax[8];
+        if (lane == 0) {
+            s_amax[warp] = local_amax;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float bmax = (tid < nwarps) ? s_amax[tid] : 0.0f;
+            bmax = warp_max(bmax);
+            if (tid == 0 && bmax > 0.0f) {
+                atomicMax(reinterpret_cast<unsigned int*>(d_amax_out), __float_as_uint(bmax));
+            }
+        }
     }
-    __syncthreads();
-
-    __shared__ float s_inv_rms;
-    if (tid == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < nwarps; ++w) {
-            total += s_warp[w];
-        }
-        s_inv_rms = rsqrtf(total / static_cast<float>(d_model) + 1e-5f);
-    }
-    __syncthreads();
-
-    const float inv_rms = s_inv_rms;
-    const bool dst_aligned2 =
-        row_aligned2 && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0);
-    const bool gam_aligned2 =
-        dst_aligned2 && ((reinterpret_cast<uintptr_t>(gamma) & 3u) == 0);
-    if (gam_aligned2) {
-        const int half2_n = d_model >> 1;
-        const __half2* row2 = reinterpret_cast<const __half2*>(row);
-        const __half2* gam2 = reinterpret_cast<const __half2*>(gamma);
-        __half2* dst2 = reinterpret_cast<__half2*>(dst);
-        for (int i = tid; i < half2_n; i += blockDim.x) {
-            const float2 xv = __half22float2(row2[i]);
-            const float2 gv = __half22float2(gam2[i]);
-            dst2[i] = __floats2half2_rn(xv.x * inv_rms * gv.x, xv.y * inv_rms * gv.y);
-        }
-    } else if (dst_aligned2) {
-        const int half2_n = d_model >> 1;
-        const __half2* row2 = reinterpret_cast<const __half2*>(row);
-        __half2* dst2 = reinterpret_cast<__half2*>(dst);
-        for (int i = tid; i < half2_n; i += blockDim.x) {
-            const float2 xv = __half22float2(row2[i]);
-            const float g0 = __half2float(gamma[i * 2]);
-            const float g1 = __half2float(gamma[i * 2 + 1]);
-            dst2[i] = __floats2half2_rn(xv.x * inv_rms * g0, xv.y * inv_rms * g1);
-        }
-    } else {
-        for (int d = tid; d < d_model; d += blockDim.x) {
-            dst[d] = __float2half(__half2float(row[d]) * inv_rms * __half2float(gamma[d]));
-        }
+    if (d_amax_zero != nullptr && blockIdx.x == 0 && tid == 0) {
+        *d_amax_zero = 0.0f;
     }
 }
 
@@ -320,10 +349,14 @@ inline void launch_rmsnorm(
     __half* out,
     int tokens,
     int d_model,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float* d_amax_out = nullptr,
+    float* d_amax_zero = nullptr
 ) {
     const int threads = ((d_model & 7) == 0 && d_model <= 1024) ? 128 : 256;
-    finn_rmsnorm_kernel<<<tokens, threads, 0, stream>>>(x, gamma, out, d_model);
+    finn_rmsnorm_kernel<<<tokens, threads, 0, stream>>>(
+        x, gamma, out, d_model, d_amax_out, d_amax_zero
+    );
 }
 
 // Row-major Y[tokens, out_dim] = X[tokens, in_dim] @ W[out_dim, in_dim]^T (+ Y).
@@ -509,6 +542,71 @@ __global__ void finn_cast_fp16_to_fp8_kernel(
         }
     }
 }
+
+__global__ void finn_cast_fp16_to_fp8_from_amax_kernel(
+    const __half* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    const float* __restrict__ d_amax,
+    float* __restrict__ d_scale,
+    int num_elems
+) {
+    const float scale = fmaxf((*d_amax) / 448.0f, 1e-6f);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *d_scale = scale;
+    }
+    const float inv_scale = 1.0f / scale;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const bool aligned =
+        (((reinterpret_cast<uintptr_t>(src) & 15u) == 0)
+         && ((reinterpret_cast<uintptr_t>(dst_fp8) & 7u) == 0));
+    if (aligned) {
+        const int vec_n = num_elems >> 3;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        uint2* dst2 = reinterpret_cast<uint2*>(dst_fp8);
+        for (int i = tid; i < vec_n; i += stride) {
+            const float4 raw = src4[i];
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            uint8_t packed[8];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(h2[k]);
+                const float v0 = fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f);
+                const float v1 = fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f);
+                packed[2 * k] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3)
+                );
+                packed[2 * k + 1] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3)
+                );
+            }
+            uint2 out2;
+            out2.x = static_cast<uint32_t>(packed[0])
+                   | (static_cast<uint32_t>(packed[1]) << 8)
+                   | (static_cast<uint32_t>(packed[2]) << 16)
+                   | (static_cast<uint32_t>(packed[3]) << 24);
+            out2.y = static_cast<uint32_t>(packed[4])
+                   | (static_cast<uint32_t>(packed[5]) << 8)
+                   | (static_cast<uint32_t>(packed[6]) << 16)
+                   | (static_cast<uint32_t>(packed[7]) << 24);
+            dst2[i] = out2;
+        }
+        const int tail_start = vec_n << 3;
+        for (int i = tail_start + tid; i < num_elems; i += stride) {
+            const float v = fminf(fmaxf(__half2float(src[i]) * inv_scale, -448.0f), 448.0f);
+            dst_fp8[i] = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3)
+            );
+        }
+    } else {
+        for (int i = tid; i < num_elems; i += stride) {
+            const float v = fminf(fmaxf(__half2float(src[i]) * inv_scale, -448.0f), 448.0f);
+            dst_fp8[i] = static_cast<uint8_t>(
+                __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3)
+            );
+        }
+    }
+}
 #endif
 
 inline void finn_gemm_fp8_lt(
@@ -521,8 +619,31 @@ inline void finn_gemm_fp8_lt(
     int tokens,
     int in_dim,
     bool residual_add,
+    const float* precomputed_amax,
     cudaStream_t stream
 ) {
+#if FINN_HAS_CUDA_FP8
+    if (precomputed_amax != nullptr) {
+        const int num_elems = tokens * in_dim;
+        if (num_elems > 0) {
+            int blocks = (num_elems + 2047) / 2048;
+            if (blocks > 1024) blocks = 1024;
+            if (blocks < 1) blocks = 1;
+            finn_cast_fp16_to_fp8_from_amax_kernel<<<blocks, 256, 0, stream>>>(
+                x, arena.d_fp8_act, precomputed_amax, arena.d_act_scale, num_elems
+            );
+        }
+    } else {
+        finn_quantize_fp16_to_fp8_e4m3(
+            x,
+            arena.d_fp8_act,
+            arena.d_act_amax,
+            arena.d_act_scale,
+            tokens * in_dim,
+            stream
+        );
+    }
+#else
     finn_quantize_fp16_to_fp8_e4m3(
         x,
         arena.d_fp8_act,
@@ -531,6 +652,7 @@ inline void finn_gemm_fp8_lt(
         tokens * in_dim,
         stream
     );
+#endif
     const float alpha = 1.0f;
     const float beta = residual_add ? 1.0f : 0.0f;
     cublasLtMatmul(
@@ -557,12 +679,19 @@ inline void finn_gemm_fp8_lt(
 __global__ void finn_swiglu_split_kernel(
     const __half* __restrict__ gate_up,
     __half* __restrict__ out,
-    int d_ff
+    int d_ff,
+    float* __restrict__ d_amax_out = nullptr,
+    float* __restrict__ d_amax_zero = nullptr
 ) {
     const int token = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
     const __half* gate_row = gate_up + static_cast<size_t>(token) * static_cast<size_t>(2 * d_ff);
     const __half* up_row = gate_row + d_ff;
     __half* dst_row = out + static_cast<size_t>(token) * static_cast<size_t>(d_ff);
+    float local_amax = 0.0f;
 
     const bool aligned4 =
         ((d_ff & 7) == 0)
@@ -574,7 +703,7 @@ __global__ void finn_swiglu_split_kernel(
         const float4* g4 = reinterpret_cast<const float4*>(gate_row);
         const float4* u4 = reinterpret_cast<const float4*>(up_row);
         float4* o4 = reinterpret_cast<float4*>(dst_row);
-        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+        for (int i = tid; i < vec_n; i += blockDim.x) {
             const float4 gr = g4[i];
             const float4 ur = u4[i];
             const __half2* gh2 = reinterpret_cast<const __half2*>(&gr);
@@ -585,15 +714,38 @@ __global__ void finn_swiglu_split_kernel(
             for (int k = 0; k < 4; ++k) {
                 const float2 gf = __half22float2(gh2[k]);
                 const float2 uf = __half22float2(uh2[k]);
-                oh2[k] = __floats2half2_rn(silu_f(gf.x) * uf.x, silu_f(gf.y) * uf.y);
+                const float o0 = silu_f(gf.x) * uf.x;
+                const float o1 = silu_f(gf.y) * uf.y;
+                local_amax = fmaxf(local_amax, fmaxf(fabsf(o0), fabsf(o1)));
+                oh2[k] = __floats2half2_rn(o0, o1);
             }
             o4[i] = oraw;
         }
-        return;
+    } else {
+        for (int i = tid; i < d_ff; i += blockDim.x) {
+            const float o = silu_f(__half2float(gate_row[i])) * __half2float(up_row[i]);
+            local_amax = fmaxf(local_amax, fabsf(o));
+            dst_row[i] = __float2half(o);
+        }
     }
 
-    for (int i = threadIdx.x; i < d_ff; i += blockDim.x) {
-        dst_row[i] = __float2half(silu_f(__half2float(gate_row[i])) * __half2float(up_row[i]));
+    if (d_amax_out != nullptr) {
+        local_amax = warp_max(local_amax);
+        __shared__ float s_amax[8];
+        if (lane == 0) {
+            s_amax[warp] = local_amax;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float bmax = (tid < nwarps) ? s_amax[tid] : 0.0f;
+            bmax = warp_max(bmax);
+            if (tid == 0 && bmax > 0.0f) {
+                atomicMax(reinterpret_cast<unsigned int*>(d_amax_out), __float_as_uint(bmax));
+            }
+        }
+    }
+    if (d_amax_zero != nullptr && blockIdx.x == 0 && tid == 0) {
+        *d_amax_zero = 0.0f;
     }
 }
 
@@ -960,8 +1112,14 @@ void run_transformer_block(
         fp8_plan && fp8_plan->ffn_gu.valid && layer.ffn_gu_w_fp8 && layer.ffn_gu_desc;
     const bool use_fp8_dn =
         fp8_plan && fp8_plan->ffn_dn.valid && layer.ffn_dn_w_fp8 && layer.ffn_dn_desc;
+    const bool fused_fp8 =
+        use_fp8_qkv && use_fp8_out && use_fp8_gu && use_fp8_dn && (arena.d_act_amax != nullptr);
+    float* amax0 = fused_fp8 ? arena.d_act_amax : nullptr;
+    float* amax1 = fused_fp8 ? (arena.d_act_amax + 1) : nullptr;
 
-    launch_rmsnorm(arena.d_hidden, layer.ln1_gamma, arena.d_norm, tokens, d_model, stream);
+    launch_rmsnorm(
+        arena.d_hidden, layer.ln1_gamma, arena.d_norm, tokens, d_model, stream, amax0, amax1
+    );
     const bool can_overlap =
         arena.aux_stream && arena.aux_cublas && arena.ev_fork && arena.ev_join;
     if (can_overlap) {
@@ -997,6 +1155,7 @@ void run_transformer_block(
                 tokens,
                 d_model,
                 false,
+                amax0,
                 stream
             );
         } else {
@@ -1045,6 +1204,7 @@ void run_transformer_block(
                 tokens,
                 d_model,
                 false,
+                amax0,
                 stream
             );
         } else {
@@ -1062,7 +1222,15 @@ void run_transformer_block(
         }
     }
     finn_launch_mha_64x64(
-        arena.d_qkv, arena.d_smolgen_bias, arena.d_attn_out, batch, n_heads, d_head, stream
+        arena.d_qkv,
+        arena.d_smolgen_bias,
+        arena.d_attn_out,
+        batch,
+        n_heads,
+        d_head,
+        stream,
+        amax1,
+        amax0
     );
     if (use_fp8_out) {
         finn_gemm_fp8_lt(
@@ -1075,6 +1243,7 @@ void run_transformer_block(
             tokens,
             d_model,
             true,
+            amax1,
             stream
         );
     } else {
@@ -1090,7 +1259,9 @@ void run_transformer_block(
             arena.use_fp16_acc
         );
     }
-    launch_rmsnorm(arena.d_hidden, layer.ln2_gamma, arena.d_norm, tokens, d_model, stream);
+    launch_rmsnorm(
+        arena.d_hidden, layer.ln2_gamma, arena.d_norm, tokens, d_model, stream, amax0, amax1
+    );
     // ffn_gate and ffn_up are laid out contiguously as [2 * d_ff, d_model] in the weight slab.
     if (use_fp8_gu) {
         finn_gemm_fp8_lt(
@@ -1103,6 +1274,7 @@ void run_transformer_block(
             tokens,
             d_model,
             false,
+            amax0,
             stream
         );
     } else {
@@ -1119,7 +1291,7 @@ void run_transformer_block(
         );
     }
     finn_swiglu_split_kernel<<<tokens, 256, 0, stream>>>(
-        arena.d_ffn_gate_up, arena.d_ffn_buf, d_ff
+        arena.d_ffn_gate_up, arena.d_ffn_buf, d_ff, amax1, amax0
     );
     if (use_fp8_dn) {
         finn_gemm_fp8_lt(
@@ -1132,6 +1304,7 @@ void run_transformer_block(
             tokens,
             d_ff,
             true,
+            amax1,
             stream
         );
     } else {

@@ -294,7 +294,9 @@ void finn_launch_mha_64x64(
     int batch,
     int n_heads,
     int d_head,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float* d_amax_out = nullptr,
+    float* d_amax_zero = nullptr
 );
 
 void finn_run_tier1_pipeline(
