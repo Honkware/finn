@@ -975,11 +975,7 @@ impl TacticalSearcher {
         self.path_hashes[ply] = pos.hash;
 
         let in_check = pos.in_check();
-        let mut depth = if in_check && excluded == Move::NONE && ply < MAX_PLY - 4 {
-            depth.saturating_add(1)
-        } else {
-            depth
-        };
+        let mut depth = depth;
 
         if depth == 0 || ply >= MAX_PLY - 1 {
             return self.qsearch(pos, ply, 0, alpha, beta, stop);
@@ -1649,6 +1645,13 @@ impl TacticalSearcher {
 
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
+            if extension == 0
+                && gives_check
+                && ply < MAX_PLY - 4
+                && see_ge(&self.acc_step_pos[ply], mv, 0)
+            {
+                extension = 1;
+            }
             let new_depth = ((depth as i16) - 1 + (extension as i16)).clamp(0, 120) as u8;
 
             // Compute 1024-scaled fractional LMR upfront so futility and SEE pruning use lmr_depth.
