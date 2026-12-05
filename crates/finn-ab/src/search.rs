@@ -95,6 +95,7 @@ pub struct TacticalSearcher {
     node_limit: u64,
     aborted: bool,
     root_best_move: Move,
+    root_move_nodes: Box<[u64; 4096]>,
     qs_best_move: Move,
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
@@ -183,6 +184,7 @@ impl TacticalSearcher {
             node_limit: u64::MAX,
             aborted: false,
             root_best_move: Move::NONE,
+            root_move_nodes: Box::new([0u64; 4096]),
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
@@ -541,6 +543,30 @@ impl TacticalSearcher {
     where
         F: FnMut(&TacticalProbe),
     {
+        self.iterative_deepen_root_with_frac(
+            pos,
+            history_hashes,
+            start_depth,
+            max_depth,
+            stop,
+            priors,
+            |probe, _bm_frac| on_depth(probe),
+        )
+    }
+
+    pub fn iterative_deepen_root_with_frac<F>(
+        &mut self,
+        pos: &Position,
+        history_hashes: &[u64],
+        start_depth: u8,
+        max_depth: u8,
+        stop: &AtomicBool,
+        priors: &[(Move, f32)],
+        mut on_depth: F,
+    ) -> TacticalProbe
+    where
+        F: FnMut(&TacticalProbe, f32),
+    {
         let mut board = *pos;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
@@ -559,6 +585,7 @@ impl TacticalSearcher {
         self.node_limit = u64::MAX;
         self.aborted = false;
         self.root_best_move = Move::NONE;
+        self.root_move_nodes.fill(0);
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
@@ -677,7 +704,17 @@ impl TacticalSearcher {
                 is_mate,
                 mate_plies,
             };
-            on_depth(&iter_probe);
+            let bm_nodes = if best_move != Move::NONE {
+                self.root_move_nodes[(best_move.from().index() << 6) | best_move.to().index()]
+            } else {
+                0
+            };
+            let bm_frac = if self.nodes > 0 {
+                (bm_nodes as f32 / self.nodes as f32).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            on_depth(&iter_probe, bm_frac);
 
             if is_mate && (MATE_SCORE - best_score.abs()) <= cur_depth as i32 {
                 break;
@@ -1751,6 +1788,7 @@ impl TacticalSearcher {
             self.move_piece12[ply + 1] = cur_pc12 as u8;
             self.move_to[ply + 1] = mv.to().index() as u8;
 
+            let root_nodes_before = if ply == 0 { self.nodes } else { 0 };
             let mut score;
             if moves_searched == 0 {
                 score = -self.pvs(
@@ -1797,6 +1835,12 @@ impl TacticalSearcher {
             }
 
             pos.unmake_move(mv, undo);
+
+            if ply == 0 {
+                let ridx = (mv.from().index() << 6) | mv.to().index();
+                self.root_move_nodes[ridx] = self.root_move_nodes[ridx]
+                    .saturating_add(self.nodes.saturating_sub(root_nodes_before));
+            }
 
             if self.aborted {
                 return 0;
