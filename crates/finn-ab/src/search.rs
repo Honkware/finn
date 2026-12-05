@@ -596,9 +596,9 @@ impl TacticalSearcher {
             0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
         ];
         let base_window = if self.smp_thread_idx == 0 {
-            35i32
+            14i32
         } else {
-            24 + ((self.smp_thread_idx as i32 * 9) % 25)
+            12 + ((self.smp_thread_idx as i32 * 5) % 15)
         };
 
         for cur_depth in min_d..=target_depth {
@@ -638,14 +638,14 @@ impl TacticalSearcher {
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
                     beta = if window >= 800 {
                         MATE_SCORE
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    window = window.saturating_add(window / 3 + 2);
                 } else {
                     break;
                 }
@@ -2249,7 +2249,7 @@ impl TacticalSearcher {
             };
             let cap_h =
                 self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
-            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16;
+            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2;
         }
     }
 
@@ -2407,7 +2407,7 @@ impl TacticalSearcher {
                 };
                 let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6]
                     as i32;
-                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16
+                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2
             } else if mv == k0 {
                 900_000
             } else if mv == k1 {
