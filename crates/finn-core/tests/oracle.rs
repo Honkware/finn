@@ -228,20 +228,32 @@ fn make_unmake_zobrist_threats_and_tactical_oracle_5000_plies() {
             );
         }
 
-        // Verify tactical movegen against full-legal-move oracle on every 10th ply.
+        // Verify tactical movegen and gives_check against full-legal-move oracle on every 10th ply.
         if total_plies.is_multiple_of(10) {
+            for &mv in list.as_slice() {
+                let mut probe_pos = pos;
+                let u = probe_pos.make_move(mv);
+                let actual = probe_pos.in_check();
+                probe_pos.unmake_move(mv, u);
+                assert_eq!(
+                    pos.gives_check(mv),
+                    actual,
+                    "gives_check mismatch for {} on FEN {}",
+                    mv.to_uci(),
+                    pos.to_fen()
+                );
+            }
             pos.generate_tactical_moves(&mut tac);
             let mut expected: Vec<u16> = if pos.in_check() {
                 list.iter().map(|m| m.0).collect()
             } else {
                 let mut v = Vec::new();
                 for &mv in list.as_slice() {
-                    let mut gives_check = false;
-                    if !mv.is_capture() && !mv.is_promotion() {
-                        let u = pos.make_move(mv);
-                        gives_check = pos.in_check();
-                        pos.unmake_move(mv, u);
-                    }
+                    let gives_check = if !mv.is_capture() && !mv.is_promotion() {
+                        pos.gives_check(mv)
+                    } else {
+                        false
+                    };
                     if mv.is_capture() || mv.is_promotion() || gives_check {
                         v.push(mv.0);
                     }

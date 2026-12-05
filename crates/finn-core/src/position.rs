@@ -687,6 +687,63 @@ impl Position {
         self.pinned = undo.pinned;
     }
 
+    /// Returns whether playing legal move `mv` gives check without mutating `self` in the fast path.
+    #[inline]
+    pub fn gives_check(&self, mv: Move) -> bool {
+        let kind = mv.kind();
+        if matches!(
+            kind,
+            MoveKind::CastleKing
+                | MoveKind::CastleQueen
+                | MoveKind::EnPassant
+                | MoveKind::PromoN
+                | MoveKind::PromoB
+                | MoveKind::PromoR
+                | MoveKind::PromoQ
+                | MoveKind::PromoCapN
+                | MoveKind::PromoCapB
+                | MoveKind::PromoCapR
+                | MoveKind::PromoCapQ
+        ) {
+            let mut next = *self;
+            next.make_move(mv);
+            return next.in_check();
+        }
+        let us = self.side;
+        let them = us.flip();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_king_bb = self.color_bb[them.index()] & self.piece_bb[Piece::King.index()];
+        if enemy_king_bb == 0 {
+            return false;
+        }
+        let ksq = Square(enemy_king_bb.trailing_zeros() as u8);
+        let from = mv.from();
+        let to = mv.to();
+        let from_bit = from.bit();
+        let to_bit = to.bit();
+        let occ_after = (self.occupancy() ^ from_bit) | to_bit;
+        let (_, mover) = self.piece_on(from).expect("gives_check missing source piece");
+
+        let direct = match mover {
+            Piece::Pawn => (pawn_attacks(them, ksq) & to_bit) != 0,
+            Piece::Knight => (knight_attacks(ksq) & to_bit) != 0,
+            Piece::Bishop => (bishop_attacks(ksq, occ_after) & to_bit) != 0,
+            Piece::Rook => (rook_attacks(ksq, occ_after) & to_bit) != 0,
+            Piece::Queen => {
+                ((bishop_attacks(ksq, occ_after) | rook_attacks(ksq, occ_after)) & to_bit) != 0
+            }
+            Piece::King => false,
+        };
+        if direct {
+            return true;
+        }
+
+        let our_q = our_bb & self.piece_bb[Piece::Queen.index()];
+        let our_rq = ((our_bb & self.piece_bb[Piece::Rook.index()]) | our_q) & !from_bit;
+        let our_bq = ((our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q) & !from_bit;
+        ((rook_attacks(ksq, occ_after) & our_rq) | (bishop_attacks(ksq, occ_after) & our_bq)) != 0
+    }
+
     /// Squares forbidden to our king, adding slider x-rays through the king when in check.
     fn king_danger_mask(&self, ksq: Square, occ: u64) -> u64 {
         let them_i = self.side.flip().index();

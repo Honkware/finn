@@ -1100,51 +1100,66 @@ impl TacticalSearcher {
         {
             let pc_beta = (beta + 200).min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
-            let see_threshold = (pc_beta - corrected_eval).max(0);
-            let mut pc_moves = MoveList::new();
-            pos.generate_tactical_moves(&mut pc_moves);
-            for &mv in pc_moves.as_slice() {
-                if !mv.is_capture() && !mv.is_promotion() {
-                    continue;
+            let tt_blocks_probcut = tt_hit.is_some_and(|e| {
+                e.depth >= depth - 3
+                    && score_from_tt(e.score, ply) < pc_beta
+                    && matches!(e.bound, ProbeBound::Exact | ProbeBound::Upper)
+            });
+            if !tt_blocks_probcut {
+                let see_threshold = (pc_beta - corrected_eval).max(0);
+                let mut pc_moves = MoveList::new();
+                pos.generate_tactical_moves(&mut pc_moves);
+                let pc_len = pc_moves.len();
+                let mut pc_scores = [0i32; 256];
+                for (i, &mv) in pc_moves.as_slice().iter().enumerate() {
+                    pc_scores[i] = score_tactical_move(pos, mv);
                 }
-                if !see_ge(pos, mv, see_threshold) {
-                    continue;
-                }
-                let undo = pos.make_move(mv);
-                self.tt.prefetch(pos.hash);
-                self.mark_acc_move(ply + 1, mv, *pos);
-                self.path_floor[ply + 1] = ply + 1;
-                self.move_piece12[ply + 1] = NO_PREV_PIECE;
-                self.move_to[ply + 1] = 0;
+                for i in 0..pc_len {
+                    pick_best_move(pc_moves.as_mut_slice(), &mut pc_scores[..pc_len], i);
+                    let mv = pc_moves.as_slice()[i];
+                    if !mv.is_capture() && !mv.is_promotion() {
+                        continue;
+                    }
+                    if !see_ge(pos, mv, see_threshold) {
+                        continue;
+                    }
+                    let undo = pos.make_move(mv);
+                    self.tt.prefetch(pos.hash);
+                    self.mark_acc_move(ply + 1, mv, *pos);
+                    self.path_floor[ply + 1] = ply + 1;
+                    self.move_piece12[ply + 1] = NO_PREV_PIECE;
+                    self.move_to[ply + 1] = 0;
 
-                let mut pc_score = -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
-                if !self.aborted && pc_score >= pc_beta {
-                    pc_score = -self.pvs(
-                        pos,
-                        ply + 1,
-                        pc_depth,
-                        -pc_beta,
-                        -pc_beta + 1,
-                        true,
-                        !cut_node,
-                        stop,
-                    );
-                }
-                pos.unmake_move(mv, undo);
-                if self.aborted {
-                    return 0;
-                }
-                if pc_score >= pc_beta {
-                    self.tt.store(
-                        pos.hash,
-                        mv,
-                        score_to_tt(pc_score, ply),
-                        pc_depth + 1,
-                        ProbeBound::Lower,
-                        raw_static_eval,
-                        tt_pv,
-                    );
-                    return pc_score;
+                    let mut pc_score =
+                        -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
+                    if !self.aborted && pc_score >= pc_beta {
+                        pc_score = -self.pvs(
+                            pos,
+                            ply + 1,
+                            pc_depth,
+                            -pc_beta,
+                            -pc_beta + 1,
+                            true,
+                            !cut_node,
+                            stop,
+                        );
+                    }
+                    pos.unmake_move(mv, undo);
+                    if self.aborted {
+                        return 0;
+                    }
+                    if pc_score >= pc_beta {
+                        self.tt.store(
+                            pos.hash,
+                            mv,
+                            score_to_tt(pc_score, ply),
+                            pc_depth + 1,
+                            ProbeBound::Lower,
+                            raw_static_eval,
+                            tt_pv,
+                        );
+                        return pc_score;
+                    }
                 }
             }
         }
@@ -1503,8 +1518,7 @@ impl TacticalSearcher {
                 }
             }
 
-            let undo = pos.make_move(mv);
-            let gives_check = pos.in_check();
+            let gives_check = pos.gives_check(mv);
             let new_depth = ((depth as i16) - 1 + (extension as i16)).clamp(0, 120) as u8;
 
             // Compute 1024-scaled fractional LMR upfront so futility and SEE pruning use lmr_depth.
@@ -1547,7 +1561,7 @@ impl TacticalSearcher {
             }
             let lmr_depth = new_depth.saturating_sub(reduction);
 
-            // Late move pruning, history pruning, futility, and SEE pruning before NNUE update.
+            // Late move pruning, history pruning, futility, and SEE pruning before make_move.
             if !is_pv
                 && !in_check
                 && !gives_check
@@ -1559,39 +1573,35 @@ impl TacticalSearcher {
                     let lmp_limit =
                         (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
                     if depth <= 8 && moves_searched >= lmp_limit {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if depth <= 6 && moves_searched >= 2 && hist_score < -2_400 * (depth as i32) {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if lmr_depth <= 7
                         && alpha.abs() < MATE_THRESHOLD
                         && corrected_eval + 115 + 85 * (lmr_depth as i32) <= alpha
                     {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if lmr_depth <= 7
                         && !see_ge(
-                            &self.acc_step_pos[ply],
+                            pos,
                             mv,
                             -50 * (lmr_depth as i32) * (lmr_depth as i32),
                         )
                     {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                 } else if !mv.is_promotion()
                     && depth <= 7
-                    && !see_ge(&self.acc_step_pos[ply], mv, -85 * (depth as i32))
+                    && !see_ge(pos, mv, -85 * (depth as i32))
                 {
-                    pos.unmake_move(mv, undo);
                     continue;
                 }
             }
 
+            let undo = pos.make_move(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.double_exts[ply + 1] =
