@@ -1403,6 +1403,11 @@ impl HybridEngine {
         let mut last_depth = 0u8;
         let mut last_info_at = Instant::now();
         let target_ms = limits.soft_time_ms.or(limits.max_time_ms);
+        let mut prev_best_move = Move::NONE;
+        let mut stable_depths = 0u8;
+        let mut prev_depth_cp: Option<i32> = None;
+        let mut last_flip_at_ms: Option<u64> = None;
+        let mut score_drop_cp = 0i32;
         loop {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let cur_nodes = total_nodes.load(Ordering::Relaxed);
@@ -1410,19 +1415,61 @@ impl HybridEngine {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            if snap.depth > last_depth
-                || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
-            {
+            let depth_advanced = snap.depth > last_depth;
+            if depth_advanced {
+                if snap.best_move != Move::NONE {
+                    if last_depth == 0 || prev_best_move == Move::NONE {
+                        prev_best_move = snap.best_move;
+                        stable_depths = 1;
+                    } else if snap.best_move == prev_best_move {
+                        stable_depths = stable_depths.saturating_add(1);
+                    } else {
+                        prev_best_move = snap.best_move;
+                        stable_depths = 0;
+                        last_flip_at_ms = Some(elapsed_ms);
+                    }
+                    score_drop_cp = prev_depth_cp.map_or(0, |p| p.saturating_sub(snap.score_cp));
+                    prev_depth_cp = Some(snap.score_cp);
+                }
                 last_depth = snap.depth;
+                let info = build_info(snap, cur_nodes.max(1));
+                on_info(&info);
+                last_info_at = Instant::now();
+            } else if snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS
+            {
                 let info = build_info(snap, cur_nodes.max(1));
                 on_info(&info);
                 last_info_at = Instant::now();
             }
 
+            let effective_soft_ms = match (limits.soft_time_ms, limits.max_time_ms) {
+                (Some(soft_ms), Some(hard_ms)) if hard_ms > soft_ms => Some(
+                    ab_only_effective_soft_ms(
+                        soft_ms,
+                        hard_ms,
+                        snap.depth,
+                        stable_depths,
+                        score_drop_cp,
+                        elapsed_ms,
+                        last_flip_at_ms,
+                    ),
+                ),
+                (Some(soft_ms), None) => Some(ab_only_effective_soft_ms(
+                    soft_ms,
+                    soft_ms,
+                    snap.depth,
+                    stable_depths,
+                    score_drop_cp,
+                    elapsed_ms,
+                    last_flip_at_ms,
+                )),
+                _ => target_ms,
+            };
+
             let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
             let local_hit = local_stop.load(Ordering::Acquire);
             let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-            let soft_hit = target_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let soft_hit = effective_soft_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
             let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
             let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
@@ -3397,3 +3444,46 @@ fn compute_nominal_depth(nodes: u64, pv_len: usize, seldepth: u32) -> u32 {
     let log_d = 64 - nodes.leading_zeros();
     log_d.min(seldepth.max(1)).max(pv_len as u32)
 }
+
+#[inline]
+fn ab_only_effective_soft_ms(
+    soft_ms: u64,
+    hard_ms: u64,
+    depth: u8,
+    stable_depths: u8,
+    score_drop_cp: i32,
+    elapsed_ms: u64,
+    last_flip_at_ms: Option<u64>,
+) -> u64 {
+    let cap = hard_ms.max(1);
+    let base = soft_ms.max(1);
+    if depth >= 4 && score_drop_cp >= 80 {
+        return base.saturating_mul(175).saturating_div(100).min(cap).max(1);
+    }
+    let flip_window = (base / 2).max(80);
+    let recent_flip = last_flip_at_ms.is_some_and(|t| elapsed_ms.saturating_sub(t) <= flip_window);
+    if depth >= 4 && (score_drop_cp >= 35 || recent_flip) {
+        return base.saturating_mul(145).saturating_div(100).min(cap).max(1);
+    }
+    if stable_depths >= 5 && depth >= 8 && score_drop_cp <= 10 {
+        return base.saturating_mul(72).saturating_div(100).max(1).min(cap);
+    }
+    base.min(cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ab_only_effective_soft_ms;
+
+    #[test]
+    fn ab_only_time_scaling_extends_on_drop_or_flip_and_cuts_on_stability() {
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 6, 1, 90, 900, None), 1750);
+        assert_eq!(ab_only_effective_soft_ms(1000, 1500, 6, 1, 90, 900, None), 1500);
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 5, 1, 40, 900, None), 1450);
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 5, 0, 0, 900, Some(600)), 1450);
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 8, 5, 0, 750, None), 720);
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 8, 2, 0, 750, Some(100)), 1000);
+        assert_eq!(ab_only_effective_soft_ms(1000, 2200, 3, 0, 120, 400, Some(390)), 1000);
+    }
+}
+
