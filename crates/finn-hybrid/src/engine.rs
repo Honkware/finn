@@ -488,7 +488,7 @@ impl HybridEngine {
             backend: Arc::new(backend),
             nnue: Arc::new(nnue),
             small_nnue: None,
-            small_net_thresh: 450,
+            small_net_thresh: 310,
             tt,
             cache,
             tb: Arc::new(tb),

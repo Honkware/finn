@@ -187,7 +187,7 @@ impl TacticalSearcher {
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
-            small_net_thresh: 450,
+            small_net_thresh: 310,
         }
     }
 
@@ -286,7 +286,7 @@ impl TacticalSearcher {
                 }
             }
             let small_cp = sw.evaluate_bucket(&self.small_acc_stack[ply], pos.side, pc);
-            let confirm_cp = (self.small_net_thresh * 3 / 5).max(120);
+            let confirm_cp = (self.small_net_thresh * 18 / 31).max(120);
             if small_cp.abs() >= confirm_cp {
                 return small_cp;
             }

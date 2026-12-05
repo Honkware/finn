@@ -54,7 +54,7 @@ impl Default for UciOptions {
             weights_file: String::new(),
             nnue_file: String::new(),
             small_nnue_file: String::new(),
-            small_net_thresh: 450,
+            small_net_thresh: 310,
             ponder: false,
             own_book: false,
         }
@@ -250,7 +250,7 @@ fn handle_uci() {
     emit_line("option name WeightsFile type string default <empty>");
     emit_line("option name NnueFile type string default <empty>");
     emit_line("option name SmallNnueFile type string default <empty>");
-    emit_line("option name SmallNetThreshold type spin default 450 min 0 max 2000");
+    emit_line("option name SmallNetThreshold type spin default 310 min 0 max 2000");
     emit_line("option name Ponder type check default false");
     emit_line("option name OwnBook type check default false");
     emit_line("uciok");
