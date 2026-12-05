@@ -1160,7 +1160,7 @@ impl TacticalSearcher {
             && corrected_eval >= beta
             && has_non_pawn_material(pos, pos.side)
         {
-            let r = 3 + depth / 3 + ((corrected_eval - beta) / 200).clamp(0, 3) as u8;
+            let r = 4 + depth / 4 + ((corrected_eval - beta) / 180).clamp(0, 3) as u8;
             let undo = pos.make_null_move();
             self.tt.prefetch(pos.hash);
             self.mark_acc_null(ply + 1, *pos);
