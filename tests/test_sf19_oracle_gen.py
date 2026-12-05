@@ -125,6 +125,9 @@ def test_collect_prioritizes_disagree_and_mock_uci(tmp_path: Path) -> None:
     )
     assert st2["nnue_records"] == 2.0
     assert out_nnue_only.is_file()
+    with np.load(out_nnue_only) as z2:
+        expected_sig = 1.0 / (1.0 + np.exp(-z2["cp"] / 400.0))
+        assert np.allclose(z2["wdl"], expected_sig, atol=1e-4)
 
     from train.train_nnue import main as nnue_main
     ckpt1 = tmp_path / "nnue1.pt"

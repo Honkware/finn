@@ -378,7 +378,8 @@ def build_oracle_shards(
             stm_list.append(stm)
             cp_clipped = float(max(-4000.0, min(4000.0, smp.best_cp)))
             cp_list.append(cp_clipped)
-            nnue_wdl_list.append(float(max(1e-4, min(1.0 - 1e-4, float(wdl_arr[0] + 0.5 * wdl_arr[1])))))
+            nnue_sig = 1.0 / (1.0 + math.exp(-cp_clipped / 400.0))
+            nnue_wdl_list.append(float(max(1e-4, min(1.0 - 1e-4, nnue_sig))))
             nnue_weight_list.append(sample_w)
 
         mlh_list.append(float(max(1.0, min(120.0, smp.mlh))))
