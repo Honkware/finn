@@ -2367,7 +2367,7 @@ impl TacticalSearcher {
                 0
             };
             out_scores[i] =
-                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
+                (main_h * 2 + low_h + pawn_h * 2 + cont_h * 2 + cont_h2 + cont_h4 + cont_h6 / 2 + threat_bonus)
                     .clamp(-400_000, 400_000);
         }
     }
@@ -2519,7 +2519,7 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
+                (main_h * 2 + low_h + pawn_h * 2 + cont_h * 2 + cont_h2 + cont_h4 + cont_h6 / 2 + threat_bonus)
                     .clamp(-400_000, 400_000)
             };
 
