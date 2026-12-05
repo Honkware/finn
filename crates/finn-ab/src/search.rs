@@ -1734,12 +1734,13 @@ impl TacticalSearcher {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
-                } else if !mv.is_promotion()
-                    && depth <= 7
-                    && !see_ge(&self.acc_step_pos[ply], mv, -85 * (depth as i32))
-                {
-                    pos.unmake_move(mv, undo);
-                    continue;
+                } else if !mv.is_promotion() && depth <= 7 {
+                    let cap_h = self.capture_hist[cur_pc12][mv.to().index()][victim_p6] as i32;
+                    let see_margin = (-85 * (depth as i32) - cap_h / 128).clamp(-1_200, 0);
+                    if !see_ge(&self.acc_step_pos[ply], mv, see_margin) {
+                        pos.unmake_move(mv, undo);
+                        continue;
+                    }
                 }
             }
 
