@@ -2823,28 +2823,36 @@ fn non_pawn_corr_idx(pos: &Position, color: Color) -> usize {
 }
 
 #[inline]
-fn major_corr_idx(pos: &Position, color: Color) -> usize {
-    let cbb = pos.color_bb[color.index()];
-    let r = cbb & pos.piece_bb[Piece::Rook.index()];
-    let q = cbb & pos.piece_bb[Piece::Queen.index()];
-    let k = cbb & pos.piece_bb[Piece::King.index()];
-    let mut h = r.wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ q.wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ k.wrapping_mul(0xA5A3_564E_27F8_862D);
+fn major_corr_idx(pos: &Position, _color: Color) -> usize {
+    let w = pos.color_bb[Color::White.index()];
+    let b = pos.color_bb[Color::Black.index()];
+    let r = pos.piece_bb[Piece::Rook.index()];
+    let q = pos.piece_bb[Piece::Queen.index()];
+    let k = pos.piece_bb[Piece::King.index()];
+    let mut h = (w & r).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ (w & q).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (w & k).wrapping_mul(0xA5A3_564E_27F8_862D)
+        ^ (b & r).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (b & q).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (b & k).wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
 }
 
 #[inline]
-fn minor_corr_idx(pos: &Position, color: Color) -> usize {
-    let cbb = pos.color_bb[color.index()];
-    let n = cbb & pos.piece_bb[Piece::Knight.index()];
-    let b = cbb & pos.piece_bb[Piece::Bishop.index()];
-    let k = cbb & pos.piece_bb[Piece::King.index()];
-    let mut h = n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ k.wrapping_mul(0x94D0_49BB_1331_11EB);
+fn minor_corr_idx(pos: &Position, _color: Color) -> usize {
+    let w = pos.color_bb[Color::White.index()];
+    let b = pos.color_bb[Color::Black.index()];
+    let n = pos.piece_bb[Piece::Knight.index()];
+    let bi = pos.piece_bb[Piece::Bishop.index()];
+    let k = pos.piece_bb[Piece::King.index()];
+    let mut h = (w & n).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (w & bi).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (w & k).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ (b & n).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (b & bi).wrapping_mul(0xA5A3_564E_27F8_862D)
+        ^ (b & k).wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
     ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
