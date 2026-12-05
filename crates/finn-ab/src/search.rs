@@ -1054,7 +1054,6 @@ impl TacticalSearcher {
             self.double_exts[0] = 0;
         }
         let side_i = pos.side.index();
-        let opp_threats = pos.threats[pos.side.flip().index()];
         let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
         let np_w_idx = non_pawn_corr_idx(pos, Color::White);
         let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
@@ -1067,6 +1066,8 @@ impl TacticalSearcher {
         {
             entry.static_eval as i32
         } else {
+            pos.ensure_threats();
+            self.acc_step_pos[ply].threats = pos.threats;
             self.evaluate_ply(pos, ply)
         };
         let scaled_static = if in_check {
@@ -1140,6 +1141,11 @@ impl TacticalSearcher {
                 return corrected_eval;
             }
         }
+
+        // Materialize threats before any child recursion (Razoring, NMP, ProbCut, or PVS moves).
+        pos.ensure_threats();
+        self.acc_step_pos[ply].threats = pos.threats;
+        let opp_threats = pos.threats[pos.side.flip().index()];
 
         // Razoring on shallow non-PV nodes far below alpha.
         if !is_pv
@@ -1251,7 +1257,7 @@ impl TacticalSearcher {
                     if !see_ge(pos, mv, see_threshold) {
                         continue;
                     }
-                    let undo = pos.make_move(mv);
+                    let undo = pos.make_move_lazy(mv);
                     self.tt.prefetch(pos.hash);
                     self.mark_acc_move(ply + 1, mv, *pos);
                     self.path_floor[ply + 1] = ply + 1;
@@ -1746,7 +1752,7 @@ impl TacticalSearcher {
                 }
             }
 
-            let undo = pos.make_move(mv);
+            let undo = pos.make_move_lazy(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.double_exts[ply + 1] =
@@ -2091,6 +2097,8 @@ impl TacticalSearcher {
             {
                 entry.static_eval as i32
             } else {
+                pos.ensure_threats();
+                self.acc_step_pos[ply].threats = pos.threats;
                 self.evaluate_ply(pos, ply)
             };
         }
@@ -2103,6 +2111,8 @@ impl TacticalSearcher {
             {
                 entry.static_eval as i32
             } else {
+                pos.ensure_threats();
+                self.acc_step_pos[ply].threats = pos.threats;
                 self.evaluate_ply(pos, ply)
             };
             stand_pat = raw_stand_pat;
@@ -2129,6 +2139,9 @@ impl TacticalSearcher {
                 return stand_pat;
             }
         }
+
+        pos.ensure_threats();
+        self.acc_step_pos[ply].threats = pos.threats;
 
         let mut list = MoveList::new();
         if !in_check && qs_ply > 0 {
@@ -2179,7 +2192,7 @@ impl TacticalSearcher {
                 }
             }
 
-            let undo = pos.make_move(mv);
+            let undo = pos.make_move_lazy(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
