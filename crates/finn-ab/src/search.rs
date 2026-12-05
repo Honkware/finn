@@ -98,6 +98,7 @@ pub struct TacticalSearcher {
     qs_best_move: Move,
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
+    optimism_cp: [i32; 2],
 }
 
 impl TacticalSearcher {
@@ -186,6 +187,7 @@ impl TacticalSearcher {
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
+            optimism_cp: [0; 2],
         }
     }
 
@@ -559,6 +561,7 @@ impl TacticalSearcher {
         self.node_limit = u64::MAX;
         self.aborted = false;
         self.root_best_move = Move::NONE;
+        self.optimism_cp = [0; 2];
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
@@ -586,6 +589,7 @@ impl TacticalSearcher {
         let min_d = start_depth.max(1);
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
         let mut best_score = 0i32;
+        let mut avg_score = 0i32;
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
 
@@ -595,10 +599,10 @@ impl TacticalSearcher {
         const SKIP_PHASE: [usize; 20] = [
             0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
         ];
-        let base_window = if self.smp_thread_idx == 0 {
-            35i32
+        let base_delta = if self.smp_thread_idx == 0 {
+            12i32
         } else {
-            24 + ((self.smp_thread_idx as i32 * 9) % 25)
+            10 + ((self.smp_thread_idx as i32 * 3) % 9)
         };
 
         for cur_depth in min_d..=target_depth {
@@ -614,17 +618,18 @@ impl TacticalSearcher {
             }
             self.root_best_move = Move::NONE;
 
+            let avg_clamped = avg_score.clamp(-1_000, 1_000);
+            let mut delta = base_delta + (avg_clamped * avg_clamped) / 14_000;
             let (mut alpha, mut beta) =
                 if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
                     (
-                        (best_score - base_window).max(-MATE_SCORE),
-                        (best_score + base_window).min(MATE_SCORE),
+                        (best_score - delta).max(-MATE_SCORE),
+                        (best_score + delta).min(MATE_SCORE),
                     )
                 } else {
                     (-MATE_SCORE, MATE_SCORE)
                 };
 
-            let mut window = base_window;
             let mut iter_score;
             loop {
                 iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
@@ -633,19 +638,19 @@ impl TacticalSearcher {
                 }
                 if iter_score <= alpha {
                     beta = (alpha + beta) / 2;
-                    alpha = if window >= 800 {
+                    alpha = if delta >= 600 {
                         -MATE_SCORE
                     } else {
-                        (iter_score - window).max(-MATE_SCORE)
+                        (iter_score - delta).max(-MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    delta += delta / 3 + 4;
                 } else if iter_score >= beta {
-                    beta = if window >= 800 {
+                    beta = if delta >= 600 {
                         MATE_SCORE
                     } else {
-                        (iter_score + window).min(MATE_SCORE)
+                        (iter_score + delta).min(MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    delta += delta / 3 + 4;
                 } else {
                     break;
                 }
@@ -656,6 +661,15 @@ impl TacticalSearcher {
             }
 
             best_score = iter_score;
+            avg_score = if completed_depth == 0 {
+                iter_score
+            } else {
+                (avg_score + iter_score) / 2
+            };
+            let opt_avg = avg_score.clamp(-600, 600);
+            let opt = (18 * opt_avg) / (opt_avg.abs() + 100);
+            self.optimism_cp[board.side.index()] = opt;
+            self.optimism_cp[board.side.flip().index()] = -opt;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
             }
@@ -1065,7 +1079,8 @@ impl TacticalSearcher {
         let scaled_static = if in_check {
             EVAL_NONE
         } else {
-            (raw_static_eval * (200 - (pos.halfmove as i32).min(100))) / 200
+            let opt_adj = (self.optimism_cp[side_i] * (pos.occupancy().count_ones() as i32)) / 32;
+            (raw_static_eval * (200 - (pos.halfmove as i32).min(100))) / 200 + opt_adj
         };
         let mut corr_abs = 0i32;
         let mut corrected_eval = if in_check {
@@ -1117,11 +1132,12 @@ impl TacticalSearcher {
             && self.static_evals[ply - 1] != EVAL_NONE
             && corrected_eval + self.static_evals[ply - 1] > 1;
 
-        // Reverse futility pruning (static null move) on non-PV nodes up to depth 8.
+        // Reverse futility pruning (static null move) on non-PV nodes up to depth 9.
         if !is_pv
             && !in_check
             && excluded == Move::NONE
-            && depth <= 8
+            && depth <= 9
+            && (depth <= 8 || !tt_pv)
             && beta.abs() < MATE_THRESHOLD
         {
             let rfp_margin = (72 * (depth as i32)
