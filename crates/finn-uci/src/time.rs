@@ -116,7 +116,8 @@ pub fn allocate_time_with_overhead(
 
     let base = (usable as f64 / horizon) + (inc as f64 * 0.75);
     let max_hard = (usable as f64 * 0.45).max(1.0);
-    let soft = (base * complexity).clamp(1.0, max_hard * 0.75) as u64;
+    let max_soft = (max_hard * 0.75).max(1.0);
+    let soft = (base * complexity).clamp(1.0, max_soft) as u64;
     let hard = (base * 2.2 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
 
     Some(TimeBudget {
@@ -206,5 +207,20 @@ mod tests {
         let b = allocate_time_with_overhead(clock, true, 1, None, None, None, 200).expect("budget");
         assert_eq!(b.soft_ms, 800);
         assert_eq!(b.hard_ms, 800);
+    }
+
+    #[test]
+    fn near_overhead_low_clock_does_not_panic() {
+        for &(overhead, rem) in &[(25u64, 26u64), (25, 27), (100, 101), (100, 102)] {
+            let clock = GoClock {
+                wtime_ms: Some(rem),
+                winc_ms: 50,
+                ..Default::default()
+            };
+            let b = allocate_time_with_overhead(clock, true, 30, Some(20.0), None, None, overhead)
+                .expect("budget");
+            assert!(b.soft_ms >= 1);
+            assert!(b.hard_ms >= b.soft_ms);
+        }
     }
 }
