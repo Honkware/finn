@@ -415,3 +415,48 @@ def test_codistill_and_weighted_packed_npz_training(tmp_path: Path) -> None:
     )
     assert losses[-1] < losses[0]
     assert model.pairwise and model.l1_size == 128
+
+
+def test_nnue_power_loss_and_packed_npz_convergence(tmp_path: Path) -> None:
+    from train.train_nnue import (
+        KING_BUCKETS_V5,
+        OUTPUT_BUCKETS,
+        pack_jsonl_to_nnue_npz,
+        train_nnue_packed_npz,
+    )
+
+    rows = [
+        {"fen": STARTPOS_FEN, "wdl_target": [0.35, 0.45, 0.20], "weight": 1.0},
+        {"fen": "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "wdl_target": [0.97, 0.02, 0.01], "weight": 2.0},
+        {"fen": "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "wdl_target": [0.90, 0.08, 0.02], "weight": 1.5},
+        {"fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", "wdl_target": [0.40, 0.40, 0.20], "weight": 1.0},
+    ] * 8
+    jsonl_path = tmp_path / "power_v5.jsonl"
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    npz_path = tmp_path / "power_v5.npz"
+    cnt = pack_jsonl_to_nnue_npz([jsonl_path], npz_path, arch="v5")
+    assert cnt == len(rows)
+
+    cfg = NnueTrainConfig(
+        steps=10,
+        batch_size=16,
+        lr=4e-3,
+        seed=11,
+        device="cpu",
+        loss_power=2.5,
+        compile_model=False,
+    )
+    model, losses = train_nnue_packed_npz(
+        [npz_path],
+        cfg,
+        epochs=4,
+        val_frac=0.0,
+        num_buckets=OUTPUT_BUCKETS,
+        king_buckets=KING_BUCKETS_V5,
+        l1_size=128,
+        pairwise=True,
+    )
+    assert len(losses) >= 2
+    assert losses[-1] < losses[0]
+    assert model.l1_size == 128
+

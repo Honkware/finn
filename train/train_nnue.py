@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import struct
+import time
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -425,6 +426,8 @@ class NnueTrainConfig:
     wdl_scale: float = float(EVAL_SCALE)
     ema_decay: float = 0.0
     ema_every: int = 4
+    loss_power: float = 2.0
+    compile_model: bool = False
     seed: int = 42
     device: str = "cpu"
 
@@ -734,12 +737,40 @@ def wdl_sigmoid_mse(
     wdl_target: Tensor,
     weight: Tensor | None = None,
     scale: float = float(EVAL_SCALE),
+    loss_power: float = 2.0,
 ) -> Tensor:
     pred_wdl = torch.sigmoid(eval_cp / scale)
-    sq_err = (pred_wdl - wdl_target).square()
+    diff = pred_wdl - wdl_target
+    err = (
+        diff.square()
+        if abs(loss_power - 2.0) < 1e-6
+        else diff.abs().clamp_min(1e-7).pow(loss_power)
+    )
     if weight is not None:
-        return (sq_err * weight).sum() / torch.clamp(weight.sum(), min=1e-8)
-    return sq_err.mean()
+        return (err * weight).sum() / torch.clamp(weight.sum(), min=1e-8)
+    return err.mean()
+
+
+def _make_nnue_optimizer(
+    net: nn.Module, lr: float, weight_decay: float, device: torch.device
+) -> torch.optim.Optimizer:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
+
+
+def _compile_forward_padded(
+    net: ThreatNnue | DeepThreatNnue, config: NnueTrainConfig, device: torch.device
+):
+    if config.compile_model and device.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            return torch.compile(net.forward_padded, dynamic=True)
+        except RuntimeError:
+            pass
+    return net.forward_padded
 
 
 def sample_from_fen(
@@ -1447,9 +1478,10 @@ def _train_nnue_streaming_shards(
             king_buckets=king_buckets,
             pairwise=pairwise,
         ).to(device)
-    optimizer = torch.optim.AdamW(
-        net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
+    optimizer = _make_nnue_optimizer(
+        net, lr=config.lr, weight_decay=max(config.weight_decay, 2e-4), device=device
     )
+    forward_fn = _compile_forward_padded(net, config, device)
     ema_bundle = _init_nnue_ema(net, config.ema_decay)
     ema_interval = max(1, int(config.ema_every))
     global_step = 0
@@ -1480,7 +1512,7 @@ def _train_nnue_streaming_shards(
     )
     print(
         f"[nnue stream] {len(valid_paths)} shards, total={total_n:,} (train={total_n - n_val:,}, "
-        f"val={n_val:,}), steps/ep={steps_per_epoch}",
+        f"val={n_val:,}), steps/ep={steps_per_epoch}, loss_power={config.loss_power:.2f}",
         flush=True,
     )
 
@@ -1491,8 +1523,10 @@ def _train_nnue_streaming_shards(
 
     for epoch in range(1, epochs + 1):
         net.train()
+        t_ep = time.perf_counter()
         ep_loss_sum = 0.0
         ep_batches = 0
+        ep_samples = 0
         shard_order = rng.permutation(len(valid_paths))
         n_shards_ep = len(shard_order)
         for s_pos, si in enumerate(shard_order):
@@ -1527,6 +1561,8 @@ def _train_nnue_streaming_shards(
                 n_sh, generator=gen if fit_gpu else None, device=device if fit_gpu else "cpu"
             )
             is_last_shard = s_pos + 1 == n_shards_ep
+            sh_loss_t = torch.zeros((), device=device)
+            sh_batches = 0
             for start in range(0, n_sh, batch_sz):
                 stop = min(n_sh, start + batch_sz)
                 sel = order[start:stop]
@@ -1541,8 +1577,14 @@ def _train_nnue_streaming_shards(
                     tb = t_t[sel].to(device, non_blocking=True)
                     wb = w_t[sel].to(device, non_blocking=True) if w_t is not None else None
                 optimizer.zero_grad(set_to_none=True)
-                eval_cp = net.forward_padded(sb, nb)
-                loss = wdl_sigmoid_mse(eval_cp, tb, wb, scale=config.wdl_scale)
+                eval_cp = forward_fn(sb, nb)
+                loss = wdl_sigmoid_mse(
+                    eval_cp,
+                    tb,
+                    wb,
+                    scale=config.wdl_scale,
+                    loss_power=config.loss_power,
+                )
                 loss.backward()
                 optimizer.step()
                 scheduler.step()
@@ -1558,17 +1600,22 @@ def _train_nnue_streaming_shards(
                         last_ema_step=last_ema_step,
                     )
                 global_step += 1
-                val = float(loss.detach().cpu().item())
-                losses.append(val)
-                ep_loss_sum += val
-                ep_batches += 1
+                sh_loss_t.add_(loss.detach())
+                sh_batches += 1
+                ep_samples += stop - start
+
+            if sh_batches > 0:
+                sh_mean = float((sh_loss_t / float(sh_batches)).item())
+                losses.append(sh_mean)
+                ep_loss_sum += sh_mean * float(sh_batches)
+                ep_batches += sh_batches
 
             del s_t, n_t, t_t, w_t
             if not fit_gpu:
                 del sp, np_arr, tp, wp
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
 
+        ep_sec = max(1e-6, time.perf_counter() - t_ep)
+        samples_s = float(ep_samples) / ep_sec
         if n_val > 0 and stm_val is not None and ntm_val is not None and targ_val is not None:
             net.eval()
             live_state: dict[str, Tensor] | None = None
@@ -1576,14 +1623,14 @@ def _train_nnue_streaming_shards(
                 live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
                 net.load_state_dict(ema_bundle[0])
                 net.clamp_quant_ranges()
-            val_sq = 0.0
+            val_sq_t = torch.zeros((), device=device)
             with torch.no_grad():
                 for v0 in range(0, n_val, batch_sz):
                     v1 = min(n_val, v0 + batch_sz)
                     v_cp = net.forward_padded(stm_val[v0:v1].long(), ntm_val[v0:v1].long())
                     v_pred = torch.sigmoid(v_cp / config.wdl_scale)
-                    val_sq += float((v_pred - targ_val[v0:v1]).square().sum().cpu().item())
-            val_mse = val_sq / float(n_val)
+                    val_sq_t.add_((v_pred - targ_val[v0:v1]).square().sum())
+            val_mse = float(val_sq_t.item()) / float(n_val)
             if val_mse < best_val_loss:
                 best_val_loss = val_mse
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
@@ -1597,8 +1644,14 @@ def _train_nnue_streaming_shards(
                 net.load_state_dict(live_state)
                 del live_state
             print(
-                f"[nnue ep {epoch:02d}/{epochs}] train_mse={ep_loss_sum / max(1, ep_batches):.6f} "
-                f"val_mse={val_mse:.6f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
+                f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_loss_sum / max(1, ep_batches):.6f} "
+                f"val_mse={val_mse:.6f} samples_s={samples_s:,.0f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
+                flush=True,
+            )
+        else:
+            print(
+                f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_loss_sum / max(1, ep_batches):.6f} "
+                f"samples_s={samples_s:,.0f}",
                 flush=True,
             )
 
@@ -1717,9 +1770,10 @@ def train_nnue_packed_npz(
             king_buckets=king_buckets,
             pairwise=pairwise,
         ).to(device)
-    optimizer = torch.optim.AdamW(
-        net.parameters(), lr=config.lr, weight_decay=max(config.weight_decay, 2e-4)
+    optimizer = _make_nnue_optimizer(
+        net, lr=config.lr, weight_decay=max(config.weight_decay, 2e-4), device=device
     )
+    forward_fn = _compile_forward_padded(net, config, device)
     ema_bundle = _init_nnue_ema(net, config.ema_decay)
     ema_interval = max(1, int(config.ema_every))
     global_step = 0
@@ -1766,8 +1820,11 @@ def train_nnue_packed_npz(
 
     for epoch in range(1, epochs + 1):
         net.train()
+        t_ep = time.perf_counter()
         order = torch.randperm(n_train, generator=gen, device=device if resident_gpu else "cpu")
-        ep_loss_sum = 0.0
+        ep_loss_t = torch.zeros((), device=device)
+        chunk_loss_t = torch.zeros((), device=device)
+        chunk_batches = 0
         ep_batches = 0
         for start in range(0, n_train, batch_sz):
             stop = min(n_train, start + batch_sz)
@@ -1784,8 +1841,14 @@ def train_nnue_packed_npz(
                 t_b = targ_all_t[row_idx].to(device, non_blocking=True)
                 batch_w = wt_all_t[row_idx].to(device, non_blocking=True) if wt_all_t is not None else None
             optimizer.zero_grad(set_to_none=True)
-            eval_cp = net.forward_padded(s_b, n_b)
-            loss = wdl_sigmoid_mse(eval_cp, t_b, batch_w, scale=config.wdl_scale)
+            eval_cp = forward_fn(s_b, n_b)
+            loss = wdl_sigmoid_mse(
+                eval_cp,
+                t_b,
+                batch_w,
+                scale=config.wdl_scale,
+                loss_power=config.loss_power,
+            )
             loss.backward()
             optimizer.step()
             scheduler.step()
@@ -1799,12 +1862,23 @@ def train_nnue_packed_npz(
                     global_step=global_step,
                     last_ema_step=last_ema_step,
                 )
+            loss_det = loss.detach()
             global_step += 1
-            val = float(loss.detach().cpu().item())
-            losses.append(val)
-            ep_loss_sum += val
+            ep_loss_t.add_(loss_det)
+            chunk_loss_t.add_(loss_det)
+            chunk_batches += 1
             ep_batches += 1
+            if (
+                chunk_batches >= 64
+                or stop == n_train
+                or (epochs == 1 and steps_per_epoch >= 2 and ep_batches == steps_per_epoch // 2)
+            ):
+                losses.append(float((chunk_loss_t / float(chunk_batches)).item()))
+                chunk_loss_t.zero_()
+                chunk_batches = 0
 
+        ep_sec = max(1e-6, time.perf_counter() - t_ep)
+        samples_s = float(n_train) / ep_sec
         if n_val > 0:
             net.eval()
             live_state: dict[str, Tensor] | None = None
@@ -1812,7 +1886,7 @@ def train_nnue_packed_npz(
                 live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
                 net.load_state_dict(ema_bundle[0])
                 net.clamp_quant_ranges()
-            val_sq = 0.0
+            val_sq_t = torch.zeros((), device=device)
             with torch.no_grad():
                 for v0 in range(0, n_val, batch_sz):
                     v1 = min(n_val, v0 + batch_sz)
@@ -1827,12 +1901,13 @@ def train_nnue_packed_npz(
                         vt = targ_all_t[vrow].to(device, non_blocking=True)
                     v_cp = net.forward_padded(vs, vn)
                     v_pred = torch.sigmoid(v_cp / config.wdl_scale)
-                    val_sq += float((v_pred - vt).square().sum().cpu().item())
-            val_mse = val_sq / float(n_val)
+                    val_sq_t.add_((v_pred - vt).square().sum())
+            val_mse = float(val_sq_t.item()) / float(n_val)
             if val_mse < best_val_loss:
                 best_val_loss = val_mse
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
             if epoch == 1 or epoch == epochs or epoch % 5 == 0:
+                ep_mean = float((ep_loss_t / float(max(1, ep_batches))).item())
                 q_cp = net.evaluate_fen_cp(
                     "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
                 )
@@ -1840,13 +1915,19 @@ def train_nnue_packed_npz(
                     "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
                 )
                 print(
-                    f"[nnue ep {epoch:02d}/{epochs}] train_mse={ep_loss_sum / max(1, ep_batches):.6f} "
-                    f"val_mse={val_mse:.6f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
+                    f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_mean:.6f} "
+                    f"val_mse={val_mse:.6f} samples_s={samples_s:,.0f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
                     flush=True,
                 )
             if live_state is not None:
                 net.load_state_dict(live_state)
                 del live_state
+        elif epoch == 1 or epoch == epochs or epoch % 5 == 0:
+            ep_mean = float((ep_loss_t / float(max(1, ep_batches))).item())
+            print(
+                f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_mean:.6f} samples_s={samples_s:,.0f}",
+                flush=True,
+            )
 
     if best_state is not None:
         net.load_state_dict(best_state)
@@ -1872,6 +1953,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--loss-power", type=float, default=2.0)
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA forward_padded")
     parser.add_argument("--l1-size", type=int, default=None)
     parser.add_argument("--pairwise", action="store_true", help="Enable FNNUE004 Pairwise SCReLU")
     parser.add_argument("--buckets", type=int, choices=(1, OUTPUT_BUCKETS), default=1)
@@ -1887,6 +1970,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         lr=args.lr,
         weight_decay=args.weight_decay,
         ema_decay=args.ema_decay,
+        loss_power=args.loss_power,
+        compile_model=args.compile,
         seed=args.seed,
         device=args.device,
     )
