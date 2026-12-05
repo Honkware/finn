@@ -840,7 +840,7 @@ impl TacticalSearcher {
                 for to in from.iter_mut() {
                     for ft in to.iter_mut() {
                         for entry in ft.iter_mut() {
-                            *entry >>= 2;
+                            *entry >>= 1;
                         }
                     }
                 }
@@ -849,31 +849,19 @@ impl TacticalSearcher {
         for pc in self.capture_hist.iter_mut() {
             for to in pc.iter_mut() {
                 for entry in to.iter_mut() {
-                    *entry >>= 2;
+                    *entry >>= 1;
                 }
             }
-        }
-        for entry in self.cont_hist.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist2.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist4.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist6.iter_mut() {
-            *entry >>= 2;
         }
         for ply_t in self.low_ply_hist.iter_mut() {
             for from_t in ply_t.iter_mut() {
                 for entry in from_t.iter_mut() {
-                    *entry >>= 2;
+                    *entry >>= 1;
                 }
             }
         }
         for entry in self.pawn_hist.iter_mut() {
-            *entry >>= 2;
+            *entry >>= 1;
         }
     }
 
@@ -2272,9 +2260,12 @@ impl TacticalSearcher {
         out_scores: &mut [i32],
     ) {
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+        let pawn_threats = enemy_pawn_attacks(pos);
         for (i, &mv) in moves.iter().enumerate() {
-            let ft = usize::from((opp_threats & mv.from().bit()) != 0);
-            let tt = usize::from((opp_threats & mv.to().bit()) != 0);
+            let from_bit = mv.from().bit();
+            let to_bit = mv.to().bit();
+            let ft = usize::from((opp_threats & from_bit) != 0);
+            let tt = usize::from((opp_threats & to_bit) != 0);
             let main_h = self.threat_hist[side_i][mv.from().index()][mv.to().index()][ft][tt] as i32;
             let low_h = if ply < 4 {
                 (self.low_ply_hist[ply][mv.from().index()][mv.to().index()] as i32) * 2
@@ -2327,8 +2318,10 @@ impl TacticalSearcher {
             } else {
                 0
             };
-            out_scores[i] = (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
-                .clamp(-400_000, 400_000);
+            let pt_bonus = pawn_threat_quiet_bonus(cur_p6, from_bit, to_bit, pawn_threats);
+            out_scores[i] =
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pt_bonus)
+                    .clamp(-400_000, 400_000);
         }
     }
 
@@ -2383,6 +2376,7 @@ impl TacticalSearcher {
         };
         let use_root_priors = ply == 0 && !self.root_priors.is_empty();
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+        let pawn_threats = enemy_pawn_attacks(pos);
 
         for (i, &mv) in moves.iter().enumerate() {
             if mv == tt_move {
@@ -2415,8 +2409,10 @@ impl TacticalSearcher {
             } else if mv == countermove {
                 820_000
             } else {
-                let ft = usize::from((opp_threats & mv.from().bit()) != 0);
-                let tt = usize::from((opp_threats & mv.to().bit()) != 0);
+                let from_bit = mv.from().bit();
+                let to_bit = mv.to().bit();
+                let ft = usize::from((opp_threats & from_bit) != 0);
+                let tt = usize::from((opp_threats & to_bit) != 0);
                 let main_h =
                     self.threat_hist[side_i][mv.from().index()][mv.to().index()][ft][tt] as i32;
                 let low_h = if ply < 4 {
@@ -2471,7 +2467,8 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
+                let pt_bonus = pawn_threat_quiet_bonus(cur_p6, from_bit, to_bit, pawn_threats);
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pt_bonus)
                     .clamp(-400_000, 400_000)
             };
 
@@ -2484,6 +2481,33 @@ impl TacticalSearcher {
 
             out_scores[i] = score;
         }
+    }
+}
+
+#[inline]
+fn enemy_pawn_attacks(pos: &Position) -> u64 {
+    let them = pos.side.flip();
+    let pawns = pos.color_bb[them.index()] & pos.piece_bb[Piece::Pawn.index()];
+    const NOT_A: u64 = !0x0101_0101_0101_0101;
+    const NOT_H: u64 = !0x8080_8080_8080_8080;
+    if them == Color::White {
+        ((pawns & NOT_A) << 7) | ((pawns & NOT_H) << 9)
+    } else {
+        ((pawns & NOT_H) >> 7) | ((pawns & NOT_A) >> 9)
+    }
+}
+
+#[inline]
+fn pawn_threat_quiet_bonus(cur_p6: usize, from_bit: u64, to_bit: u64, pawn_threats: u64) -> i32 {
+    const PAWN_THREAT_VAL: [i32; 6] = [0, 8_192, 8_192, 12_288, 16_384, 0];
+    let p_from = (pawn_threats & from_bit) != 0;
+    let p_to = (pawn_threats & to_bit) != 0;
+    if p_from && !p_to {
+        PAWN_THREAT_VAL[cur_p6]
+    } else if p_to {
+        -PAWN_THREAT_VAL[cur_p6]
+    } else {
+        0
     }
 }
 
