@@ -296,18 +296,21 @@ def _query_chunk_with_engine(
 def build_oracle_shards(
     samples: Sequence[OracleSample],
     *,
-    out_tf_npz: Path,
+    out_tf_npz: Path | None = None,
     out_nnue_npz: Path | None = None,
     policy_temp_cp: float = 60.0,
     sparse_top_k: int = 32,
 ) -> dict[str, float]:
     """Encode Stockfish MultiPV-4 samples into bitpacked Transformer and FNNUE005 CSR .npz shards."""
+    if out_tf_npz is None and out_nnue_npz is None:
+        raise ValueError("at least one of out_tf_npz or out_nnue_npz must be provided")
     temp_cp = max(10.0, float(policy_temp_cp))
     planes_list: list[np.ndarray] = []
     tf_wdl_list: list[np.ndarray] = []
     pol_list: list[np.ndarray] = []
     mlh_list: list[float] = []
     weight_list: list[float] = []
+    records_count = 0
 
     w_idx: list[int] = []
     w_offsets: list[int] = [0]
@@ -319,20 +322,6 @@ def build_oracle_shards(
     nnue_weight_list: list[float] = []
 
     for smp in samples:
-        parts = smp.fen.split()
-        is_black = parts[1] == "b"
-        max_cp = max(cp for _, cp in smp.pv_moves)
-        pol = np.zeros(POLICY_SIZE, dtype=np.float32)
-        for mv_uci, cp in smp.pv_moves:
-            idx = uci_to_policy_index(mv_uci, black_to_move=is_black)
-            if idx is None or not (0 <= idx < POLICY_SIZE):
-                continue
-            pol[idx] += math.exp(max(-40.0, min(0.0, (cp - max_cp) / temp_cp)))
-        pol_sum = float(pol.sum())
-        if pol_sum <= 0.0 or not math.isfinite(pol_sum):
-            continue
-        pol /= pol_sum
-
         w, d, l = smp.wdl
         wdl_arr = np.asarray([w, d, l], dtype=np.float32)
         w_sum = float(wdl_arr.sum())
@@ -340,30 +329,47 @@ def build_oracle_shards(
             continue
         wdl_arr /= w_sum
 
-        try:
-            if smp.history_fens:
-                planes_arr, _ = encode_history_fens_planes(smp.history_fens)
-            else:
-                planes_arr, _ = encode_fen_planes(smp.fen)
-        except ValueError:
-            continue
-
         sf_q = float(wdl_arr[0] - wdl_arr[2])
         if smp.gpu_q is not None and math.isfinite(smp.gpu_q):
             sample_w = float(max(2.0, min(8.0, 2.0 + 6.0 * abs(float(smp.gpu_q) - sf_q))))
         else:
             sample_w = 2.0
 
-        planes_list.append(planes_arr)
-        tf_wdl_list.append(wdl_arr)
-        pol_list.append(pol)
-        mlh_list.append(float(max(1.0, min(120.0, smp.mlh))))
-        weight_list.append(sample_w)
+        if out_tf_npz is not None:
+            parts = smp.fen.split()
+            is_black = parts[1] == "b"
+            max_cp = max(cp for _, cp in smp.pv_moves)
+            pol = np.zeros(POLICY_SIZE, dtype=np.float32)
+            for mv_uci, cp in smp.pv_moves:
+                idx = uci_to_policy_index(mv_uci, black_to_move=is_black)
+                if idx is None or not (0 <= idx < POLICY_SIZE):
+                    continue
+                pol[idx] += math.exp(max(-40.0, min(0.0, (cp - max_cp) / temp_cp)))
+            pol_sum = float(pol.sum())
+            if pol_sum <= 0.0 or not math.isfinite(pol_sum):
+                continue
+            pol /= pol_sum
+
+            try:
+                if smp.history_fens:
+                    planes_arr, _ = encode_history_fens_planes(smp.history_fens)
+                else:
+                    planes_arr, _ = encode_fen_planes(smp.fen)
+            except ValueError:
+                continue
+
+            planes_list.append(planes_arr)
+            tf_wdl_list.append(wdl_arr)
+            pol_list.append(pol)
 
         if out_nnue_npz is not None:
             try:
                 wf, bf, stm = extract_fen_features_v5(smp.fen)
             except ValueError:
+                if out_tf_npz is not None and planes_list:
+                    planes_list.pop()
+                    tf_wdl_list.pop()
+                    pol_list.pop()
                 continue
             w_idx.extend(wf)
             b_idx.extend(bf)
@@ -375,27 +381,32 @@ def build_oracle_shards(
             nnue_wdl_list.append(float(max(1e-4, min(1.0 - 1e-4, float(wdl_arr[0] + 0.5 * wdl_arr[1])))))
             nnue_weight_list.append(sample_w)
 
-    if not planes_list:
+        mlh_list.append(float(max(1.0, min(120.0, smp.mlh))))
+        weight_list.append(sample_w)
+        records_count += 1
+
+    if records_count == 0:
         return {"records": 0.0}
 
-    out_tf_npz.parent.mkdir(parents=True, exist_ok=True)
-    planes_all = np.stack(planes_list, axis=0)
-    p_bits, p_tail = pack_planes_bitpacked(planes_all)
-    pol_dense = np.stack(pol_list, axis=0)
-    pol_idx, pol_prob = pack_sparse_policy(pol_dense, top_k=sparse_top_k)
+    if out_tf_npz is not None and planes_list:
+        out_tf_npz.parent.mkdir(parents=True, exist_ok=True)
+        planes_all = np.stack(planes_list, axis=0)
+        p_bits, p_tail = pack_planes_bitpacked(planes_all)
+        pol_dense = np.stack(pol_list, axis=0)
+        pol_idx, pol_prob = pack_sparse_policy(pol_dense, top_k=sparse_top_k)
 
-    tf_tmp = out_tf_npz.with_name(f".{out_tf_npz.stem}.tmp.npz")
-    np.savez(
-        tf_tmp,
-        planes_bits=p_bits,
-        planes_tail=p_tail,
-        wdl=np.stack(tf_wdl_list, axis=0),
-        policy_idx=pol_idx,
-        policy_prob=pol_prob,
-        mlh=np.asarray(mlh_list, dtype=np.float32),
-        weight=np.asarray(weight_list, dtype=np.float32),
-    )
-    os.replace(tf_tmp, out_tf_npz)
+        tf_tmp = out_tf_npz.with_name(f".{out_tf_npz.stem}.tmp.npz")
+        np.savez(
+            tf_tmp,
+            planes_bits=p_bits,
+            planes_tail=p_tail,
+            wdl=np.stack(tf_wdl_list, axis=0),
+            policy_idx=pol_idx,
+            policy_prob=pol_prob,
+            mlh=np.asarray(mlh_list, dtype=np.float32),
+            weight=np.asarray(weight_list, dtype=np.float32),
+        )
+        os.replace(tf_tmp, out_tf_npz)
 
     if out_nnue_npz is not None and stm_list:
         out_nnue_npz.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +426,7 @@ def build_oracle_shards(
         os.replace(nnue_tmp, out_nnue_npz)
 
     return {
-        "records": float(len(planes_list)),
+        "records": float(records_count),
         "mean_weight": float(np.mean(weight_list)),
         "mean_mlh": float(np.mean(mlh_list)),
         "nnue_records": float(len(stm_list)),
@@ -426,7 +437,7 @@ def generate_sf19_oracle(
     *,
     sf_bin: str,
     inputs: Sequence[Path],
-    out_tf_npz: Path,
+    out_tf_npz: Path | None = None,
     out_nnue_npz: Path | None = None,
     workers: int = 44,
     nodes: int = 120_000,
@@ -437,6 +448,8 @@ def generate_sf19_oracle(
     hash_mb: int = 32,
     seed: int = 2026,
 ) -> dict[str, float]:
+    if out_tf_npz is None and out_nnue_npz is None:
+        raise ValueError("at least one of out_tf_npz or out_nnue_npz must be provided")
     candidates = collect_candidates(inputs, max_positions=max_positions, seed=seed)
     if not candidates:
         raise ValueError("no valid positions found across oracle inputs")
@@ -480,7 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="44-core SF19 MultiPV-4 UCI oracle shard generator")
     ap.add_argument("--sf-bin", default="/content/bench/sf19")
     ap.add_argument("--inputs", type=Path, nargs="+", required=True)
-    ap.add_argument("--out-tf-npz", type=Path, required=True)
+    ap.add_argument("--out-tf-npz", type=Path, default=None)
     ap.add_argument("--out-nnue-npz", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=44)
     ap.add_argument("--nodes", type=int, default=120_000)
@@ -491,6 +504,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--hash-mb", type=int, default=32)
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args(argv)
+    if args.out_tf_npz is None and args.out_nnue_npz is None:
+        ap.error("at least one of --out-tf-npz or --out-nnue-npz must be provided")
     st = generate_sf19_oracle(
         sf_bin=args.sf_bin,
         inputs=args.inputs,

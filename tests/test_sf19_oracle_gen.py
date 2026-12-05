@@ -111,3 +111,33 @@ def test_collect_prioritizes_disagree_and_mock_uci(tmp_path: Path) -> None:
     with np.load(out_nnue) as z:
         assert int(np.asarray(z["feature_version"]).item()) == 5
         assert z["wdl"].shape == (2,)
+
+    out_nnue_only = tmp_path / "mock_v5_only.npz"
+    st2 = generate_sf19_oracle(
+        sf_bin=str(fake_sf),
+        inputs=[jl, epd],
+        out_tf_npz=None,
+        out_nnue_npz=out_nnue_only,
+        workers=1,
+        nodes=1000,
+        multipv=1,
+        max_positions=2,
+    )
+    assert st2["nnue_records"] == 2.0
+    assert out_nnue_only.is_file()
+
+    from train.train_nnue import main as nnue_main
+    ckpt1 = tmp_path / "nnue1.pt"
+    out1 = tmp_path / "nnue1.fnnue"
+    assert nnue_main([
+        str(out_nnue_only), "--arch", "v5", "--l1-size", "64", "--epochs", "1",
+        "--batch-size", "2", "--save-ckpt", str(ckpt1), "--out", str(out1), "--device", "cpu",
+    ]) == 0
+    ckpt2 = tmp_path / "nnue2.pt"
+    out2 = tmp_path / "nnue2.fnnue"
+    assert nnue_main([
+        str(out_nnue_only), "--arch", "v5", "--l1-size", "64", "--init-ckpt", str(ckpt1),
+        "--epochs", "1", "--batch-size", "2", "--save-ckpt", str(ckpt2), "--out", str(out2), "--device", "cpu",
+    ]) == 0
+    assert out2.is_file()
+

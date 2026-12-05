@@ -1946,6 +1946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("shards", nargs="+", type=Path, help="Input JSONL or .npz shard paths")
     parser.add_argument("--out", type=Path, required=True, help="Output .fnnue file path")
     parser.add_argument("--save-ckpt", type=Path, default=None, help="Optional .pt checkpoint output path")
+    parser.add_argument("--init-ckpt", type=Path, default=None, help="Optional .pt checkpoint to warm-start from")
     parser.add_argument("--arch", type=str, choices=("v4", "v5"), default="v4")
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=8)
@@ -1986,11 +1987,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_buckets = OUTPUT_BUCKETS if (args.pairwise or king_buckets == KING_BUCKETS) else args.buckets
         pairwise = args.pairwise
 
+    warm_model: DeepThreatNnue | None = None
+    if args.init_ckpt is not None:
+        if args.arch != "v5":
+            raise ValueError("--init-ckpt currently requires --arch v5")
+        ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
+        ckpt_l1 = int(ckpt["l1_size"])
+        ckpt_buckets = int(ckpt["num_buckets"])
+        if ckpt_l1 != l1_size or ckpt_buckets != num_buckets:
+            raise ValueError(
+                f"--init-ckpt shape mismatch: got l1={ckpt_l1}, buckets={ckpt_buckets}, expected l1={l1_size}, buckets={num_buckets}"
+            )
+        warm_model = DeepThreatNnue(l1_size=ckpt_l1, num_buckets=ckpt_buckets)
+        warm_model.load_state_dict(ckpt["model"], strict=True)
+        warm_model.clamp_quant_ranges()
+
     if all(p.suffix == ".npz" for p in args.shards):
         model, losses = train_nnue_packed_npz(
             args.shards,
             cfg,
             epochs=args.epochs,
+            model=warm_model,
             num_buckets=num_buckets,
             king_buckets=king_buckets,
             l1_size=l1_size,
@@ -2005,13 +2022,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.shards, max_samples=args.max_samples, king_buckets=king_buckets
         )
         init_model: ThreatNnue | DeepThreatNnue = (
-            DeepThreatNnue(l1_size=l1_size, num_buckets=num_buckets)
-            if args.arch == "v5"
-            else ThreatNnue(
-                l1_size=l1_size,
-                num_buckets=num_buckets,
-                king_buckets=king_buckets,
-                pairwise=pairwise,
+            warm_model
+            if warm_model is not None
+            else (
+                DeepThreatNnue(l1_size=l1_size, num_buckets=num_buckets)
+                if args.arch == "v5"
+                else ThreatNnue(
+                    l1_size=l1_size,
+                    num_buckets=num_buckets,
+                    king_buckets=king_buckets,
+                    pairwise=pairwise,
+                )
             )
         )
         model, losses = train_nnue(samples, cfg, model=init_model)
