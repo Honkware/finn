@@ -1820,7 +1820,10 @@ impl TacticalSearcher {
                         if ply > 0 {
                             self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         }
-                        let bonus = ((depth as i32) * (depth as i32) * 16).min(2_048);
+                        let bd = (depth as i32) + i32::from(score > beta + 80);
+                        let bonus = (12 * bd * bd + 140 * bd - 80).clamp(16, 2_048);
+                        let malus = (14 * (depth as i32) * (depth as i32) + 100 * (depth as i32))
+                            .clamp(16, 2_048);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
                                 self.killers[ply][1] = self.killers[ply][0];
@@ -1886,20 +1889,20 @@ impl TacticalSearcher {
                                 update_hist_i16(
                                     &mut self.threat_hist[side_i][qmv.from().index()]
                                         [qmv.to().index()][qft as usize][qtt as usize],
-                                    -bonus,
+                                    -malus,
                                 );
                                 if ply < 4 {
                                     update_hist_i16(
                                         &mut self.low_ply_hist[ply][qmv.from().index()]
                                             [qmv.to().index()],
-                                        -bonus,
+                                        -malus,
                                     );
                                 }
                                 let q_pc12 = side_i * 6 + qp6 as usize;
                                 update_hist_i16(
                                     &mut self.pawn_hist
                                         [pawn_h_base + q_pc12 * 64 + qmv.to().index()],
-                                    -bonus,
+                                    -malus,
                                 );
                                 if prev_pc12 < 12 {
                                     let idx = cont_hist_idx(
@@ -1908,7 +1911,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist[idx], -bonus);
+                                    update_hist_i16(&mut self.cont_hist[idx], -malus);
                                 }
                                 if prev2_pc12 < 12 {
                                     let idx2 = cont_hist_idx(
@@ -1917,7 +1920,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist2[idx2], -bonus);
+                                    update_hist_i16(&mut self.cont_hist2[idx2], -malus);
                                 }
                                 if prev4_pc12 < 12 {
                                     let idx4 = cont_hist_idx(
@@ -1926,7 +1929,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist4[idx4], -bonus);
+                                    update_hist_i16(&mut self.cont_hist4[idx4], -malus);
                                 }
                                 if prev6_pc12 < 12 {
                                     let idx6 = cont_hist_idx(
@@ -1935,7 +1938,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist6[idx6], -bonus);
+                                    update_hist_i16(&mut self.cont_hist6[idx6], -malus);
                                 }
                             }
                         } else {
