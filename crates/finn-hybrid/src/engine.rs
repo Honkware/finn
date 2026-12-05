@@ -1479,8 +1479,8 @@ impl HybridEngine {
         }
 
         let neural_lmr_bias = if root_gpu_valid {
-            ((root_entropy - 1.65) * 240.0 - (root_sigma - 0.25) * 180.0)
-                .clamp(-220.0, 220.0)
+            ((root_entropy - 1.65) * 200.0 - (root_sigma - 0.25) * 120.0)
+                .clamp(-64.0, 160.0)
                 .round() as i32
         } else {
             0
@@ -1685,8 +1685,8 @@ impl HybridEngine {
                 }
                 if tr.last_drop_cp >= 35 {
                     mult *= 1.30;
-                } else if tr.depth >= 11 && tr.stable_depths >= 5 && tr.max_recent_swing <= 15 {
-                    mult *= 0.68;
+                } else if tr.depth >= 12 && tr.stable_depths >= 6 && tr.max_recent_swing <= 12 {
+                    mult *= 0.80;
                 }
                 let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
                 Some(limits.max_time_ms.map_or(dyn_ms, |h| dyn_ms.min(h)))
@@ -1718,8 +1718,8 @@ impl HybridEngine {
         };
 
         // Contested-root Blackwell micro-burst tie-breaker: when multiple distinct SMP candidates
-        // sit within 30cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
-        // to 4 child positions and fuse GPU strategic intuition with calibrated AB scores.
+        // sit within 18cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
+        // to 4 child positions and break near-ties only on confident high-margin GPU preference.
         let elapsed_after_ab = start.elapsed().as_millis() as u64;
         let within_hard_budget = limits
             .max_time_ms
@@ -1733,7 +1733,7 @@ impl HybridEngine {
                 if !root_pos.is_legal_move(cand.best_move) {
                     continue;
                 }
-                if (final_snap.score_cp - cand.score_cp).abs() <= 30
+                if (final_snap.score_cp - cand.score_cp).abs() <= 18
                     && !contested.iter().any(|c| c.best_move == cand.best_move)
                 {
                     contested.push(cand);
@@ -1802,7 +1802,7 @@ impl HybridEngine {
                         let mut best_idx = 0usize;
                         let mut best_q = leader_q;
                         for (i, &valid) in eval_valid.iter().enumerate().take(k).skip(1) {
-                            if !valid {
+                            if !valid || evals_buf[i].uncertainty > 0.24 {
                                 continue;
                             }
                             let q = eval_fused(i);
@@ -1811,7 +1811,7 @@ impl HybridEngine {
                                 best_idx = i;
                             }
                         }
-                        if best_idx != 0 && best_q >= leader_q + 0.025 {
+                        if best_idx != 0 && best_q >= leader_q + 0.040 {
                             final_snap = contested[best_idx];
                         }
                     }

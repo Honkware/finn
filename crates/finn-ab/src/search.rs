@@ -77,6 +77,7 @@ pub struct TacticalSearcher {
     cont_corr: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
+    cutoff_cnt: [u8; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
     path_floor: [usize; MAX_PLY + 8],
     move_piece12: [u8; MAX_PLY + 4],
@@ -159,6 +160,7 @@ impl TacticalSearcher {
             cont_corr,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
+            cutoff_cnt: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
             path_floor: [0; MAX_PLY + 8],
             move_piece12: [NO_PREV_PIECE; MAX_PLY + 4],
@@ -1127,51 +1129,70 @@ impl TacticalSearcher {
         {
             let pc_beta = (beta + 200).min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
-            let see_threshold = (pc_beta - corrected_eval).max(0);
-            let mut pc_moves = MoveList::new();
-            pos.generate_tactical_moves(&mut pc_moves);
-            for &mv in pc_moves.as_slice() {
-                if !mv.is_capture() && !mv.is_promotion() {
-                    continue;
-                }
-                if !see_ge(pos, mv, see_threshold) {
-                    continue;
-                }
-                let undo = pos.make_move(mv);
-                self.tt.prefetch(pos.hash);
-                self.mark_acc_move(ply + 1, mv, *pos);
-                self.path_floor[ply + 1] = ply + 1;
-                self.move_piece12[ply + 1] = NO_PREV_PIECE;
-                self.move_to[ply + 1] = 0;
-
-                let mut pc_score = -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
-                if !self.aborted && pc_score >= pc_beta {
-                    pc_score = -self.pvs(
+            let tt_blocks_pc = tt_hit.is_some_and(|e| {
+                e.depth >= pc_depth
+                    && score_from_tt(e.score, ply) < pc_beta
+                    && matches!(e.bound, ProbeBound::Upper | ProbeBound::Exact)
+            });
+            if !tt_blocks_pc {
+                let see_threshold = (pc_beta - corrected_eval).max(0);
+                let mut pc_moves = MoveList::new();
+                pos.generate_tactical_moves(&mut pc_moves);
+                let pc_len = pc_moves.len();
+                let mut pc_scores = [0i32; 256];
+                if pc_len > 0 {
+                    self.score_noisy_moves(
                         pos,
-                        ply + 1,
-                        pc_depth,
-                        -pc_beta,
-                        -pc_beta + 1,
-                        true,
-                        !cut_node,
-                        stop,
+                        side_i,
+                        pc_moves.as_slice(),
+                        &mut pc_scores[..pc_len],
                     );
                 }
-                pos.unmake_move(mv, undo);
-                if self.aborted {
-                    return 0;
-                }
-                if pc_score >= pc_beta {
-                    self.tt.store(
-                        pos.hash,
-                        mv,
-                        score_to_tt(pc_score, ply),
-                        pc_depth + 1,
-                        ProbeBound::Lower,
-                        raw_static_eval,
-                        tt_pv,
-                    );
-                    return pc_score;
+                for i in 0..pc_len {
+                    pick_best_move(pc_moves.as_mut_slice(), &mut pc_scores[..pc_len], i);
+                    let mv = pc_moves.as_slice()[i];
+                    if !mv.is_capture() && !mv.is_promotion() {
+                        continue;
+                    }
+                    if !see_ge(pos, mv, see_threshold) {
+                        continue;
+                    }
+                    let undo = pos.make_move(mv);
+                    self.tt.prefetch(pos.hash);
+                    self.mark_acc_move(ply + 1, mv, *pos);
+                    self.path_floor[ply + 1] = ply + 1;
+                    self.move_piece12[ply + 1] = NO_PREV_PIECE;
+                    self.move_to[ply + 1] = 0;
+
+                    let mut pc_score = -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
+                    if !self.aborted && pc_score >= pc_beta {
+                        pc_score = -self.pvs(
+                            pos,
+                            ply + 1,
+                            pc_depth,
+                            -pc_beta,
+                            -pc_beta + 1,
+                            true,
+                            !cut_node,
+                            stop,
+                        );
+                    }
+                    pos.unmake_move(mv, undo);
+                    if self.aborted {
+                        return 0;
+                    }
+                    if pc_score >= pc_beta {
+                        self.tt.store(
+                            pos.hash,
+                            mv,
+                            score_to_tt(pc_score, ply),
+                            pc_depth + 1,
+                            ProbeBound::Lower,
+                            raw_static_eval,
+                            tt_pv,
+                        );
+                        return pc_score;
+                    }
                 }
             }
         }
@@ -1185,6 +1206,8 @@ impl TacticalSearcher {
         {
             depth -= 1;
         }
+
+        self.cutoff_cnt[ply + 1] = 0;
 
         let mut best_score = -MATE_SCORE - 1;
         let mut best_move = Move::NONE;
@@ -1559,6 +1582,7 @@ impl TacticalSearcher {
                         }
                         - if ply == 0 { 512 } else { 0 }
                         + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
+                        + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
                         - (hist_score * 1024 / 10_000).clamp(-2048, 2048)
                 } else if !mv.is_promotion() {
@@ -1695,6 +1719,9 @@ impl TacticalSearcher {
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
+                        if ply > 0 {
+                            self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
+                        }
                         let bonus = ((depth as i32) * (depth as i32) * 16).min(2_048);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
