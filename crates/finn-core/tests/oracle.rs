@@ -470,3 +470,50 @@ fn is_legal_move_matches_movegen_exhaustively() {
         }
     }
 }
+
+#[test]
+fn check_info_gives_check_matches_make_move_exhaustively() {
+    let fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "8/4P3/8/4k3/8/8/8/4K3 w - - 0 1",              // promotion through vacated pawn square
+        "3k4/8/8/8/8/8/8/R3K2R w KQ - 0 1",             // queenside castling rook check
+        "5k2/8/8/8/8/8/8/R3K2R w KQ - 0 1",             // kingside castling rook check
+        "8/8/8/1k1pP2R/8/8/8/4K3 w - d6 0 1",           // EP horizontal discovered check
+        "k7/8/8/3pP3/8/5B2/8/4K3 w - d6 0 1",           // EP diagonal discovered check
+        "4k3/8/4N3/4R3/8/8/4P3/4K3 w - - 0 1",          // direct & discovered check
+    ];
+    let mut list = MoveList::new();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+
+    for fen in fens {
+        let mut pos = Position::from_fen(fen).unwrap();
+        for _ in 0..200 {
+            pos.generate_legal_moves(&mut list);
+            if list.is_empty() || pos.is_fifty_move_draw() || pos.is_insufficient_material() {
+                break;
+            }
+            let ci = pos.check_info();
+            for &mv in list.as_slice() {
+                let (_, mover) = pos.piece_on(mv.from()).unwrap();
+                let fast = ci.gives_check(&pos, mv, mover);
+                let u = pos.make_move(mv);
+                let exact = pos.in_check();
+                pos.unmake_move(mv, u);
+                assert_eq!(
+                    fast, exact,
+                    "gives_check mismatch on FEN {} for move {} ({:?})",
+                    pos.to_fen(),
+                    mv.to_uci(),
+                    mv.kind()
+                );
+            }
+            let pick = list.as_slice()[(rng.next_u64() as usize) % list.len()];
+            pos.make_move(pick);
+        }
+    }
+}
+

@@ -12,6 +12,6 @@ pub use encode::{
     move_to_policy_idx, policy_idx_to_move_coords,
 };
 pub use position::{
-    CASTLE_BK, CASTLE_BQ, CASTLE_WK, CASTLE_WQ, NO_EP, Position, UndoInfo,
+    CASTLE_BK, CASTLE_BQ, CASTLE_WK, CASTLE_WQ, CheckInfo, NO_EP, Position, UndoInfo,
 };
 pub use types::{Color, Move, MoveKind, MoveList, Piece, Square};
