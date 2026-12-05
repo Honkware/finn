@@ -2303,9 +2303,12 @@ impl TacticalSearcher {
         out_scores: &mut [i32],
     ) {
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+        let pawn_threats = enemy_pawn_attacks(pos);
         for (i, &mv) in moves.iter().enumerate() {
-            let ft = usize::from((opp_threats & mv.from().bit()) != 0);
-            let tt = usize::from((opp_threats & mv.to().bit()) != 0);
+            let from_bit = mv.from().bit();
+            let to_bit = mv.to().bit();
+            let ft = usize::from((opp_threats & from_bit) != 0);
+            let tt = usize::from((opp_threats & to_bit) != 0);
             let main_h = self.threat_hist[side_i][mv.from().index()][mv.to().index()][ft][tt] as i32;
             let low_h = if ply < 4 {
                 (self.low_ply_hist[ply][mv.from().index()][mv.to().index()] as i32) * 2
@@ -2358,14 +2361,8 @@ impl TacticalSearcher {
             } else {
                 0
             };
-            const THREAT_VAL: [i32; 6] = [0, 4_096, 4_096, 8_192, 16_384, 0];
-            let threat_bonus = if ft != 0 && tt == 0 {
-                THREAT_VAL[cur_p6]
-            } else if tt != 0 {
-                -THREAT_VAL[cur_p6]
-            } else {
-                0
-            };
+            let threat_bonus =
+                quiet_threat_bonus(cur_p6, from_bit, to_bit, ft != 0, tt != 0, pawn_threats);
             out_scores[i] =
                 (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
                     .clamp(-400_000, 400_000);
@@ -2423,6 +2420,7 @@ impl TacticalSearcher {
         };
         let use_root_priors = ply == 0 && !self.root_priors.is_empty();
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+        let pawn_threats = enemy_pawn_attacks(pos);
 
         for (i, &mv) in moves.iter().enumerate() {
             if mv == tt_move {
@@ -2455,8 +2453,10 @@ impl TacticalSearcher {
             } else if mv == countermove {
                 820_000
             } else {
-                let ft = usize::from((opp_threats & mv.from().bit()) != 0);
-                let tt = usize::from((opp_threats & mv.to().bit()) != 0);
+                let from_bit = mv.from().bit();
+                let to_bit = mv.to().bit();
+                let ft = usize::from((opp_threats & from_bit) != 0);
+                let tt = usize::from((opp_threats & to_bit) != 0);
                 let main_h =
                     self.threat_hist[side_i][mv.from().index()][mv.to().index()][ft][tt] as i32;
                 let low_h = if ply < 4 {
@@ -2511,14 +2511,8 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                const THREAT_VAL: [i32; 6] = [0, 4_096, 4_096, 8_192, 16_384, 0];
-                let threat_bonus = if ft != 0 && tt == 0 {
-                    THREAT_VAL[cur_p6]
-                } else if tt != 0 {
-                    -THREAT_VAL[cur_p6]
-                } else {
-                    0
-                };
+                let threat_bonus =
+                    quiet_threat_bonus(cur_p6, from_bit, to_bit, ft != 0, tt != 0, pawn_threats);
                 (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
                     .clamp(-400_000, 400_000)
             };
@@ -2532,6 +2526,45 @@ impl TacticalSearcher {
 
             out_scores[i] = score;
         }
+    }
+}
+
+#[inline]
+fn enemy_pawn_attacks(pos: &Position) -> u64 {
+    let them = pos.side.flip();
+    let pawns = pos.color_bb[them.index()] & pos.piece_bb[Piece::Pawn.index()];
+    const NOT_A: u64 = !0x0101_0101_0101_0101;
+    const NOT_H: u64 = !0x8080_8080_8080_8080;
+    if them == Color::White {
+        ((pawns & NOT_A) << 7) | ((pawns & NOT_H) << 9)
+    } else {
+        ((pawns & NOT_H) >> 7) | ((pawns & NOT_A) >> 9)
+    }
+}
+
+#[inline]
+fn quiet_threat_bonus(
+    cur_p6: usize,
+    from_bit: u64,
+    to_bit: u64,
+    from_threat: bool,
+    to_threat: bool,
+    pawn_threats: u64,
+) -> i32 {
+    const PAWN_THREAT_VAL: [i32; 6] = [0, 12_288, 12_288, 16_384, 24_576, 0];
+    const GEN_THREAT_VAL: [i32; 6] = [0, 4_096, 4_096, 8_192, 16_384, 0];
+    let p_from = (pawn_threats & from_bit) != 0;
+    let p_to = (pawn_threats & to_bit) != 0;
+    if p_from && !p_to {
+        PAWN_THREAT_VAL[cur_p6]
+    } else if p_to {
+        -PAWN_THREAT_VAL[cur_p6]
+    } else if from_threat && !to_threat {
+        GEN_THREAT_VAL[cur_p6]
+    } else if to_threat {
+        -GEN_THREAT_VAL[cur_p6]
+    } else {
+        0
     }
 }
 
