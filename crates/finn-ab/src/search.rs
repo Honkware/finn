@@ -1138,9 +1138,9 @@ impl TacticalSearcher {
         if !is_pv
             && !in_check
             && excluded == Move::NONE
-            && depth <= 3
+            && depth <= 4
             && alpha.abs() < MATE_THRESHOLD
-            && corrected_eval + 220 * (depth as i32) < alpha
+            && corrected_eval + 260 + 220 * (depth as i32) * (depth as i32) < alpha
         {
             let q = self.qsearch(pos, ply, 0, alpha, alpha + 1, stop);
             if self.aborted {
