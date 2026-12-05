@@ -29,6 +29,7 @@ struct UciOptions {
     syzygy_path: String,
     weights_file: String,
     nnue_file: String,
+    small_nnue_file: String,
     ponder: bool,
     own_book: bool,
 }
@@ -51,6 +52,7 @@ impl Default for UciOptions {
             syzygy_path: String::new(),
             weights_file: String::new(),
             nnue_file: String::new(),
+            small_nnue_file: String::new(),
             ponder: false,
             own_book: false,
         }
@@ -167,13 +169,22 @@ fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
         NnueWeights::bootstrap()
     };
 
+    let small_nnue = if !opts.small_nnue_file.is_empty() && opts.small_nnue_file != "<empty>" {
+        Some(
+            load_nnue_file(Path::new(&opts.small_nnue_file))
+                .map_err(|e| format!("load SmallNnueFile {}: {e}", opts.small_nnue_file))?,
+        )
+    } else {
+        None
+    };
+
     let tb = if !opts.syzygy_path.is_empty() && opts.syzygy_path != "<empty>" {
         SyzygyTablebase::open(&opts.syzygy_path)
     } else {
         SyzygyTablebase::empty()
     };
 
-    Ok(HybridEngine::new(cfg, backend, nnue, tb))
+    Ok(HybridEngine::new(cfg, backend, nnue, tb).with_small_nnue(small_nnue))
 }
 
 fn emit_line(line: &str) {
@@ -234,6 +245,7 @@ fn handle_uci() {
     emit_line("option name SyzygyPath type string default <empty>");
     emit_line("option name WeightsFile type string default <empty>");
     emit_line("option name NnueFile type string default <empty>");
+    emit_line("option name SmallNnueFile type string default <empty>");
     emit_line("option name Ponder type check default false");
     emit_line("option name OwnBook type check default false");
     emit_line("uciok");
@@ -352,6 +364,10 @@ fn handle_setoption(state: &mut UciState, line: &str) {
         }
         "nnuefile" => {
             state.opts.nnue_file = value;
+            state.dirty_engine = true;
+        }
+        "smallnnuefile" => {
+            state.opts.small_nnue_file = value;
             state.dirty_engine = true;
         }
         "ponder" => {
