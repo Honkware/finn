@@ -1080,7 +1080,11 @@ impl HybridEngine {
                 depth: init_ab_depth,
             });
 
+        let within_hard_budget = limits.max_time_ms.is_none_or(|h| {
+            (start.elapsed().as_millis() as u64).saturating_add(15) < h
+        });
         if self.config.cpu_threads > 0
+            && within_hard_budget
             && !self.mcgs.arena().node(root_id).bound_kind().is_proved()
             && !stop.load(Ordering::Relaxed)
         {
