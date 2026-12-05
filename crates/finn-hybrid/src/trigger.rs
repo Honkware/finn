@@ -102,9 +102,9 @@ pub fn should_promote_tier2_voi(
     node_flags: u8,
     bound_kind: BoundKind,
     ab_depth: u8,
-    _voi: f32,
-    _tier2_ratio: f32,
-    _ply: usize,
+    voi: f32,
+    tier2_ratio: f32,
+    ply: usize,
 ) -> bool {
     if (node_flags & FLAG_TIER2_DONE) != 0
         || bound_kind.is_proved()
@@ -112,7 +112,9 @@ pub fn should_promote_tier2_voi(
     {
         return false;
     }
-    eval.uncertainty >= config.tier2_uncertainty_tau || eval.policy_entropy >= config.tier2_entropy_tau
+    eval.uncertainty >= config.tier2_uncertainty_tau
+        || eval.policy_entropy >= config.tier2_entropy_tau
+        || (tier2_ratio < config.tier2_target_ratio && voi >= 0.22 && ply <= 8)
 }
 
 /// Inverse-variance Bayesian posterior blend between GPU Q and CPU alpha-beta score.
@@ -378,6 +380,31 @@ mod tests {
             0.20,
             0.04,
             2
+        ));
+        let quiet_eval = EvalOut {
+            uncertainty: 0.15,
+            policy_entropy: 1.5,
+            ..eval
+        };
+        assert!(should_promote_tier2_voi(
+            &cfg,
+            &quiet_eval,
+            0,
+            BoundKind::None,
+            0,
+            0.25,
+            0.05,
+            4
+        ));
+        assert!(!should_promote_tier2_voi(
+            &cfg,
+            &quiet_eval,
+            0,
+            BoundKind::None,
+            0,
+            0.25,
+            0.20,
+            4
         ));
     }
 

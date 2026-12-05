@@ -1212,14 +1212,14 @@ impl HybridEngine {
                     volatile,
                 );
 
-                let endgame_handoff = total_pieces <= 8
-                    && final_ab.depth >= 16
-                    && mcgs_ab_depth >= 10
+                let endgame_handoff = total_pieces <= 10
+                    && final_ab.depth >= 14
+                    && mcgs_ab_depth >= 8
                     && fused_ab_q > fused_mcgs_q + 0.04;
                 let tactical_rescue_handoff = final_ab.depth >= 12
                     && mcgs_ab_depth >= 7
-                    && mcgs_ab_parent_cp.is_some_and(|m_cp| final_ab.score_cp - m_cp >= 150)
-                    && fused_ab_q > fused_mcgs_q + 0.12;
+                    && mcgs_ab_parent_cp.is_some_and(|m_cp| final_ab.score_cp - m_cp >= 110)
+                    && fused_ab_q > fused_mcgs_q + 0.08;
 
                 if endgame_handoff || tactical_rescue_handoff {
                     best_move = final_ab.best_move;
