@@ -625,9 +625,11 @@ impl TacticalSearcher {
                 };
 
             let mut window = base_window;
+            let mut failed_high_cnt = 0u8;
             let mut iter_score;
             loop {
-                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
+                let adj_depth = cur_depth.saturating_sub(failed_high_cnt).max(1);
+                iter_score = self.pvs(&mut board, 0, adj_depth, alpha, beta, true, false, stop);
                 if self.aborted {
                     break;
                 }
@@ -638,6 +640,7 @@ impl TacticalSearcher {
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
+                    failed_high_cnt = 0;
                     window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
                     beta = if window >= 800 {
@@ -645,6 +648,7 @@ impl TacticalSearcher {
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
+                    failed_high_cnt = (failed_high_cnt + 1).min(3);
                     window = window.saturating_add(window / 3 + 2);
                 } else {
                     break;
@@ -1130,7 +1134,7 @@ impl TacticalSearcher {
                 + if tt_pv { 25 } else { 0 })
             .max(40);
             if corrected_eval - rfp_margin >= beta {
-                return corrected_eval;
+                return (corrected_eval + beta) / 2;
             }
         }
 
@@ -1214,7 +1218,7 @@ impl TacticalSearcher {
             && depth >= 5
             && beta.abs() < MATE_THRESHOLD
         {
-            let pc_beta = (beta + 200).min(MATE_THRESHOLD - 1);
+            let pc_beta = (beta + 200 - if improving { 45 } else { 0 }).min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
             let tt_blocks_pc = tt_hit.is_some_and(|e| {
                 e.depth >= pc_depth
