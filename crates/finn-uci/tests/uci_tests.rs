@@ -205,3 +205,42 @@ fn uci_ab_only_mode_finds_mate_and_searches_startpos() {
     );
 }
 
+#[test]
+fn uci_ab_primary_mode_finds_mate_and_searches_startpos() {
+    let lines = run_uci_session(&[
+        "uci",
+        "setoption name SearchMode value AbPrimary",
+        "setoption name Threads value 2",
+        "setoption name Hash value 16",
+        "isready",
+        "position fen 6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",
+        "go depth 4",
+        "position startpos",
+        "go movetime 80",
+        "quit",
+    ]);
+
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("option name SearchMode") && l.contains("var AbPrimary")),
+        "missing AbPrimary variant in SearchMode UCI option: {lines:?}"
+    );
+    let bestmoves: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("bestmove "))
+        .collect();
+    assert_eq!(bestmoves.len(), 2, "expected 2 bestmoves, got: {lines:?}");
+    assert!(
+        bestmoves[0].starts_with("bestmove d1d8"),
+        "AbPrimary expected back-rank mate d1d8, got: {}",
+        bestmoves[0]
+    );
+    assert!(
+        !bestmoves[1].contains("0000"),
+        "AbPrimary startpos returned null move: {}",
+        bestmoves[1]
+    );
+}
+
+

@@ -143,7 +143,7 @@ fn config_from_options(opts: &UciOptions) -> HybridConfig {
 
 fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
     let cfg = config_from_options(opts);
-    let backend = if opts.search_mode == SearchMode::Hybrid
+    let backend = if opts.search_mode != SearchMode::AbOnly
         && !opts.weights_file.is_empty()
         && opts.weights_file != "<empty>"
     {
@@ -219,7 +219,7 @@ fn format_info(info: &SearchInfo) -> String {
 fn handle_uci() {
     emit_line("id name Finn 0.1.0");
     emit_line("id author Honkware");
-    emit_line("option name SearchMode type combo default Hybrid var Hybrid var AbOnly");
+    emit_line("option name SearchMode type combo default Hybrid var Hybrid var AbPrimary var AbOnly");
     emit_line("option name Threads type spin default 2 min 1 max 512");
     emit_line("option name GpuThreads type spin default 2 min 1 max 64");
     emit_line("option name GPUs type string default 0");
@@ -261,6 +261,8 @@ fn handle_setoption(state: &mut UciState, line: &str) {
         "searchmode" => {
             let parsed = if value.eq_ignore_ascii_case("abonly") {
                 Some(SearchMode::AbOnly)
+            } else if value.eq_ignore_ascii_case("abprimary") {
+                Some(SearchMode::AbPrimary)
             } else if value.eq_ignore_ascii_case("hybrid") {
                 Some(SearchMode::Hybrid)
             } else {

@@ -405,3 +405,49 @@ fn hybrid_never_hangs_attacked_queen_under_noisy_priors() {
     }
 }
 
+#[test]
+fn ab_primary_uses_gpu_priors_and_finds_mate() {
+    let cfg = HybridConfig {
+        search_mode: finn_hybrid::SearchMode::AbPrimary,
+        cpu_threads: 4,
+        gpu_threads: 1,
+        arena_mb: 16,
+        hash_mb: 8,
+        cache_mb: 4,
+        ..HybridConfig::default()
+    };
+    let mut engine = make_engine(cfg);
+
+    let mate_pos = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").expect("valid FEN");
+    let mate_res = engine.search(
+        &mate_pos,
+        &[mate_pos],
+        SearchLimits {
+            max_depth: Some(4),
+            ..SearchLimits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    assert_eq!(mate_res.best_move.to_uci(), "d1d8");
+    assert!(mate_res.info.stats.tier1_evals >= 1);
+
+    engine.clear();
+    let start_pos = Position::startpos();
+    let res = engine.search(
+        &start_pos,
+        &[start_pos],
+        SearchLimits {
+            soft_time_ms: Some(40),
+            max_time_ms: Some(120),
+            ..SearchLimits::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    assert!(start_pos.is_legal_move(res.best_move));
+    assert!(res.info.depth >= 1);
+    assert!(res.info.stats.tier1_evals >= 1);
+}
+
+

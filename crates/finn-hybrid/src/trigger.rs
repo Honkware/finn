@@ -9,6 +9,7 @@ use finn_mcgs::{BP_SCALE, BoundKind, FLAG_CPU_PROBED, FLAG_TIER2_DONE, McgsConfi
 pub enum SearchMode {
     #[default]
     Hybrid,
+    AbPrimary,
     AbOnly,
 }
 

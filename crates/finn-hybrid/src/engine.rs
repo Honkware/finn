@@ -409,6 +409,7 @@ pub struct HybridEngine {
     worker_pool: WorkerPool,
     last_root_mlh: Option<f32>,
     last_root_q: Option<f32>,
+    gpu_ab_bias: f32,
     disagree_log: Option<DisagreeLogHandle>,
     selfplay_log: Option<DisagreeLogHandle>,
 }
@@ -428,6 +429,7 @@ fn acquire_searcher(
             TacticalSearcher::new(Arc::clone(nnue), Arc::clone(tt)).with_syzygy(Arc::clone(tb))
         });
     searcher.set_thread_idx(thread_idx);
+    searcher.set_neural_lmr_bias(0);
     searcher
 }
 
@@ -491,6 +493,7 @@ impl HybridEngine {
             worker_pool,
             last_root_mlh: None,
             last_root_q: None,
+            gpu_ab_bias: 0.0,
             disagree_log,
             selfplay_log,
         }
@@ -571,6 +574,7 @@ impl HybridEngine {
             .clear();
         self.last_root_mlh = None;
         self.last_root_q = None;
+        self.gpu_ab_bias = 0.0;
     }
 
     pub fn search<F>(
@@ -702,14 +706,19 @@ impl HybridEngine {
 
         self.tt.new_search();
 
-        if self.config.search_mode == SearchMode::AbOnly {
-            return self.search_ab_only(
+        if matches!(
+            self.config.search_mode,
+            SearchMode::AbOnly | SearchMode::AbPrimary
+        ) {
+            let use_gpu = self.config.search_mode == SearchMode::AbPrimary;
+            return self.search_ab_engine(
                 root_pos,
                 &root_history,
                 root_moves.as_slice(),
                 limits,
                 stop,
                 start,
+                use_gpu,
                 on_info,
             );
         }
@@ -1268,21 +1277,22 @@ impl HybridEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_ab_only<F>(
-        &self,
+    fn search_ab_engine<F>(
+        &mut self,
         root_pos: &Position,
         root_history: &[Position],
         root_moves: &[Move],
         limits: SearchLimits,
         stop: Arc<AtomicBool>,
         start: Instant,
+        use_gpu: bool,
         mut on_info: F,
     ) -> SearchResult
     where
         F: FnMut(&SearchInfo),
     {
         #[derive(Clone, Copy)]
-        struct AbOnlyBest {
+        struct ThreadBest {
             best_move: Move,
             score_cp: i32,
             depth: u8,
@@ -1290,55 +1300,255 @@ impl HybridEngine {
             mate_plies: i16,
         }
 
+        #[derive(Clone, Copy, Default)]
+        struct Tid0Tracker {
+            depth: u8,
+            prev_move: Move,
+            prev_score: i32,
+            stable_depths: u8,
+            move_changed_depth: u8,
+            last_drop_cp: i32,
+            max_recent_swing: i32,
+        }
+
+        fn select_voted_best(
+            slots: &[ThreadBest],
+            fallback_move: Move,
+        ) -> (ThreadBest, Vec<ThreadBest>) {
+            let mut valid: Vec<(usize, ThreadBest)> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.depth > 0 && t.best_move != Move::NONE)
+                .map(|(idx, &t)| (idx, t))
+                .collect();
+            if valid.is_empty() {
+                let fb = ThreadBest {
+                    best_move: fallback_move,
+                    score_cp: 0,
+                    depth: 0,
+                    is_mate: false,
+                    mate_plies: 0,
+                };
+                return (fb, vec![fb]);
+            }
+
+            // Winning proved mates always take absolute precedence (shortest mate wins).
+            if let Some(&(_, best_win)) = valid
+                .iter()
+                .filter(|(_, t)| t.is_mate && t.score_cp > 0)
+                .min_by(|(ia, a), (ib, b)| {
+                    a.mate_plies
+                        .abs()
+                        .cmp(&b.mate_plies.abs())
+                        .then_with(|| b.depth.cmp(&a.depth))
+                        .then_with(|| ia.cmp(ib))
+                })
+            {
+                return (best_win, vec![best_win]);
+            }
+
+            // If all valid threads see a forced loss, delay checkmate as long as possible.
+            if valid.iter().all(|(_, t)| t.is_mate && t.score_cp < 0) {
+                let best_delay = valid
+                    .iter()
+                    .max_by(|(ia, a), (ib, b)| {
+                        a.mate_plies
+                            .abs()
+                            .cmp(&b.mate_plies.abs())
+                            .then_with(|| a.depth.cmp(&b.depth))
+                            .then_with(|| ib.cmp(ia))
+                    })
+                    .map(|&(_, t)| t)
+                    .unwrap();
+                return (best_delay, vec![best_delay]);
+            }
+
+            // Filter out forced-loss threads when non-losing alternatives exist.
+            valid.retain(|(_, t)| !t.is_mate);
+            let max_depth = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(1);
+            let min_depth = max_depth.saturating_sub(3);
+            let active: Vec<(usize, ThreadBest)> = valid
+                .iter()
+                .copied()
+                .filter(|(_, t)| t.depth >= min_depth)
+                .collect();
+            let pool = if active.is_empty() { &valid } else { &active };
+            let min_score = pool.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
+
+            // Accumulate weighted votes per distinct candidate move.
+            let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
+            for &(tid, t) in pool {
+                let score_delta = (t.score_cp - min_score).max(0) as i64;
+                let base_w = (score_delta + 12) * (t.depth as i64).max(1);
+                let w = if tid == 0 {
+                    base_w * 135 / 100
+                } else {
+                    base_w
+                };
+                if let Some(entry) = votes.iter_mut().find(|(m, _, _)| *m == t.best_move) {
+                    entry.1 = entry.1.saturating_add(w);
+                    if t.depth > entry.2.depth || (t.depth == entry.2.depth && tid == 0) {
+                        entry.2 = t;
+                    }
+                } else {
+                    votes.push((t.best_move, w, t));
+                }
+            }
+
+            votes.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.depth.cmp(&a.2.depth))
+                    .then_with(|| b.2.score_cp.cmp(&a.2.score_cp))
+            });
+            let winner = votes[0].2;
+            let candidates: Vec<ThreadBest> = votes.into_iter().map(|(_, _, tb)| tb).collect();
+            (winner, candidates)
+        }
+
+        let mut tier1_evals = 0u64;
+        let mut tier2_evals = 0u64;
+        let mut cache_hits = 0u64;
+        let mut root_gpu_q = 0.0f32;
+        let mut root_sigma = 0.25f32;
+        let mut root_entropy = 1.65f32;
+        let mut root_mlh = 30.0f32;
+        let mut root_gpu_valid = false;
+        let mut root_priors_vec: Vec<(Move, f32)> = Vec::new();
+
+        if use_gpu {
+            let mut priors_buf = Vec::with_capacity(root_moves.len());
+            if let Some(cached) = self.cache.probe(root_pos.hash)
+                && cached.eval.tier >= 2
+            {
+                cached.expand_priors(root_moves, root_pos.side, &mut priors_buf);
+                root_gpu_q = (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
+                root_sigma = cached.eval.uncertainty;
+                root_entropy = cached.eval.policy_entropy;
+                root_mlh = cached.eval.mlh;
+                root_gpu_valid = true;
+                cache_hits += 1;
+                root_priors_vec = root_moves
+                    .iter()
+                    .copied()
+                    .zip(priors_buf.iter().copied())
+                    .collect();
+            } else {
+                let mut planes = [0u8; PLANE_STRIDE];
+                encode_position_planes(root_history, &mut planes);
+                let mut evals = [EvalOut::default(); 1];
+                let mut policy = vec![0.0f32; POLICY_SIZE];
+                if self
+                    .backend
+                    .eval_tier1_batch(0, &planes, 1, &mut evals, &mut policy)
+                    .is_ok()
+                {
+                    tier1_evals += 1;
+                    let mut final_eval = evals[0];
+                    let slots = [final_eval.hidden_slot];
+                    let mut t2_evals = [EvalOut::default(); 1];
+                    let mut t2_policy = vec![0.0f32; POLICY_SIZE];
+                    if self
+                        .backend
+                        .eval_tier2_refine(0, &slots, &planes, 1, &mut t2_evals, &mut t2_policy)
+                        .is_ok()
+                    {
+                        tier2_evals += 1;
+                        final_eval = t2_evals[0];
+                        policy = t2_policy;
+                    }
+                    let top_priors = softmax_legal_policy(
+                        root_pos,
+                        root_moves,
+                        &policy,
+                        self.config.policy_temp * self.config.root_policy_temp_mult,
+                        &mut priors_buf,
+                    );
+                    self.cache.store(root_pos.hash, final_eval, top_priors);
+                    root_gpu_q = (final_eval.wdl[0] - final_eval.wdl[2]).clamp(-1.0, 1.0);
+                    root_sigma = final_eval.uncertainty;
+                    root_entropy = final_eval.policy_entropy;
+                    root_mlh = final_eval.mlh;
+                    root_gpu_valid = true;
+                    root_priors_vec = root_moves
+                        .iter()
+                        .copied()
+                        .zip(priors_buf.iter().copied())
+                        .collect();
+                }
+            }
+        }
+
+        let neural_lmr_bias = if root_gpu_valid {
+            ((root_entropy - 1.65) * 240.0 - (root_sigma - 0.25) * 180.0)
+                .clamp(-220.0, 220.0)
+                .round() as i32
+        } else {
+            0
+        };
+        let time_scale = if root_gpu_valid {
+            (1.0 + (root_sigma - 0.25) * 0.40 + (root_entropy - 1.80) * 0.08).clamp(0.88, 1.18)
+        } else {
+            1.0
+        };
+
         let threads = self.config.cpu_threads.clamp(1, 64);
         let max_depth = limits.max_depth.unwrap_or(64).clamp(1, 64) as u8;
         let rev_hashes: Arc<[u64]> = Arc::from(reversible_history_hashes(root_history));
+        let shared_priors: Arc<[(Move, f32)]> = Arc::from(root_priors_vec);
         let local_stop = Arc::new(AtomicBool::new(false));
         let total_nodes = Arc::new(AtomicU64::new(0));
-        let best_state = Arc::new(Mutex::new(AbOnlyBest {
-            best_move: root_moves[0],
-            score_cp: 0,
-            depth: 0,
-            is_mate: false,
-            mate_plies: 0,
-        }));
-
-        let build_info = |st: AbOnlyBest, nodes: u64| -> SearchInfo {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let pv = self.extract_tt_pv(root_pos, st.best_move, 24);
-            let q = TacticalSearcher::cp_to_wdl_q(st.score_cp);
-            let (mate_moves, wdl_permille) = if st.is_mate {
-                let is_win = st.score_cp > 0;
-                let m = mate_plies_to_moves(st.mate_plies, is_win);
-                let wdl = if is_win { [1000, 0, 0] } else { [0, 0, 1000] };
-                (Some(m), wdl)
-            } else {
-                let w = ((1.0 + q) * 0.5).clamp(0.0, 1.0);
-                let l = ((1.0 - q) * 0.5).clamp(0.0, 1.0);
-                let d = (1.0 - (w - l).abs()).clamp(0.0, 1.0) * 0.5;
-                let s = (w + d + l).max(1e-6);
-                (None, wdl_to_permille([w / s, d / s, l / s]))
+        let thread_bests = Arc::new(Mutex::new(vec![
+            ThreadBest {
+                best_move: Move::NONE,
+                score_cp: 0,
+                depth: 0,
+                is_mate: false,
+                mate_plies: 0,
             };
-            let d = (st.depth as u32).max(1);
-            let sel = d.max(pv.len() as u32);
-            let nps = nodes.saturating_mul(1000) / elapsed_ms.max(1);
-            SearchInfo {
-                depth: d,
-                seldepth: sel,
-                score_cp: st.score_cp,
-                mate_moves,
-                wdl_permille,
-                nodes,
-                nps,
-                pv,
-                stats: SearchStats {
-                    nodes,
+            threads
+        ]));
+        let tid0_tracker = Arc::new(Mutex::new(Tid0Tracker::default()));
+
+        let build_info =
+            |st: ThreadBest, nodes: u64, t1: u64, t2: u64, ch: u64| -> SearchInfo {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let pv = self.extract_tt_pv(root_pos, st.best_move, 24);
+                let q = TacticalSearcher::cp_to_wdl_q(st.score_cp);
+                let (mate_moves, wdl_permille) = if st.is_mate {
+                    let is_win = st.score_cp > 0;
+                    let m = mate_plies_to_moves(st.mate_plies, is_win);
+                    let wdl = if is_win { [1000, 0, 0] } else { [0, 0, 1000] };
+                    (Some(m), wdl)
+                } else {
+                    let w = ((1.0 + q) * 0.5).clamp(0.0, 1.0);
+                    let l = ((1.0 - q) * 0.5).clamp(0.0, 1.0);
+                    let d = (1.0 - (w - l).abs()).clamp(0.0, 1.0) * 0.5;
+                    let s = (w + d + l).max(1e-6);
+                    (None, wdl_to_permille([w / s, d / s, l / s]))
+                };
+                let d = (st.depth as u32).max(1);
+                let sel = d.max(pv.len() as u32);
+                let nps = nodes.saturating_mul(1000) / elapsed_ms.max(1);
+                SearchInfo {
+                    depth: d,
                     seldepth: sel,
-                    elapsed_ms,
-                    ..SearchStats::default()
-                },
-            }
-        };
+                    score_cp: st.score_cp,
+                    mate_moves,
+                    wdl_permille,
+                    nodes,
+                    nps,
+                    pv,
+                    stats: SearchStats {
+                        nodes,
+                        tier1_evals: t1,
+                        tier2_evals: t2,
+                        cache_hits: ch,
+                        seldepth: sel,
+                        elapsed_ms,
+                        ..SearchStats::default()
+                    },
+                }
+            };
 
         let root_pos_copy = *root_pos;
         for tid in 0..threads {
@@ -1347,16 +1557,23 @@ impl HybridEngine {
             let tb = Arc::clone(&self.tb);
             let ab_pool = Arc::clone(&self.ab_pool);
             let hashes_ref = Arc::clone(&rev_hashes);
-            let best_ref = Arc::clone(&best_state);
+            let priors_ref = Arc::clone(&shared_priors);
+            let bests_ref = Arc::clone(&thread_bests);
+            let tracker_ref = Arc::clone(&tid0_tracker);
             let nodes_ref = Arc::clone(&total_nodes);
             let local_stop_ref = Arc::clone(&local_stop);
             let ext_stop = Arc::clone(&stop);
 
             self.worker_pool.submit(move || {
                 let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
+                searcher.set_neural_lmr_bias(neural_lmr_bias);
                 let mut prev_nodes = 0u64;
                 let worker_stop = AtomicBool::new(false);
-                let start_d = 1u8.saturating_add((tid as u8) & 1).min(max_depth);
+                let start_d = if tid == 0 {
+                    1
+                } else {
+                    1u8.saturating_add((tid as u8) % 3).min(max_depth)
+                };
 
                 let _ = searcher.iterative_deepen_root(
                     &root_pos_copy,
@@ -1364,26 +1581,56 @@ impl HybridEngine {
                     start_d,
                     max_depth,
                     &local_stop_ref,
-                    &[],
+                    &priors_ref,
                     |probe| {
                         let delta = probe.nodes.saturating_sub(prev_nodes);
                         prev_nodes = probe.nodes;
                         let cur_total = nodes_ref.fetch_add(delta, Ordering::Relaxed) + delta;
                         if probe.best_move != Move::NONE {
-                            let mut guard = best_ref
+                            let mut slots = bests_ref
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if probe.depth > guard.depth
-                                || (probe.depth == guard.depth && tid == 0)
-                                || (probe.is_mate && !guard.is_mate)
-                            {
-                                *guard = AbOnlyBest {
+                            let slot = &mut slots[tid];
+                            if probe.depth >= slot.depth || (probe.is_mate && !slot.is_mate) {
+                                *slot = ThreadBest {
                                     best_move: probe.best_move,
                                     score_cp: probe.score_cp,
                                     depth: probe.depth,
                                     is_mate: probe.is_mate,
                                     mate_plies: probe.mate_plies,
                                 };
+                            }
+                            drop(slots);
+
+                            if tid == 0 {
+                                let mut tr = tracker_ref
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if probe.depth > tr.depth {
+                                    if tr.depth > 0 {
+                                        if probe.best_move == tr.prev_move {
+                                            tr.stable_depths = tr.stable_depths.saturating_add(1);
+                                        } else {
+                                            tr.stable_depths = 0;
+                                            tr.move_changed_depth = probe.depth;
+                                        }
+                                        if !probe.is_mate && tr.prev_score.abs() < MATE_THRESHOLD {
+                                            let drop_cp = (tr.prev_score - probe.score_cp).max(0);
+                                            tr.last_drop_cp = drop_cp;
+                                            let swing = (probe.score_cp - tr.prev_score).abs();
+                                            tr.max_recent_swing = if tr.stable_depths <= 1 {
+                                                swing
+                                            } else {
+                                                tr.max_recent_swing.max(swing)
+                                            };
+                                        } else {
+                                            tr.last_drop_cp = 0;
+                                        }
+                                    }
+                                    tr.depth = probe.depth;
+                                    tr.prev_move = probe.best_move;
+                                    tr.prev_score = probe.score_cp;
+                                }
                             }
                         }
                         if ext_stop.load(Ordering::Relaxed)
@@ -1406,27 +1653,51 @@ impl HybridEngine {
 
         let mut last_depth = 0u8;
         let mut last_info_at = Instant::now();
-        let target_ms = limits.soft_time_ms.or(limits.max_time_ms);
+        let scaled_soft_ms = limits
+            .soft_time_ms
+            .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
         loop {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let cur_nodes = total_nodes.load(Ordering::Relaxed);
-            let snap = *best_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (snap, _) = {
+                let slots = thread_bests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                select_voted_best(&slots, root_moves[0])
+            };
 
             if snap.depth > last_depth
                 || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
             {
                 last_depth = snap.depth;
-                let info = build_info(snap, cur_nodes.max(1));
+                let info = build_info(snap, cur_nodes.max(1), tier1_evals, tier2_evals, cache_hits);
                 on_info(&info);
                 last_info_at = Instant::now();
             }
 
+            let eff_soft_ms = if let Some(base_soft) = scaled_soft_ms {
+                let tr = *tid0_tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut mult = 1.0f32;
+                if tr.move_changed_depth >= 6 && tr.stable_depths <= 1 {
+                    mult *= 1.35;
+                }
+                if tr.last_drop_cp >= 35 {
+                    mult *= 1.30;
+                } else if tr.depth >= 11 && tr.stable_depths >= 5 && tr.max_recent_swing <= 15 {
+                    mult *= 0.68;
+                }
+                let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
+                Some(limits.max_time_ms.map_or(dyn_ms, |h| dyn_ms.min(h)))
+            } else {
+                limits.max_time_ms
+            };
+
             let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
             let local_hit = local_stop.load(Ordering::Acquire);
             let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-            let soft_hit = target_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let soft_hit = eff_soft_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
             let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
             let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
@@ -1439,12 +1710,135 @@ impl HybridEngine {
         local_stop.store(true, Ordering::Release);
         self.worker_pool.wait_all();
 
-        let final_snap = *best_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut final_snap, candidates) = {
+            let slots = thread_bests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            select_voted_best(&slots, root_moves[0])
+        };
+
+        // Contested-root Blackwell micro-burst tie-breaker: when multiple distinct SMP candidates
+        // sit within 30cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
+        // to 4 child positions and fuse GPU strategic intuition with calibrated AB scores.
+        let elapsed_after_ab = start.elapsed().as_millis() as u64;
+        let within_hard_budget = limits
+            .max_time_ms
+            .is_none_or(|h| h >= 80 || elapsed_after_ab.saturating_add(10) < h);
+        if use_gpu && !final_snap.is_mate && within_hard_budget && candidates.len() >= 2 {
+            let mut contested: Vec<ThreadBest> = Vec::with_capacity(4);
+            for cand in candidates {
+                if cand.is_mate || cand.best_move == Move::NONE {
+                    continue;
+                }
+                if !root_pos.is_legal_move(cand.best_move) {
+                    continue;
+                }
+                if (final_snap.score_cp - cand.score_cp).abs() <= 30
+                    && !contested.iter().any(|c| c.best_move == cand.best_move)
+                {
+                    contested.push(cand);
+                    if contested.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if contested.len() >= 2 {
+                let k = contested.len();
+                let mut planes_buf = vec![0u8; k * PLANE_STRIDE];
+                let mut child_hist: Vec<Position> = Vec::with_capacity(root_history.len() + 1);
+                let mut eval_valid = vec![true; k];
+                for (i, cand) in contested.iter().enumerate() {
+                    let mut child_pos = *root_pos;
+                    child_pos.make_move(cand.best_move);
+                    if child_pos.is_fifty_move_draw() || child_pos.is_insufficient_material() {
+                        eval_valid[i] = false;
+                    }
+                    child_hist.clear();
+                    child_hist.extend_from_slice(root_history);
+                    child_hist.push(child_pos);
+                    let plane_arr: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                        [i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE])
+                        .try_into()
+                        .expect("exact plane stride");
+                    encode_position_planes(&child_hist, plane_arr);
+                }
+                let mut evals_buf = vec![EvalOut::default(); k];
+                let mut policy_buf = vec![0.0f32; k * POLICY_SIZE];
+                if self
+                    .backend
+                    .eval_tier1_batch(0, &planes_buf, k, &mut evals_buf, &mut policy_buf)
+                    .is_ok()
+                {
+                    tier1_evals += k as u64;
+                    let slots: Vec<u32> = evals_buf.iter().map(|e| e.hidden_slot).collect();
+                    let mut t2_evals = vec![EvalOut::default(); k];
+                    let mut t2_policy = vec![0.0f32; k * POLICY_SIZE];
+                    if self
+                        .backend
+                        .eval_tier2_refine(0, &slots, &planes_buf, k, &mut t2_evals, &mut t2_policy)
+                        .is_ok()
+                    {
+                        tier2_evals += k as u64;
+                        evals_buf = t2_evals;
+                    }
+                    let pc = piece_count(root_pos);
+                    let in_check = root_pos.in_check();
+                    let eval_fused = |idx: usize| -> f32 {
+                        let e = evals_buf[idx];
+                        let child_q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                        let adj_gpu_q = (-child_q + self.gpu_ab_bias).clamp(-1.0, 1.0);
+                        fuse_gpu_ab_q(
+                            adj_gpu_q,
+                            e.uncertainty,
+                            contested[idx].score_cp,
+                            contested[idx].depth,
+                            pc,
+                            in_check,
+                        )
+                        .0
+                    };
+                    if eval_valid[0] {
+                        let leader_q = eval_fused(0);
+                        let mut best_idx = 0usize;
+                        let mut best_q = leader_q;
+                        for (i, &valid) in eval_valid.iter().enumerate().take(k).skip(1) {
+                            if !valid {
+                                continue;
+                            }
+                            let q = eval_fused(i);
+                            if q > best_q {
+                                best_q = q;
+                                best_idx = i;
+                            }
+                        }
+                        if best_idx != 0 && best_q >= leader_q + 0.025 {
+                            final_snap = contested[best_idx];
+                        }
+                    }
+                }
+            }
+        }
+
         let final_nodes = total_nodes.load(Ordering::Relaxed).max(1);
-        let final_info = build_info(final_snap, final_nodes);
+        let final_info = build_info(
+            final_snap,
+            final_nodes,
+            tier1_evals,
+            tier2_evals,
+            cache_hits,
+        );
         on_info(&final_info);
+
+        // Update game-local GPU<->AB eval calibrator and root time telemetry.
+        if !final_snap.is_mate && final_snap.depth >= 1 {
+            let ab_q = TacticalSearcher::cp_to_wdl_q(final_snap.score_cp);
+            self.last_root_q = Some(ab_q);
+            if root_gpu_valid && final_snap.depth >= 4 {
+                self.gpu_ab_bias =
+                    (0.85 * self.gpu_ab_bias + 0.15 * (ab_q - root_gpu_q)).clamp(-0.18, 0.18);
+                self.last_root_mlh = Some(root_mlh);
+            }
+        }
         let best_move = if final_snap.best_move != Move::NONE {
             final_snap.best_move
         } else {
