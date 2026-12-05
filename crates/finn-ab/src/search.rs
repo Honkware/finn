@@ -1666,11 +1666,7 @@ impl TacticalSearcher {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
                         - if is_pv { 512 } else { 0 }
-                        + if cut_node {
-                            if !tt_pv { 2048 } else { 1024 }
-                        } else {
-                            0
-                        }
+                        + if cut_node { 1024 } else { 0 }
                         + if !improving && ply >= 2 { 768 } else { 0 }
                         - if opponent_worsening { 256 } else { 0 }
                         + if tt_move != Move::NONE && tt_move.is_capture() {
@@ -2500,7 +2496,7 @@ fn lmr_table_1024() -> &'static [[i32; 64]; 64] {
         let mut t = [[0i32; 64]; 64];
         for (d, row) in t.iter_mut().enumerate().skip(1) {
             for (m, cell) in row.iter_mut().enumerate().skip(1) {
-                let raw = (0.95 + (d as f64).ln() * (m as f64).ln() / 1.95) * 1024.0;
+                let raw = (0.80 + (d as f64).ln() * (m as f64).ln() / 2.15) * 1024.0;
                 *cell = (raw as i32).max(0);
             }
         }
@@ -2895,7 +2891,7 @@ mod smp_tests {
     #[test]
     fn lmr_table_1024_monotonicity() {
         let tbl = lmr_table_1024();
-        assert_eq!(tbl[1][1], 972);
+        assert_eq!(tbl[1][1], 819);
         for d in 2..32 {
             assert!(tbl[d][1] <= tbl[d + 1][1]);
             for m in 1..32 {
