@@ -1119,6 +1119,8 @@ impl McgsSearch {
             bound_ply: i16,
             clamped_down: bool,
             ab_verified: bool,
+            twofold_repeat: bool,
+            high_halfmove: bool,
         }
         let mut candidates = Vec::with_capacity(edges.len());
 
@@ -1133,6 +1135,8 @@ impl McgsSearch {
             };
 
             let mut immediate_draw = false;
+            let mut twofold_repeat = false;
+            let mut high_halfmove = false;
             if let Some((root_pos, game_history)) = hist_ctx {
                 let mut next_pos = *root_pos;
                 next_pos.make_move(edge.mv);
@@ -1142,6 +1146,9 @@ impl McgsSearch {
                     .count();
                 if reps >= 2 || next_pos.is_fifty_move_draw() {
                     immediate_draw = true;
+                } else {
+                    twofold_repeat = reps == 1;
+                    high_halfmove = next_pos.halfmove >= 70;
                 }
             }
 
@@ -1242,6 +1249,8 @@ impl McgsSearch {
                 bound_ply,
                 clamped_down,
                 ab_verified,
+                twofold_repeat,
+                high_halfmove,
             });
         }
 
@@ -1290,11 +1299,31 @@ impl McgsSearch {
         }
 
         let min_visits = ((ref_max_visits as f32) * 0.35).ceil().max(1.0) as u32;
+        let has_clean_win_alt = candidates.iter().any(|alt| {
+            alt.visits >= min_visits
+                && !alt.twofold_repeat
+                && alt.bound_kind != BoundKind::ProvedDraw
+                && alt.q > 0.05
+        });
+        let has_progress_win_alt = candidates.iter().any(|alt| {
+            alt.visits >= min_visits
+                && !alt.twofold_repeat
+                && !alt.high_halfmove
+                && alt.bound_kind != BoundKind::ProvedDraw
+                && alt.q > 0.05
+        });
         let lcb_score = |c: &Candidate| -> f32 {
             let v_ratio = (c.visits as f32 / ref_max_visits.max(1) as f32).clamp(0.0, 1.0);
             let unc_pen = (0.35 / (c.visits.max(1) as f32).sqrt()).min(0.12);
             let share_pen = 0.035 * (1.0 - v_ratio);
-            c.q - unc_pen - share_pen
+            let shuffle_pen = if c.twofold_repeat && c.q > 0.12 && has_clean_win_alt {
+                0.08
+            } else if c.high_halfmove && c.q > 0.15 && has_progress_win_alt {
+                0.03
+            } else {
+                0.0
+            };
+            c.q - unc_pen - share_pen - shuffle_pen
         };
         let mut chosen: Option<&Candidate> = None;
         for cand in &candidates {
@@ -1327,9 +1356,12 @@ impl McgsSearch {
             let rescue = match chosen {
                 None => true,
                 Some(prev) => {
-                    (prev.clamped_down && ab_cand.q > prev.q + 1e-4)
-                        || (prev.ab_verified && ab_cand.q > prev.q + 0.15)
-                        || (!prev.ab_verified && ab_cand.q > prev.q + 0.28)
+                    let twofold_blocked =
+                        ab_cand.twofold_repeat && !prev.twofold_repeat && prev.q > 0.12;
+                    !twofold_blocked
+                        && ((prev.clamped_down && ab_cand.q > prev.q + 1e-4)
+                            || (prev.ab_verified && ab_cand.q > prev.q + 0.15)
+                            || (!prev.ab_verified && ab_cand.q > prev.q + 0.28))
                 }
             };
             if rescue {

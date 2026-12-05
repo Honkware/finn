@@ -1000,3 +1000,89 @@ fn immature_move_below_maturity_ratio_cannot_override_consensus() {
         "immature 20%-visit move must not override 5000-visit consensus"
     );
 }
+
+#[test]
+fn winning_root_avoids_twofold_repetition_when_clean_alternative_exists() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.5, 0.4, 0.1], 0.1, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].visits.store(5000, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((5000.0 * 0.42 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].visits.store(4500, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((4500.0 * 0.41 * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    let choice = search
+        .select_best_move_with_history(root, &start, &[after_e4])
+        .expect("choice");
+    assert_eq!(
+        choice.mv, d4,
+        "winning root should prefer clean non-repeating d4 over 2-fold repeating e4"
+    );
+}
+
+#[test]
+fn losing_root_still_prefers_repetition_draw_over_worse_line() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.2, 0.3, 0.5], 0.1, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].visits.store(5000, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((5000.0 * (-0.15) * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].visits.store(4500, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((4500.0 * (-0.17) * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    // First verify 2-fold repeat does not penalize a losing root into picking d4.
+    let c2 = search
+        .select_best_move_with_history(root, &start, &[after_e4])
+        .expect("choice on 2-fold");
+    assert_eq!(c2.mv, e4, "losing root must not penalize 2-fold repeat");
+
+    // And an immediate 3-fold draw (q=0.0) is preferred over -0.17 Q.
+    let c3 = search
+        .select_best_move_with_history(root, &start, &[after_e4, after_e4])
+        .expect("choice on 3-fold");
+    assert_eq!(c3.mv, e4, "losing root must take immediate 3-fold draw");
+}
+
+#[test]
+fn winning_root_does_not_blunder_into_losing_move_to_avoid_twofold() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+    let mut after_e4 = start;
+    after_e4.make_move(e4);
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.6, 0.3, 0.1], 0.1, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].visits.store(5000, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((5000.0 * 0.45 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].visits.store(4500, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((4500.0 * (-0.10) * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    let choice = search
+        .select_best_move_with_history(root, &start, &[after_e4])
+        .expect("choice");
+    assert_eq!(
+        choice.mv, e4,
+        "winning root must keep e4 instead of blundering into negative-Q alternative"
+    );
+}
+
