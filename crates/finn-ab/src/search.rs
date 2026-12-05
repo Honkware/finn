@@ -517,9 +517,9 @@ impl TacticalSearcher {
             0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
         ];
         let base_window = if self.smp_thread_idx == 0 {
-            35i32
+            14i32
         } else {
-            24 + ((self.smp_thread_idx as i32 * 9) % 25)
+            11 + ((self.smp_thread_idx as i32 * 5) % 13)
         };
 
         for cur_depth in min_d..=target_depth {
@@ -546,9 +546,11 @@ impl TacticalSearcher {
                 };
 
             let mut window = base_window;
+            let mut search_depth = cur_depth;
+            let min_fh_depth = cur_depth.saturating_sub(2).max(1);
             let mut iter_score;
             loop {
-                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
+                iter_score = self.pvs(&mut board, 0, search_depth, alpha, beta, true, false, stop);
                 if self.aborted {
                     break;
                 }
@@ -559,14 +561,18 @@ impl TacticalSearcher {
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    search_depth = cur_depth;
+                    window = window.saturating_add(window / 3 + 5);
                 } else if iter_score >= beta {
                     beta = if window >= 800 {
                         MATE_SCORE
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    if iter_score.abs() < MATE_THRESHOLD && search_depth > min_fh_depth {
+                        search_depth -= 1;
+                    }
+                    window = window.saturating_add(window / 3 + 5);
                 } else {
                     break;
                 }
@@ -1982,15 +1988,50 @@ impl TacticalSearcher {
             };
         }
 
+        let side_i = pos.side.index();
+        let mut raw_static_eval = EVAL_NONE;
         let mut stand_pat = -MATE_SCORE + ply as i32;
         if !in_check {
-            stand_pat = if let Some(entry) = tt_hit
+            raw_static_eval = if let Some(entry) = tt_hit
                 && entry.static_eval != TT_EVAL_NONE
             {
                 entry.static_eval as i32
             } else {
                 self.evaluate_ply(pos, ply)
             };
+            let scaled_static =
+                (raw_static_eval * (200 - (pos.halfmove as i32).min(100))) / 200;
+            let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+            let np_w_idx = non_pawn_corr_idx(pos, Color::White);
+            let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
+            let major_idx = major_corr_idx(pos, pos.side);
+            let minor_idx = minor_corr_idx(pos, pos.side);
+            let prev_pc_here = self.move_piece12[ply];
+            let cont_c = if prev_pc_here < 12 {
+                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
+            } else {
+                0
+            };
+            let corr = (self.pawn_corr[side_i][pawn_idx] as i32) / 256
+                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
+                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
+                + (self.major_corr[side_i][major_idx] as i32) / 384
+                + (self.minor_corr[side_i][minor_idx] as i32) / 384
+                + cont_c;
+            stand_pat = (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            if let Some(entry) = tt_hit {
+                let tt_score = score_from_tt(entry.score, ply);
+                if tt_score.abs() < MATE_THRESHOLD {
+                    let use_tt = match entry.bound {
+                        ProbeBound::Exact => true,
+                        ProbeBound::Lower => tt_score > stand_pat,
+                        ProbeBound::Upper => tt_score < stand_pat,
+                    };
+                    if use_tt {
+                        stand_pat = tt_score;
+                    }
+                }
+            }
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -2003,7 +2044,11 @@ impl TacticalSearcher {
         }
 
         let mut list = MoveList::new();
-        pos.generate_tactical_moves(&mut list);
+        if !in_check && qs_ply > 0 {
+            pos.generate_noisy_moves(&mut list);
+        } else {
+            pos.generate_tactical_moves(&mut list);
+        }
         if list.is_empty() {
             return if in_check {
                 -MATE_SCORE + ply as i32
@@ -2017,6 +2062,23 @@ impl TacticalSearcher {
         for (i, &mv) in list.as_slice().iter().enumerate() {
             scores[i] = if mv == tt_move {
                 2_000_000
+            } else if mv.is_capture() || mv.is_promotion() {
+                let mover_p6 = pos
+                    .piece_on(mv.from())
+                    .map(|(_, p)| p.index())
+                    .unwrap_or(Piece::Pawn.index());
+                let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                    Piece::Pawn.index()
+                } else if mv.is_capture() {
+                    pos.piece_on(mv.to())
+                        .map(|(_, p)| p.index())
+                        .unwrap_or(Piece::Pawn.index())
+                } else {
+                    Piece::Pawn.index()
+                };
+                let cap_h =
+                    self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
+                score_tactical_move(pos, mv) + cap_h / 16
             } else {
                 score_tactical_move(pos, mv)
             };
@@ -2024,6 +2086,7 @@ impl TacticalSearcher {
 
         let mut best_score = stand_pat;
         let mut best_move = Move::NONE;
+        let mut qs_searched = 0usize;
         for move_idx in 0..len {
             pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
             let mv = list.as_slice()[move_idx];
@@ -2045,8 +2108,19 @@ impl TacticalSearcher {
                 } else if !is_cap_or_promo && !see_ge(pos, mv, 0) {
                     continue;
                 }
+            } else if qs_searched >= 2
+                && best_score > -MATE_THRESHOLD
+                && !mv.is_capture()
+                && !mv.is_promotion()
+                && !see_ge(pos, mv, -100)
+            {
+                continue;
             }
 
+            let cur_p6 = pos
+                .piece_on(mv.from())
+                .map(|(_, p)| p.index())
+                .unwrap_or(Piece::Pawn.index());
             let undo = pos.make_move(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
@@ -2055,6 +2129,8 @@ impl TacticalSearcher {
             } else {
                 self.path_floor[ply]
             };
+            self.move_piece12[ply + 1] = (side_i * 6 + cur_p6) as u8;
+            self.move_to[ply + 1] = mv.to().index() as u8;
 
             let score = -self.qsearch(pos, ply + 1, qs_ply + 1, -beta, -alpha, stop);
             pos.unmake_move(mv, undo);
@@ -2063,6 +2139,7 @@ impl TacticalSearcher {
                 return 0;
             }
 
+            qs_searched += 1;
             if score > best_score {
                 best_score = score;
                 best_move = mv;
@@ -2086,7 +2163,11 @@ impl TacticalSearcher {
             } else {
                 ProbeBound::Upper
             };
-            let eval_to_store = if in_check { EVAL_NONE } else { stand_pat };
+            let eval_to_store = if in_check {
+                EVAL_NONE
+            } else {
+                raw_static_eval
+            };
             self.tt.store(
                 pos.hash,
                 best_move,
