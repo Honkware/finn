@@ -245,7 +245,9 @@ impl TacticalSearcher {
     #[inline]
     fn evaluate_ply(&mut self, pos: &Position, ply: usize) -> i32 {
         let pc = pos.occupancy().count_ones();
-        if let (Some(sw), Some(s_finny)) = (&self.small_weights, &mut self.small_finny) {
+        if let (Some(sw), Some(s_finny)) = (&self.small_weights, &mut self.small_finny)
+            && simple_material_eval(pos).abs() >= 310
+        {
             if !self.small_acc_valid[ply] {
                 let mut k = ply;
                 while k > 0 && !self.small_acc_valid[k] {
@@ -278,8 +280,7 @@ impl TacticalSearcher {
                 }
             }
             let small_cp = sw.evaluate_bucket(&self.small_acc_stack[ply], pos.side, pc);
-            let lazy_thresh = 230 + (pc as i32) * 12;
-            if small_cp.abs() > lazy_thresh {
+            if small_cp.abs() >= 180 {
                 return small_cp;
             }
         }
@@ -1283,12 +1284,12 @@ impl TacticalSearcher {
             }
         }
 
-        // Internal iterative reductions on interior PV/cut nodes when no TT move guides ordering.
+        // Internal iterative reductions on interior PV/cut nodes with missing or shallow TT guidance.
         if ply > 0
-            && depth >= 4
-            && tt_move == Move::NONE
             && excluded == Move::NONE
             && (is_pv || cut_node)
+            && ((depth >= 4 && tt_move == Move::NONE)
+                || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(4) < depth)))
         {
             depth -= 1;
         }
@@ -1581,7 +1582,9 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                main_h + cont_h + cont_h2 + cont_h4 + cont_h6
+                let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+                let pawn_h = self.pawn_hist[pawn_h_base + cur_pc12 * 64 + mv.to().index()] as i32;
+                main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
             } else {
                 0
             };
@@ -1634,7 +1637,11 @@ impl TacticalSearcher {
                         }
                     } else if singular_beta >= beta {
                         return singular_beta;
-                    } else if tt_score >= beta || tt_score <= alpha {
+                    } else if tt_score >= beta {
+                        extension = -2 + i8::from(is_pv);
+                    } else if cut_node {
+                        extension = -2;
+                    } else if tt_score <= alpha {
                         extension = -1;
                     }
                 }
@@ -2081,14 +2088,29 @@ impl TacticalSearcher {
         }
 
         let mut stand_pat = -MATE_SCORE + ply as i32;
+        let mut raw_stand_pat = EVAL_NONE;
         if !in_check {
-            stand_pat = if let Some(entry) = tt_hit
+            raw_stand_pat = if let Some(entry) = tt_hit
                 && entry.static_eval != TT_EVAL_NONE
             {
                 entry.static_eval as i32
             } else {
                 self.evaluate_ply(pos, ply)
             };
+            stand_pat = raw_stand_pat;
+            if let Some(entry) = tt_hit {
+                let tt_score = score_from_tt(entry.score, ply);
+                if tt_score.abs() < MATE_THRESHOLD {
+                    let use_tt = match entry.bound {
+                        ProbeBound::Exact => true,
+                        ProbeBound::Lower => tt_score > stand_pat,
+                        ProbeBound::Upper => tt_score < stand_pat,
+                    };
+                    if use_tt {
+                        stand_pat = tt_score;
+                    }
+                }
+            }
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -2188,7 +2210,7 @@ impl TacticalSearcher {
             } else {
                 ProbeBound::Upper
             };
-            let eval_to_store = if in_check { EVAL_NONE } else { stand_pat };
+            let eval_to_store = if in_check { EVAL_NONE } else { raw_stand_pat };
             self.tt.store(
                 pos.hash,
                 best_move,
@@ -2527,6 +2549,23 @@ fn has_non_pawn_material(pos: &Position, side: Color) -> bool {
         | pos.piece_bb[Piece::Rook.index()]
         | pos.piece_bb[Piece::Queen.index()];
     (ours & non_pawn) != 0
+}
+
+#[inline]
+fn simple_material_eval(pos: &Position) -> i32 {
+    let us = pos.color_bb[pos.side.index()];
+    let them = pos.color_bb[pos.side.flip().index()];
+    let p = (us & pos.piece_bb[Piece::Pawn.index()]).count_ones() as i32
+        - (them & pos.piece_bb[Piece::Pawn.index()]).count_ones() as i32;
+    let n = (us & pos.piece_bb[Piece::Knight.index()]).count_ones() as i32
+        - (them & pos.piece_bb[Piece::Knight.index()]).count_ones() as i32;
+    let b = (us & pos.piece_bb[Piece::Bishop.index()]).count_ones() as i32
+        - (them & pos.piece_bb[Piece::Bishop.index()]).count_ones() as i32;
+    let r = (us & pos.piece_bb[Piece::Rook.index()]).count_ones() as i32
+        - (them & pos.piece_bb[Piece::Rook.index()]).count_ones() as i32;
+    let q = (us & pos.piece_bb[Piece::Queen.index()]).count_ones() as i32
+        - (them & pos.piece_bb[Piece::Queen.index()]).count_ones() as i32;
+    p * 100 + n * 320 + b * 330 + r * 500 + q * 900
 }
 
 #[inline]
