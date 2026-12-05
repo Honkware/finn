@@ -86,6 +86,95 @@ pub struct UndoInfo {
     pub threats: [u64; 2],
 }
 
+/// Precomputed direct-check squares and discovered-check blockers for O(1) `gives_check`.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckInfo {
+    enemy_ksq: Square,
+    check_sq: [u64; 6],
+    dc_candidates: u64,
+}
+
+impl CheckInfo {
+    /// Returns true iff playing legal move `mv` by `mover` puts the opponent's king in check,
+    /// without calling `make_move` / `compute_threats_from_scratch` / `unmake_move`.
+    #[inline]
+    pub fn gives_check(&self, pos: &Position, mv: Move, mover: Piece) -> bool {
+        let from = mv.from();
+        let to = mv.to();
+        let kind = mv.kind();
+
+        if matches!(
+            kind,
+            MoveKind::Quiet | MoveKind::DoublePawn | MoveKind::Capture
+        ) {
+            if (to.bit() & self.check_sq[mover.index()]) != 0 {
+                return true;
+            }
+            return (from.bit() & self.dc_candidates) != 0
+                && (line_bb(from, to) & self.enemy_ksq.bit()) == 0;
+        }
+
+        let us = pos.side;
+        match kind {
+            MoveKind::EnPassant => {
+                if (to.bit() & self.check_sq[Piece::Pawn.index()]) != 0 {
+                    return true;
+                }
+                let cap_sq = if us == Color::White {
+                    Square(to.0 - 8)
+                } else {
+                    Square(to.0 + 8)
+                };
+                let occ_after = (pos.occupancy() ^ from.bit() ^ cap_sq.bit()) | to.bit();
+                let our_bb = pos.color_bb[us.index()];
+                let our_q = our_bb & pos.piece_bb[Piece::Queen.index()];
+                let our_rq = (our_bb & pos.piece_bb[Piece::Rook.index()]) | our_q;
+                let our_bq = (our_bb & pos.piece_bb[Piece::Bishop.index()]) | our_q;
+                (rook_attacks(self.enemy_ksq, occ_after) & our_rq) != 0
+                    || (bishop_attacks(self.enemy_ksq, occ_after) & our_bq) != 0
+            }
+            MoveKind::CastleKing | MoveKind::CastleQueen => {
+                if (from.bit() & self.dc_candidates) != 0
+                    && (line_bb(from, to) & self.enemy_ksq.bit()) == 0
+                {
+                    return true;
+                }
+                let (r_from, r_to) = match (us, kind) {
+                    (Color::White, MoveKind::CastleKing) => (7u8, 5u8),
+                    (Color::White, MoveKind::CastleQueen) => (0u8, 3u8),
+                    (Color::Black, MoveKind::CastleKing) => (63u8, 61u8),
+                    _ => (56u8, 59u8),
+                };
+                let occ_after =
+                    (pos.occupancy() ^ from.bit() ^ (1u64 << r_from)) | to.bit() | (1u64 << r_to);
+                (rook_attacks(self.enemy_ksq, occ_after) & (1u64 << r_to)) != 0
+            }
+            _ => {
+                if (from.bit() & self.dc_candidates) != 0
+                    && (line_bb(from, to) & self.enemy_ksq.bit()) == 0
+                {
+                    return true;
+                }
+                let occ_after = (pos.occupancy() ^ from.bit()) | to.bit();
+                match mv.promotion_piece() {
+                    Some(Piece::Knight) => (knight_attacks(self.enemy_ksq) & to.bit()) != 0,
+                    Some(Piece::Bishop) => {
+                        (bishop_attacks(self.enemy_ksq, occ_after) & to.bit()) != 0
+                    }
+                    Some(Piece::Rook) => (rook_attacks(self.enemy_ksq, occ_after) & to.bit()) != 0,
+                    Some(Piece::Queen) => {
+                        ((bishop_attacks(self.enemy_ksq, occ_after)
+                            | rook_attacks(self.enemy_ksq, occ_after))
+                            & to.bit())
+                            != 0
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
 /// Cache-line-aligned board state with maintained per-side attack maps (`threats`).
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,16 +521,66 @@ impl Position {
         threats
     }
 
+    /// Precomputes direct-check squares and discovered-check blockers for the opponent's king.
+    #[inline]
+    pub fn check_info(&self) -> CheckInfo {
+        let us = self.side;
+        let them = us.flip();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_bb = self.color_bb[them.index()];
+        let occ = our_bb | enemy_bb;
+        let enemy_ksq =
+            Square((enemy_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
+
+        let b_atk = bishop_attacks(enemy_ksq, occ);
+        let r_atk = rook_attacks(enemy_ksq, occ);
+        let check_sq = [
+            pawn_attacks(them, enemy_ksq),
+            knight_attacks(enemy_ksq),
+            b_atk,
+            r_atk,
+            b_atk | r_atk,
+            0,
+        ];
+
+        let our_q = our_bb & self.piece_bb[Piece::Queen.index()];
+        let our_rq = (our_bb & self.piece_bb[Piece::Rook.index()]) | our_q;
+        let our_bq = (our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q;
+        let mut dc_candidates = 0u64;
+        let mut snipers =
+            (rook_attacks(enemy_ksq, 0) & our_rq) | (bishop_attacks(enemy_ksq, 0) & our_bq);
+        while snipers != 0 {
+            let s_sq = Square(snipers.trailing_zeros() as u8);
+            let between = between_bb(enemy_ksq, s_sq) & occ;
+            if between != 0 && (between & (between - 1)) == 0 && (between & our_bb) != 0 {
+                dc_candidates |= between;
+            }
+            snipers &= snipers - 1;
+        }
+
+        CheckInfo {
+            enemy_ksq,
+            check_sq,
+            dc_candidates,
+        }
+    }
+
     fn refresh_checkers_and_pins(&mut self) {
         let us = self.side;
         let them = us.flip();
         let our_bb = self.color_bb[us.index()];
         let enemy_bb = self.color_bb[them.index()];
         let occ = our_bb | enemy_bb;
-        let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
+        let king_bb = our_bb & self.piece_bb[Piece::King.index()];
+        let ksq = Square(king_bb.trailing_zeros() as u8);
 
-        let mut checkers = (pawn_attacks(us, ksq) & enemy_bb & self.piece_bb[Piece::Pawn.index()])
-            | (knight_attacks(ksq) & enemy_bb & self.piece_bb[Piece::Knight.index()]);
+        let king_attacked = (self.threats[them.index()] & king_bb) != 0;
+        let mut checkers = if king_attacked {
+            (pawn_attacks(us, ksq) & enemy_bb & self.piece_bb[Piece::Pawn.index()])
+                | (knight_attacks(ksq) & enemy_bb & self.piece_bb[Piece::Knight.index()])
+        } else {
+            0
+        };
         let mut pinned = 0u64;
 
         let enemy_q = enemy_bb & self.piece_bb[Piece::Queen.index()];

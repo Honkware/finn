@@ -2,8 +2,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use finn_core::{
-    Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase, TbOutcome,
-    bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
+    CheckInfo, Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase,
+    TbOutcome, bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
 };
 
 use crate::nnue::{Accumulator, FinnyTable, NnueWeights};
@@ -98,6 +98,7 @@ pub struct TacticalSearcher {
     qs_best_move: Move,
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
+    small_net_thresh: i32,
 }
 
 impl TacticalSearcher {
@@ -186,6 +187,7 @@ impl TacticalSearcher {
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
+            small_net_thresh: 450,
         }
     }
 
@@ -200,6 +202,10 @@ impl TacticalSearcher {
 
     pub fn set_neural_lmr_bias(&mut self, offset_1024: i32) {
         self.neural_lmr_bias_1024 = offset_1024.clamp(-384, 384);
+    }
+
+    pub fn set_small_net_thresh(&mut self, thresh: i32) {
+        self.small_net_thresh = thresh.clamp(0, 2000);
     }
 
     /// Attaches an optional fast Small NNUE for SF17-style Dual-Net lazy evaluation.
@@ -246,7 +252,7 @@ impl TacticalSearcher {
     fn evaluate_ply(&mut self, pos: &Position, ply: usize) -> i32 {
         let pc = pos.occupancy().count_ones();
         if let (Some(sw), Some(s_finny)) = (&self.small_weights, &mut self.small_finny)
-            && simple_material_eval(pos).abs() >= 310
+            && simple_material_eval(pos).abs() >= self.small_net_thresh
         {
             if !self.small_acc_valid[ply] {
                 let mut k = ply;
@@ -280,7 +286,8 @@ impl TacticalSearcher {
                 }
             }
             let small_cp = sw.evaluate_bucket(&self.small_acc_stack[ply], pos.side, pc);
-            if small_cp.abs() >= 180 {
+            let confirm_cp = (self.small_net_thresh * 3 / 5).max(120);
+            if small_cp.abs() >= confirm_cp {
                 return small_cp;
             }
         }
@@ -1353,6 +1360,7 @@ impl TacticalSearcher {
         let mut tried_special = [Move::NONE; 3];
         let mut tried_special_len = 0usize;
         let mut had_legal_move = false;
+        let mut check_info: Option<CheckInfo> = None;
 
         'stages: for stage in 0..5 {
             if !use_staged && stage >= 2 {
@@ -1647,9 +1655,13 @@ impl TacticalSearcher {
                 }
             }
 
-            let undo = pos.make_move(mv);
-            let gives_check = pos.in_check();
             let new_depth = ((depth as i16) - 1 + (extension as i16)).clamp(0, 120) as u8;
+            let gives_check = if moves_searched >= 1 && !in_check && !prior_protected {
+                let ci = *check_info.get_or_insert_with(|| pos.check_info());
+                ci.gives_check(pos, mv, moved_piece)
+            } else {
+                false
+            };
 
             // Compute 1024-scaled fractional LMR upfront so futility and SEE pruning use lmr_depth.
             let mut reduction = 0u8;
@@ -1694,7 +1706,7 @@ impl TacticalSearcher {
             }
             let lmr_depth = new_depth.saturating_sub(reduction);
 
-            // Late move pruning, history pruning, futility, and SEE pruning before NNUE update.
+            // Late move pruning, history pruning, futility, and SEE pruning BEFORE make_move!
             if !is_pv
                 && !in_check
                 && !gives_check
@@ -1706,39 +1718,35 @@ impl TacticalSearcher {
                     let lmp_limit =
                         (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
                     if depth <= 8 && moves_searched >= lmp_limit {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if depth <= 6 && moves_searched >= 2 && hist_score < -2_400 * (depth as i32) {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if lmr_depth <= 7
                         && alpha.abs() < MATE_THRESHOLD
                         && corrected_eval + 115 + 85 * (lmr_depth as i32) <= alpha
                     {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                     if lmr_depth <= 7
                         && !see_ge(
-                            &self.acc_step_pos[ply],
+                            pos,
                             mv,
                             -50 * (lmr_depth as i32) * (lmr_depth as i32),
                         )
                     {
-                        pos.unmake_move(mv, undo);
                         continue;
                     }
                 } else if !mv.is_promotion()
                     && depth <= 7
-                    && !see_ge(&self.acc_step_pos[ply], mv, -85 * (depth as i32))
+                    && !see_ge(pos, mv, -85 * (depth as i32))
                 {
-                    pos.unmake_move(mv, undo);
                     continue;
                 }
             }
 
+            let undo = pos.make_move(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.double_exts[ply + 1] =
