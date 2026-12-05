@@ -1816,10 +1816,7 @@ impl TacticalSearcher {
                         if ply > 0 {
                             self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         }
-                        let bd = (depth as i32) + i32::from(score > beta + 80);
-                        let bonus = (12 * bd * bd + 140 * bd - 80).clamp(16, 2_048);
-                        let malus = (14 * (depth as i32) * (depth as i32) + 100 * (depth as i32))
-                            .clamp(16, 2_048);
+                        let bonus = ((depth as i32) * (depth as i32) * 16).min(2_048);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
                                 self.killers[ply][1] = self.killers[ply][0];
@@ -1885,20 +1882,20 @@ impl TacticalSearcher {
                                 update_hist_i16(
                                     &mut self.threat_hist[side_i][qmv.from().index()]
                                         [qmv.to().index()][qft as usize][qtt as usize],
-                                    -malus,
+                                    -bonus,
                                 );
                                 if ply < 4 {
                                     update_hist_i16(
                                         &mut self.low_ply_hist[ply][qmv.from().index()]
                                             [qmv.to().index()],
-                                        -malus,
+                                        -bonus,
                                     );
                                 }
                                 let q_pc12 = side_i * 6 + qp6 as usize;
                                 update_hist_i16(
                                     &mut self.pawn_hist
                                         [pawn_h_base + q_pc12 * 64 + qmv.to().index()],
-                                    -malus,
+                                    -bonus,
                                 );
                                 if prev_pc12 < 12 {
                                     let idx = cont_hist_idx(
@@ -1907,7 +1904,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist[idx], -malus);
+                                    update_hist_i16(&mut self.cont_hist[idx], -bonus);
                                 }
                                 if prev2_pc12 < 12 {
                                     let idx2 = cont_hist_idx(
@@ -1916,7 +1913,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist2[idx2], -malus);
+                                    update_hist_i16(&mut self.cont_hist2[idx2], -bonus);
                                 }
                                 if prev4_pc12 < 12 {
                                     let idx4 = cont_hist_idx(
@@ -1925,7 +1922,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist4[idx4], -malus);
+                                    update_hist_i16(&mut self.cont_hist4[idx4], -bonus);
                                 }
                                 if prev6_pc12 < 12 {
                                     let idx6 = cont_hist_idx(
@@ -1934,7 +1931,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist6[idx6], -malus);
+                                    update_hist_i16(&mut self.cont_hist6[idx6], -bonus);
                                 }
                             }
                         } else {
@@ -1947,7 +1944,7 @@ impl TacticalSearcher {
                         for &(cpc, cto, cvic) in &captures_tried[..captures_count] {
                             update_hist_i16(
                                 &mut self.capture_hist[cpc as usize][cto as usize][cvic as usize],
-                                -malus,
+                                -bonus,
                             );
                         }
                         break 'stages;
@@ -1989,34 +1986,6 @@ impl TacticalSearcher {
         } else {
             ProbeBound::Exact
         };
-
-        if excluded == Move::NONE && bound == ProbeBound::Upper && !in_check {
-            if depth >= 3 && prev_pc12 < 12 && prev2_pc12 < 12 {
-                let p_bonus = (8 * (depth as i32) * (depth as i32) + 80 * (depth as i32)).min(1_024);
-                let idx = cont_hist_idx(
-                    prev2_pc12 as usize,
-                    prev2_to,
-                    (prev_pc12 as usize) % 6,
-                    prev_to,
-                );
-                update_hist_i16(&mut self.cont_hist[idx], p_bonus);
-            }
-            if depth >= 4
-                && tt_move != Move::NONE
-                && !tt_move.is_capture()
-                && !tt_move.is_promotion()
-            {
-                let tt_malus =
-                    (7 * (depth as i32) * (depth as i32) + 50 * (depth as i32)).clamp(16, 1_024);
-                let tf = usize::from((opp_threats & tt_move.from().bit()) != 0);
-                let tt_t = usize::from((opp_threats & tt_move.to().bit()) != 0);
-                update_hist_i16(
-                    &mut self.threat_hist[side_i][tt_move.from().index()][tt_move.to().index()][tf]
-                        [tt_t],
-                    -tt_malus,
-                );
-            }
-        }
 
         if excluded == Move::NONE {
             let best_is_tactical =
