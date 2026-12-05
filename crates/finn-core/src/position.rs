@@ -565,7 +565,21 @@ impl Position {
         }
     }
 
+    /// Computes `self.threats` lazily if `make_move_lazy` left it deferred (`threats[0] == 0`).
+    /// Safe because every legal chess position has both kings attacking >= 3 squares.
+    #[inline]
+    pub fn ensure_threats(&mut self) {
+        if self.threats[0] == 0 {
+            self.threats = self.compute_threats_from_scratch();
+        }
+    }
+
     fn refresh_checkers_and_pins(&mut self) {
+        self.refresh_checkers_and_pins_inner(true);
+    }
+
+    #[inline(always)]
+    fn refresh_checkers_and_pins_inner(&mut self, has_threats: bool) {
         let us = self.side;
         let them = us.flip();
         let our_bb = self.color_bb[us.index()];
@@ -574,7 +588,7 @@ impl Position {
         let king_bb = our_bb & self.piece_bb[Piece::King.index()];
         let ksq = Square(king_bb.trailing_zeros() as u8);
 
-        let king_attacked = (self.threats[them.index()] & king_bb) != 0;
+        let king_attacked = !has_threats || (self.threats[them.index()] & king_bb) != 0;
         let mut checkers = if king_attacked {
             (pawn_attacks(us, ksq) & enemy_bb & self.piece_bb[Piece::Pawn.index()])
                 | (knight_attacks(ksq) & enemy_bb & self.piece_bb[Piece::Knight.index()])
@@ -605,6 +619,18 @@ impl Position {
     }
 
     pub fn make_move(&mut self, mv: Move) -> UndoInfo {
+        self.make_move_inner(mv, true)
+    }
+
+    /// Plays `mv` like `make_move` but defers `compute_threats_from_scratch()` until
+    /// `ensure_threats()` is called (skipping 16+ slider lookups on TT/RFP/stand-pat cutoffs).
+    #[inline]
+    pub fn make_move_lazy(&mut self, mv: Move) -> UndoInfo {
+        self.make_move_inner(mv, false)
+    }
+
+    #[inline(always)]
+    fn make_move_inner(&mut self, mv: Move, compute_threats: bool) -> UndoInfo {
         let z = zobrist();
         let us = self.side;
         let them = us.flip();
@@ -720,8 +746,13 @@ impl Position {
             self.hash ^= self.ep_hash_key(z);
         }
 
-        self.threats = self.compute_threats_from_scratch();
-        self.refresh_checkers_and_pins();
+        if compute_threats {
+            self.threats = self.compute_threats_from_scratch();
+            self.refresh_checkers_and_pins_inner(true);
+        } else {
+            self.threats = [0, 0];
+            self.refresh_checkers_and_pins_inner(false);
+        }
         undo
     }
 
