@@ -2280,7 +2280,7 @@ impl TacticalSearcher {
             };
             let cap_h =
                 self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
-            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16;
+            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2;
         }
     }
 
@@ -2438,7 +2438,7 @@ impl TacticalSearcher {
                 };
                 let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6]
                     as i32;
-                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 16
+                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2
             } else if mv == k0 {
                 900_000
             } else if mv == k1 {
