@@ -2358,8 +2358,17 @@ impl TacticalSearcher {
             } else {
                 0
             };
-            out_scores[i] = (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
-                .clamp(-400_000, 400_000);
+            const THREAT_VAL: [i32; 6] = [0, 4_096, 4_096, 8_192, 16_384, 0];
+            let threat_bonus = if ft != 0 && tt == 0 {
+                THREAT_VAL[cur_p6]
+            } else if tt != 0 {
+                -THREAT_VAL[cur_p6]
+            } else {
+                0
+            };
+            out_scores[i] =
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
+                    .clamp(-400_000, 400_000);
         }
     }
 
@@ -2502,7 +2511,15 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
+                const THREAT_VAL: [i32; 6] = [0, 4_096, 4_096, 8_192, 16_384, 0];
+                let threat_bonus = if ft != 0 && tt == 0 {
+                    THREAT_VAL[cur_p6]
+                } else if tt != 0 {
+                    -THREAT_VAL[cur_p6]
+                } else {
+                    0
+                };
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6 + threat_bonus)
                     .clamp(-400_000, 400_000)
             };
 
