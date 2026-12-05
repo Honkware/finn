@@ -1678,7 +1678,7 @@ impl TacticalSearcher {
                         + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
-                        - (hist_score * 1024 / 10_000).clamp(-2048, 2048)
+                        - (hist_score * 1024 / 7_500).clamp(-3_072, 3_072)
                 } else if !mv.is_promotion() {
                     let cap_h = self.capture_hist[cur_pc12][mv.to().index()][victim_p6] as i32;
                     (base_r_1024 / 2)
@@ -1709,7 +1709,7 @@ impl TacticalSearcher {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
-                    if depth <= 6 && moves_searched >= 2 && hist_score < -2_400 * (depth as i32) {
+                    if depth <= 7 && moves_searched >= 2 && hist_score < -2_200 * (depth as i32) {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
