@@ -1413,96 +1413,61 @@ impl HybridEngine {
             (winner, candidates)
         }
 
-        let mut tier1_evals = 0u64;
-        let mut tier2_evals = 0u64;
-        let mut cache_hits = 0u64;
-        let mut root_gpu_q = 0.0f32;
-        let mut root_sigma = 0.25f32;
-        let mut root_entropy = 1.65f32;
-        let mut root_mlh = 30.0f32;
-        let mut root_gpu_valid = false;
-        let mut root_priors_vec: Vec<(Move, f32)> = Vec::new();
-
-        if use_gpu {
-            let mut priors_buf = Vec::with_capacity(root_moves.len());
-            if let Some(cached) = self.cache.probe(root_pos.hash)
-                && cached.eval.tier >= 2
-            {
-                cached.expand_priors(root_moves, root_pos.side, &mut priors_buf);
-                root_gpu_q = (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
-                root_sigma = cached.eval.uncertainty;
-                root_entropy = cached.eval.policy_entropy;
-                root_mlh = cached.eval.mlh;
-                root_gpu_valid = true;
-                cache_hits += 1;
-                root_priors_vec = root_moves
-                    .iter()
-                    .copied()
-                    .zip(priors_buf.iter().copied())
-                    .collect();
-            } else {
-                let mut planes = [0u8; PLANE_STRIDE];
-                encode_position_planes(root_history, &mut planes);
-                let mut evals = [EvalOut::default(); 1];
-                let mut policy = vec![0.0f32; POLICY_SIZE];
-                if self
-                    .backend
-                    .eval_tier1_batch(0, &planes, 1, &mut evals, &mut policy)
-                    .is_ok()
-                {
-                    tier1_evals += 1;
-                    let mut final_eval = evals[0];
-                    let slots = [final_eval.hidden_slot];
-                    let mut t2_evals = [EvalOut::default(); 1];
-                    let mut t2_policy = vec![0.0f32; POLICY_SIZE];
-                    if self
-                        .backend
-                        .eval_tier2_refine(0, &slots, &planes, 1, &mut t2_evals, &mut t2_policy)
-                        .is_ok()
-                    {
-                        tier2_evals += 1;
-                        final_eval = t2_evals[0];
-                        policy = t2_policy;
-                    }
-                    let top_priors = softmax_legal_policy(
-                        root_pos,
-                        root_moves,
-                        &policy,
-                        self.config.policy_temp * self.config.root_policy_temp_mult,
-                        &mut priors_buf,
-                    );
-                    self.cache.store(root_pos.hash, final_eval, top_priors);
-                    root_gpu_q = (final_eval.wdl[0] - final_eval.wdl[2]).clamp(-1.0, 1.0);
-                    root_sigma = final_eval.uncertainty;
-                    root_entropy = final_eval.policy_entropy;
-                    root_mlh = final_eval.mlh;
-                    root_gpu_valid = true;
-                    root_priors_vec = root_moves
-                        .iter()
-                        .copied()
-                        .zip(priors_buf.iter().copied())
-                        .collect();
-                }
-            }
+        #[derive(Clone, Copy)]
+        struct GpuRootMeta {
+            gpu_q: f32,
+            sigma: f32,
+            entropy: f32,
+            mlh: f32,
         }
 
-        let neural_lmr_bias = if root_gpu_valid {
-            ((root_entropy - 1.65) * 200.0 - (root_sigma - 0.25) * 120.0)
-                .clamp(-64.0, 160.0)
-                .round() as i32
-        } else {
-            0
-        };
-        let time_scale = if root_gpu_valid {
-            (1.0 + (root_sigma - 0.25) * 0.40 + (root_entropy - 1.80) * 0.08).clamp(0.88, 1.18)
-        } else {
-            1.0
+        let tier1_evals = Arc::new(AtomicU64::new(0));
+        let tier2_evals = Arc::new(AtomicU64::new(0));
+        let cache_hits = Arc::new(AtomicU64::new(0));
+        let gpu_root_meta = Arc::new(Mutex::new(None::<GpuRootMeta>));
+        let mut root_priors_vec: Vec<(Move, f32)> = Vec::new();
+        let mut cached_root_hit = false;
+
+        if use_gpu
+            && let Some(cached) = self.cache.probe(root_pos.hash)
+            && cached.eval.tier >= 2
+        {
+            let mut priors_buf = Vec::with_capacity(root_moves.len());
+            cached.expand_priors(root_moves, root_pos.side, &mut priors_buf);
+            *gpu_root_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(GpuRootMeta {
+                gpu_q: (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0),
+                sigma: cached.eval.uncertainty,
+                entropy: cached.eval.policy_entropy,
+                mlh: cached.eval.mlh,
+            });
+            cache_hits.fetch_add(1, Ordering::Relaxed);
+            cached_root_hit = true;
+            root_priors_vec = root_moves
+                .iter()
+                .copied()
+                .zip(priors_buf.iter().copied())
+                .collect();
+        }
+
+        let neural_lmr_bias = {
+            let meta = *gpu_root_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(m) = meta {
+                ((m.entropy - 1.65) * 200.0 - (m.sigma - 0.25) * 120.0)
+                    .clamp(-64.0, 160.0)
+                    .round() as i32
+            } else {
+                0
+            }
         };
 
         let threads = self.config.cpu_threads.clamp(1, 64);
         let max_depth = limits.max_depth.unwrap_or(64).clamp(1, 64) as u8;
         let rev_hashes: Arc<[u64]> = Arc::from(reversible_history_hashes(root_history));
-        let shared_priors: Arc<[(Move, f32)]> = Arc::from(root_priors_vec);
+        let shared_priors: Arc<[(Move, f32)]> = Arc::from(root_priors_vec.clone());
         let local_stop = Arc::new(AtomicBool::new(false));
         let total_nodes = Arc::new(AtomicU64::new(0));
         let thread_bests = Arc::new(Mutex::new(vec![
@@ -1559,6 +1524,7 @@ impl HybridEngine {
             };
 
         let root_pos_copy = *root_pos;
+        // Launch ALL CPU AB workers immediately at t=0ms with zero GPU blocking stall.
         for tid in 0..threads {
             let nnue = Arc::clone(&self.nnue);
             let small_nnue = self.small_nnue.clone();
@@ -1661,11 +1627,138 @@ impl HybridEngine {
             });
         }
 
+        // Zero-Stall Async 2-Ply Blackwell Speculative Oracle: runs strictly in parallel on GPU
+        // while all CPU cores search, populating root metadata and pre-evaluating top-8 children
+        // into NeuralCache for 0ms post-search tie-breaks and 0ms next-move root priors.
+        if use_gpu {
+            let backend = Arc::clone(&self.backend);
+            let cache = Arc::clone(&self.cache);
+            let t1_ref = Arc::clone(&tier1_evals);
+            let t2_ref = Arc::clone(&tier2_evals);
+            let meta_ref = Arc::clone(&gpu_root_meta);
+            let local_stop_ref = Arc::clone(&local_stop);
+            let ext_stop = Arc::clone(&stop);
+            let hist_vec = root_history.to_vec();
+            let moves_vec = root_moves.to_vec();
+            let init_priors = root_priors_vec;
+            let policy_temp = self.config.policy_temp;
+            let root_temp = self.config.policy_temp * self.config.root_policy_temp_mult;
+
+            self.worker_pool.submit(move || {
+                let mut priors_ranked = init_priors;
+                if !cached_root_hit && !is_stopped(&local_stop_ref, &ext_stop) {
+                    let mut planes = [0u8; PLANE_STRIDE];
+                    encode_position_planes(&hist_vec, &mut planes);
+                    let mut evals = [EvalOut::default(); 1];
+                    let mut policy = vec![0.0f32; POLICY_SIZE];
+                    if backend
+                        .eval_tier1_batch(0, &planes, 1, &mut evals, &mut policy)
+                        .is_ok()
+                    {
+                        t1_ref.fetch_add(1, Ordering::Relaxed);
+                        let mut final_eval = evals[0];
+                        let slots = [final_eval.hidden_slot];
+                        let mut t2_evals = [EvalOut::default(); 1];
+                        let mut t2_policy = vec![0.0f32; POLICY_SIZE];
+                        if backend
+                            .eval_tier2_refine(0, &slots, &planes, 1, &mut t2_evals, &mut t2_policy)
+                            .is_ok()
+                        {
+                            t2_ref.fetch_add(1, Ordering::Relaxed);
+                            final_eval = t2_evals[0];
+                            policy = t2_policy;
+                        }
+                        let mut pbuf = Vec::with_capacity(moves_vec.len());
+                        let top_priors = softmax_legal_policy(
+                            &root_pos_copy,
+                            &moves_vec,
+                            &policy,
+                            root_temp,
+                            &mut pbuf,
+                        );
+                        cache.store(root_pos_copy.hash, final_eval, top_priors);
+                        *meta_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(GpuRootMeta {
+                            gpu_q: (final_eval.wdl[0] - final_eval.wdl[2]).clamp(-1.0, 1.0),
+                            sigma: final_eval.uncertainty,
+                            entropy: final_eval.policy_entropy,
+                            mlh: final_eval.mlh,
+                        });
+                        priors_ranked = moves_vec.into_iter().zip(pbuf).collect();
+                    }
+                }
+
+                if is_stopped(&local_stop_ref, &ext_stop) || priors_ranked.is_empty() {
+                    return;
+                }
+                priors_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let mut children: Vec<Position> = Vec::with_capacity(8);
+                for &(mv, _) in priors_ranked.iter().take(12) {
+                    if children.len() >= 8 {
+                        break;
+                    }
+                    let mut child_pos = root_pos_copy;
+                    child_pos.make_move(mv);
+                    if cache.probe(child_pos.hash).is_some_and(|c| c.eval.tier >= 2) {
+                        continue;
+                    }
+                    children.push(child_pos);
+                }
+                let k = children.len();
+                if k == 0 || is_stopped(&local_stop_ref, &ext_stop) {
+                    return;
+                }
+                let mut planes_buf = vec![0u8; k * PLANE_STRIDE];
+                let mut child_hist: Vec<Position> = Vec::with_capacity(hist_vec.len() + 1);
+                for (i, &cpos) in children.iter().enumerate() {
+                    child_hist.clear();
+                    child_hist.extend_from_slice(&hist_vec);
+                    child_hist.push(cpos);
+                    let arr: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                        [i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE])
+                        .try_into()
+                        .expect("exact plane stride");
+                    encode_position_planes(&child_hist, arr);
+                }
+                let mut evals_buf = vec![EvalOut::default(); k];
+                let mut policy_buf = vec![0.0f32; k * POLICY_SIZE];
+                if backend
+                    .eval_tier1_batch(0, &planes_buf, k, &mut evals_buf, &mut policy_buf)
+                    .is_ok()
+                {
+                    t1_ref.fetch_add(k as u64, Ordering::Relaxed);
+                    let slots: Vec<u32> = evals_buf.iter().map(|e| e.hidden_slot).collect();
+                    let mut t2_evals = vec![EvalOut::default(); k];
+                    let mut t2_policy = vec![0.0f32; k * POLICY_SIZE];
+                    if backend
+                        .eval_tier2_refine(0, &slots, &planes_buf, k, &mut t2_evals, &mut t2_policy)
+                        .is_ok()
+                    {
+                        t2_ref.fetch_add(k as u64, Ordering::Relaxed);
+                        evals_buf = t2_evals;
+                        policy_buf = t2_policy;
+                    }
+                    let mut cmoves = MoveList::new();
+                    let mut pbuf = Vec::with_capacity(64);
+                    for (i, &cpos) in children.iter().enumerate() {
+                        cmoves.clear();
+                        cpos.generate_legal_moves(&mut cmoves);
+                        let top = softmax_legal_policy(
+                            &cpos,
+                            cmoves.as_slice(),
+                            &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE],
+                            policy_temp,
+                            &mut pbuf,
+                        );
+                        cache.store(cpos.hash, evals_buf[i], top);
+                    }
+                }
+            });
+        }
+
         let mut last_depth = 0u8;
         let mut last_info_at = Instant::now();
-        let scaled_soft_ms = limits
-            .soft_time_ms
-            .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
         loop {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let cur_nodes = total_nodes.load(Ordering::Relaxed);
@@ -1680,12 +1773,29 @@ impl HybridEngine {
                 || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
             {
                 last_depth = snap.depth;
-                let info = build_info(snap, cur_nodes.max(1), tier1_evals, tier2_evals, cache_hits);
+                let info = build_info(
+                    snap,
+                    cur_nodes.max(1),
+                    tier1_evals.load(Ordering::Relaxed),
+                    tier2_evals.load(Ordering::Relaxed),
+                    cache_hits.load(Ordering::Relaxed),
+                );
                 on_info(&info);
                 last_info_at = Instant::now();
             }
 
-            let eff_soft_ms = if let Some(base_soft) = scaled_soft_ms {
+            let time_scale = {
+                let meta = *gpu_root_meta
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(m) = meta {
+                    (1.0 + (m.sigma - 0.25) * 0.40 + (m.entropy - 1.80) * 0.08).clamp(0.88, 1.18)
+                } else {
+                    1.0
+                }
+            };
+            let eff_soft_ms = if let Some(base_soft_raw) = limits.soft_time_ms {
+                let base_soft = ((base_soft_raw as f32) * time_scale).round().max(1.0) as u64;
                 let tr = *tid0_tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1727,9 +1837,8 @@ impl HybridEngine {
             select_voted_best(&slots, root_moves[0])
         };
 
-        // Contested-root Blackwell micro-burst tie-breaker: when multiple distinct SMP candidates
-        // sit within 18cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
-        // to 4 child positions and break near-ties only on confident high-margin GPU preference.
+        // Zero-Stall Contested-Root Blackwell Tie-Breaker: reads pre-evaluated children directly
+        // from NeuralCache (0ms stall), falling back to a micro-batch only if uncached.
         let elapsed_after_ab = start.elapsed().as_millis() as u64;
         let within_hard_budget = limits
             .max_time_ms
@@ -1754,47 +1863,76 @@ impl HybridEngine {
             }
             if contested.len() >= 2 {
                 let k = contested.len();
-                let mut planes_buf = vec![0u8; k * PLANE_STRIDE];
-                let mut child_hist: Vec<Position> = Vec::with_capacity(root_history.len() + 1);
+                let mut evals_opt: Vec<Option<EvalOut>> = vec![None; k];
                 let mut eval_valid = vec![true; k];
+                let mut miss_indices: Vec<usize> = Vec::new();
+                let mut child_positions: Vec<Position> = Vec::with_capacity(k);
                 for (i, cand) in contested.iter().enumerate() {
                     let mut child_pos = *root_pos;
                     child_pos.make_move(cand.best_move);
                     if child_pos.is_fifty_move_draw() || child_pos.is_insufficient_material() {
                         eval_valid[i] = false;
+                    } else if let Some(cached) = self.cache.probe(child_pos.hash) {
+                        evals_opt[i] = Some(cached.eval);
+                        cache_hits.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        miss_indices.push(i);
                     }
-                    child_hist.clear();
-                    child_hist.extend_from_slice(root_history);
-                    child_hist.push(child_pos);
-                    let plane_arr: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
-                        [i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE])
-                        .try_into()
-                        .expect("exact plane stride");
-                    encode_position_planes(&child_hist, plane_arr);
+                    child_positions.push(child_pos);
                 }
-                let mut evals_buf = vec![EvalOut::default(); k];
-                let mut policy_buf = vec![0.0f32; k * POLICY_SIZE];
-                if self
-                    .backend
-                    .eval_tier1_batch(0, &planes_buf, k, &mut evals_buf, &mut policy_buf)
-                    .is_ok()
-                {
-                    tier1_evals += k as u64;
-                    let slots: Vec<u32> = evals_buf.iter().map(|e| e.hidden_slot).collect();
-                    let mut t2_evals = vec![EvalOut::default(); k];
-                    let mut t2_policy = vec![0.0f32; k * POLICY_SIZE];
+
+                if !miss_indices.is_empty() {
+                    let m = miss_indices.len();
+                    let mut planes_buf = vec![0u8; m * PLANE_STRIDE];
+                    let mut child_hist: Vec<Position> = Vec::with_capacity(root_history.len() + 1);
+                    for (j, &idx) in miss_indices.iter().enumerate() {
+                        child_hist.clear();
+                        child_hist.extend_from_slice(root_history);
+                        child_hist.push(child_positions[idx]);
+                        let plane_arr: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                            [j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE])
+                            .try_into()
+                            .expect("exact plane stride");
+                        encode_position_planes(&child_hist, plane_arr);
+                    }
+                    let mut evals_buf = vec![EvalOut::default(); m];
+                    let mut policy_buf = vec![0.0f32; m * POLICY_SIZE];
                     if self
                         .backend
-                        .eval_tier2_refine(0, &slots, &planes_buf, k, &mut t2_evals, &mut t2_policy)
+                        .eval_tier1_batch(0, &planes_buf, m, &mut evals_buf, &mut policy_buf)
                         .is_ok()
                     {
-                        tier2_evals += k as u64;
-                        evals_buf = t2_evals;
+                        tier1_evals.fetch_add(m as u64, Ordering::Relaxed);
+                        let slots: Vec<u32> = evals_buf.iter().map(|e| e.hidden_slot).collect();
+                        let mut t2_evals = vec![EvalOut::default(); m];
+                        let mut t2_policy = vec![0.0f32; m * POLICY_SIZE];
+                        if self
+                            .backend
+                            .eval_tier2_refine(
+                                0,
+                                &slots,
+                                &planes_buf,
+                                m,
+                                &mut t2_evals,
+                                &mut t2_policy,
+                            )
+                            .is_ok()
+                        {
+                            tier2_evals.fetch_add(m as u64, Ordering::Relaxed);
+                            evals_buf = t2_evals;
+                        }
+                        for (j, &idx) in miss_indices.iter().enumerate() {
+                            evals_opt[idx] = Some(evals_buf[j]);
+                        }
                     }
-                    let pc = piece_count(root_pos);
-                    let in_check = root_pos.in_check();
-                    let eval_fused = |idx: usize| -> f32 {
-                        let e = evals_buf[idx];
+                }
+
+                let pc = piece_count(root_pos);
+                let in_check = root_pos.in_check();
+                if eval_valid[0]
+                    && let Some(e0) = evals_opt[0]
+                {
+                    let eval_fused = |idx: usize, e: EvalOut| -> f32 {
                         let child_q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
                         let adj_gpu_q = (-child_q + self.gpu_ab_bias).clamp(-1.0, 1.0);
                         fuse_gpu_ab_q(
@@ -1807,23 +1945,24 @@ impl HybridEngine {
                         )
                         .0
                     };
-                    if eval_valid[0] {
-                        let leader_q = eval_fused(0);
-                        let mut best_idx = 0usize;
-                        let mut best_q = leader_q;
-                        for (i, &valid) in eval_valid.iter().enumerate().take(k).skip(1) {
-                            if !valid || evals_buf[i].uncertainty > 0.24 {
-                                continue;
-                            }
-                            let q = eval_fused(i);
-                            if q > best_q {
-                                best_q = q;
-                                best_idx = i;
-                            }
+                    let leader_q = eval_fused(0, e0);
+                    let mut best_idx = 0usize;
+                    let mut best_q = leader_q;
+                    for (i, &valid) in eval_valid.iter().enumerate().take(k).skip(1) {
+                        let Some(e) = evals_opt[i] else {
+                            continue;
+                        };
+                        if !valid || e.uncertainty > 0.24 {
+                            continue;
                         }
-                        if best_idx != 0 && best_q >= leader_q + 0.040 {
-                            final_snap = contested[best_idx];
+                        let q = eval_fused(i, e);
+                        if q > best_q {
+                            best_q = q;
+                            best_idx = i;
                         }
+                    }
+                    if best_idx != 0 && best_q >= leader_q + 0.040 {
+                        final_snap = contested[best_idx];
                     }
                 }
             }
@@ -1833,9 +1972,9 @@ impl HybridEngine {
         let final_info = build_info(
             final_snap,
             final_nodes,
-            tier1_evals,
-            tier2_evals,
-            cache_hits,
+            tier1_evals.load(Ordering::Relaxed),
+            tier2_evals.load(Ordering::Relaxed),
+            cache_hits.load(Ordering::Relaxed),
         );
         on_info(&final_info);
 
@@ -1843,10 +1982,15 @@ impl HybridEngine {
         if !final_snap.is_mate && final_snap.depth >= 1 {
             let ab_q = TacticalSearcher::cp_to_wdl_q(final_snap.score_cp);
             self.last_root_q = Some(ab_q);
-            if root_gpu_valid && final_snap.depth >= 4 {
+            let meta = *gpu_root_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(m) = meta
+                && final_snap.depth >= 4
+            {
                 self.gpu_ab_bias =
-                    (0.85 * self.gpu_ab_bias + 0.15 * (ab_q - root_gpu_q)).clamp(-0.18, 0.18);
-                self.last_root_mlh = Some(root_mlh);
+                    (0.85 * self.gpu_ab_bias + 0.15 * (ab_q - m.gpu_q)).clamp(-0.18, 0.18);
+                self.last_root_mlh = Some(m.mlh);
             }
         }
         let best_move = if final_snap.best_move != Move::NONE {
