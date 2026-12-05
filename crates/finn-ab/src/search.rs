@@ -1947,7 +1947,7 @@ impl TacticalSearcher {
                         for &(cpc, cto, cvic) in &captures_tried[..captures_count] {
                             update_hist_i16(
                                 &mut self.capture_hist[cpc as usize][cto as usize][cvic as usize],
-                                -bonus,
+                                -malus,
                             );
                         }
                         break 'stages;
@@ -1989,6 +1989,34 @@ impl TacticalSearcher {
         } else {
             ProbeBound::Exact
         };
+
+        if excluded == Move::NONE && bound == ProbeBound::Upper && !in_check {
+            if depth >= 3 && prev_pc12 < 12 && prev2_pc12 < 12 {
+                let p_bonus = (8 * (depth as i32) * (depth as i32) + 80 * (depth as i32)).min(1_024);
+                let idx = cont_hist_idx(
+                    prev2_pc12 as usize,
+                    prev2_to,
+                    (prev_pc12 as usize) % 6,
+                    prev_to,
+                );
+                update_hist_i16(&mut self.cont_hist[idx], p_bonus);
+            }
+            if depth >= 4
+                && tt_move != Move::NONE
+                && !tt_move.is_capture()
+                && !tt_move.is_promotion()
+            {
+                let tt_malus =
+                    (7 * (depth as i32) * (depth as i32) + 50 * (depth as i32)).clamp(16, 1_024);
+                let tf = usize::from((opp_threats & tt_move.from().bit()) != 0);
+                let tt_t = usize::from((opp_threats & tt_move.to().bit()) != 0);
+                update_hist_i16(
+                    &mut self.threat_hist[side_i][tt_move.from().index()][tt_move.to().index()][tf]
+                        [tt_t],
+                    -tt_malus,
+                );
+            }
+        }
 
         if excluded == Move::NONE {
             let best_is_tactical =
