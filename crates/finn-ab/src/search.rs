@@ -835,45 +835,12 @@ impl TacticalSearcher {
     }
 
     fn decay_history(&mut self) {
-        for side in self.threat_hist.iter_mut() {
-            for from in side.iter_mut() {
-                for to in from.iter_mut() {
-                    for ft in to.iter_mut() {
-                        for entry in ft.iter_mut() {
-                            *entry >>= 2;
-                        }
-                    }
-                }
-            }
-        }
-        for pc in self.capture_hist.iter_mut() {
-            for to in pc.iter_mut() {
-                for entry in to.iter_mut() {
-                    *entry >>= 2;
-                }
-            }
-        }
-        for entry in self.cont_hist.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist2.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist4.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist6.iter_mut() {
-            *entry >>= 2;
-        }
         for ply_t in self.low_ply_hist.iter_mut() {
             for from_t in ply_t.iter_mut() {
                 for entry in from_t.iter_mut() {
-                    *entry >>= 2;
+                    *entry >>= 1;
                 }
             }
-        }
-        for entry in self.pawn_hist.iter_mut() {
-            *entry >>= 2;
         }
     }
 
