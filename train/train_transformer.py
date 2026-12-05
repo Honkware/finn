@@ -1305,7 +1305,7 @@ def train_stage1(
 
             if step < tier2_start_step:
                 step_tier2 = False
-            elif tier2_prob >= 1.0 or in_wsd_decay or step + 1 == steps:
+            elif tier2_prob >= 1.0 or step + 1 == steps:
                 step_tier2 = True
             else:
                 step_tier2 = tier2_rng.random() < tier2_prob

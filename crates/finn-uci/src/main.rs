@@ -11,7 +11,7 @@ use finn_core::{Color, Move, Position, SyzygyTablebase};
 use finn_gpu::{EvalBackend, load_finn_weights};
 use finn_hybrid::{HybridConfig, HybridEngine, SearchInfo, SearchLimits, SearchMode};
 
-use crate::time::{GoClock, allocate_time_with_context};
+use crate::time::{GoClock, allocate_time_with_overhead};
 
 struct UciOptions {
     search_mode: SearchMode,
@@ -25,6 +25,7 @@ struct UciOptions {
     c_puct_pct: usize,
     tier2_unc_pct: usize,
     tier2_ent_pct: usize,
+    move_overhead_ms: u64,
     syzygy_path: String,
     weights_file: String,
     nnue_file: String,
@@ -46,6 +47,7 @@ impl Default for UciOptions {
             c_puct_pct: 175,
             tier2_unc_pct: 42,
             tier2_ent_pct: 280,
+            move_overhead_ms: 25,
             syzygy_path: String::new(),
             weights_file: String::new(),
             nnue_file: String::new(),
@@ -127,7 +129,7 @@ fn config_from_options(opts: &UciOptions) -> HybridConfig {
         num_gpus,
         arena_mb: opts.arena_mb.max(8),
         hash_mb: opts.hash_mb.max(1),
-        cache_mb: (opts.hash_mb / 2).clamp(4, 1024),
+        cache_mb: (opts.arena_mb / 4).max(opts.hash_mb / 2).clamp(4, 32_768),
         max_batch_size: opts.max_batch_size.clamp(16, 512),
         policy_temp: (opts.policy_temp_pct as f32 / 100.0).clamp(0.5, 2.0),
         tier2_uncertainty_tau: (opts.tier2_unc_pct as f32 / 100.0).clamp(0.05, 2.0),
@@ -195,7 +197,7 @@ fn format_info(info: &SearchInfo) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let mut line = format!(
-        "info depth {} seldepth {} score {} wdl {} {} {} nodes {} nps {} time {}",
+        "info depth {} seldepth {} score {} wdl {} {} {} nodes {} nps {} tbhits {} time {}",
         info.depth,
         info.seldepth,
         score,
@@ -204,6 +206,7 @@ fn format_info(info: &SearchInfo) -> String {
         info.wdl_permille[2],
         info.nodes,
         info.nps,
+        info.stats.tb_hits,
         info.stats.elapsed_ms,
     );
     if !pv_str.is_empty() {
@@ -227,6 +230,7 @@ fn handle_uci() {
     emit_line("option name CPuct type spin default 175 min 50 max 400");
     emit_line("option name Tier2UncTau type spin default 42 min 5 max 200");
     emit_line("option name Tier2EntTau type spin default 280 min 50 max 600");
+    emit_line("option name Move Overhead type spin default 25 min 0 max 5000");
     emit_line("option name SyzygyPath type string default <empty>");
     emit_line("option name WeightsFile type string default <empty>");
     emit_line("option name NnueFile type string default <empty>");
@@ -329,6 +333,11 @@ fn handle_setoption(state: &mut UciState, line: &str) {
             if let Ok(v) = value.parse::<usize>() {
                 state.opts.tier2_ent_pct = v.clamp(50, 600);
                 state.dirty_engine = true;
+            }
+        }
+        "move overhead" | "moveoverheadms" => {
+            if let Ok(v) = value.parse::<u64>() {
+                state.opts.move_overhead_ms = v.clamp(0, 5_000);
             }
         }
         "syzygypath" => {
@@ -454,13 +463,14 @@ fn handle_go(state: &mut UciState, line: &str) {
         .ok()
         .map(|guard| guard.root_time_context(&state.pos))
         .unwrap_or_default();
-    let budget = allocate_time_with_context(
+    let budget = allocate_time_with_overhead(
         clock,
         is_white,
         state.pos.fullmove,
         time_ctx.mlh,
         time_ctx.uncertainty,
         time_ctx.policy_entropy,
+        state.opts.move_overhead_ms,
     );
     let limits = SearchLimits {
         max_nodes,

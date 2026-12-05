@@ -21,7 +21,7 @@ pub const INPUT_PLANES: usize = 112;
 pub const BOARD_SQUARES: usize = 64;
 pub const PLANE_STRIDE: usize = INPUT_PLANES * BOARD_SQUARES;
 pub const POLICY_SIZE: usize = 1858;
-pub const GRAPH_BUCKETS: [usize; 7] = [16, 32, 48, 64, 128, 256, 512];
+pub const GRAPH_BUCKETS: [usize; 10] = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512];
 
 const RING_CAPACITY: usize = 4096;
 const PIECE_VALUES: [f32; 6] = [1.0, 3.1, 3.3, 5.0, 9.2, 0.0];

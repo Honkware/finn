@@ -8,7 +8,7 @@
 
 namespace {
 
-constexpr int kBuckets[FINN_NUM_BUCKETS] = {16, 32, 48, 64, 128, 256, 512};
+constexpr int kBuckets[FINN_NUM_BUCKETS] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512};
 constexpr int kMaxBatch = 512;
 constexpr int kPlaneStride = FINN_INPUT_PLANES * FINN_BOARD_SQUARES;
 

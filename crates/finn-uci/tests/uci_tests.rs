@@ -74,6 +74,7 @@ fn uci_handshake_options_and_movetime_search() {
         "setoption name GPUs value 0",
         "setoption name Hash value 16",
         "setoption name ArenaMB value 16",
+        "setoption name Move Overhead value 35",
         "setoption name Ponder value false",
         "setoption name OwnBook value false",
         "isready",
@@ -93,8 +94,12 @@ fn uci_handshake_options_and_movetime_search() {
         "missing ArenaMB option"
     );
     assert!(
-        lines.iter().any(|l| l.starts_with("info depth ")),
-        "missing info depth line: {lines:?}"
+        lines.iter().any(|l| l.contains("option name Move Overhead")),
+        "missing Move Overhead option"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("info depth ") && l.contains(" tbhits ")),
+        "missing info depth/tbhits line: {lines:?}"
     );
     let best = lines
         .iter()

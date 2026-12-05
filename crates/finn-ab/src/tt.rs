@@ -33,6 +33,7 @@ pub struct TtEntry {
     pub depth: u8,
     pub bound: ProbeBound,
     pub static_eval: i16,
+    pub was_pv: bool,
 }
 
 #[repr(C, align(16))]
@@ -46,6 +47,17 @@ struct TtCluster {
     slots: [TtSlot; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<TtCluster>() == 64);
+const _: () = assert!(std::mem::align_of::<TtCluster>() == 64);
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE_ADVISORY: std::ffi::c_int = 14;
+
 /// Lockless XOR-verified 4-way cache-line-clustered power-of-two transposition table.
 pub struct TranspositionTable {
     clusters: Box<[TtCluster]>,
@@ -55,6 +67,10 @@ pub struct TranspositionTable {
 
 impl TranspositionTable {
     pub fn new(mb: usize) -> Self {
+        Self::new_parallel(mb, 1)
+    }
+
+    pub fn new_parallel(mb: usize, threads: usize) -> Self {
         let cluster_bytes = std::mem::size_of::<TtCluster>();
         let requested_bytes = mb.saturating_mul(1024 * 1024);
         let raw_clusters = requested_bytes / cluster_bytes;
@@ -63,42 +79,62 @@ impl TranspositionTable {
         } else {
             1usize << (usize::BITS - 1 - raw_clusters.leading_zeros())
         };
-        let mut clusters = Vec::with_capacity(len);
-        for _ in 0..len {
-            clusters.push(TtCluster {
-                slots: [
-                    TtSlot {
-                        key_xor: AtomicU64::new(0),
-                        data: AtomicU64::new(0),
-                    },
-                    TtSlot {
-                        key_xor: AtomicU64::new(0),
-                        data: AtomicU64::new(0),
-                    },
-                    TtSlot {
-                        key_xor: AtomicU64::new(0),
-                        data: AtomicU64::new(0),
-                    },
-                    TtSlot {
-                        key_xor: AtomicU64::new(0),
-                        data: AtomicU64::new(0),
-                    },
-                ],
-            });
-        }
-        Self {
-            clusters: clusters.into_boxed_slice(),
+        let layout = std::alloc::Layout::array::<TtCluster>(len).expect("TT layout overflow");
+        // SAFETY: `TtCluster` is `#[repr(C, align(64))]` containing only `AtomicU64` words;
+        // zeroed memory represents empty slots (`key_xor = 0, data = 0`), and `Vec::from_raw_parts`
+        // matches the exact allocation layout for subsequent `into_boxed_slice` deallocation.
+        let clusters: Box<[TtCluster]> = unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<TtCluster>();
+            assert!(!ptr.is_null(), "transposition table OOM for {mb} MiB");
+            #[cfg(target_os = "linux")]
+            {
+                // Transparent hugepages are a best-effort hint; standard 4 KiB pages stay valid if unsupported.
+                let _thp_rc = madvise(
+                    ptr.cast::<std::ffi::c_void>(),
+                    layout.size(),
+                    MADV_HUGEPAGE_ADVISORY,
+                );
+            }
+            Vec::from_raw_parts(ptr, len, len).into_boxed_slice()
+        };
+        let tt = Self {
+            clusters,
             mask: len - 1,
             generation: AtomicU8::new(1),
+        };
+        if threads > 1 && len >= 4096 {
+            tt.clear_parallel(threads);
         }
+        tt
     }
 
     pub fn clear(&self) {
-        for cluster in self.clusters.iter() {
-            for slot in &cluster.slots {
-                slot.key_xor.store(0, Ordering::Relaxed);
-                slot.data.store(0, Ordering::Relaxed);
+        self.clear_parallel(1);
+    }
+
+    pub fn clear_parallel(&self, threads: usize) {
+        let workers = threads.clamp(1, 64).min(self.clusters.len().max(1));
+        if workers <= 1 || self.clusters.len() < 4096 {
+            for cluster in self.clusters.iter() {
+                for slot in &cluster.slots {
+                    slot.key_xor.store(0, Ordering::Relaxed);
+                    slot.data.store(0, Ordering::Relaxed);
+                }
             }
+        } else {
+            let chunk_size = self.clusters.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for chunk in self.clusters.chunks(chunk_size) {
+                    s.spawn(move || {
+                        for cluster in chunk {
+                            for slot in &cluster.slots {
+                                slot.key_xor.store(0, Ordering::Relaxed);
+                                slot.data.store(0, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
         }
         self.generation.store(1, Ordering::Relaxed);
     }
@@ -146,12 +182,14 @@ impl TranspositionTable {
                     depth: ((data >> 32) & 0xFF) as u8,
                     bound,
                     static_eval: ((data >> 48) & 0xFFFF) as u16 as i16,
+                    was_pv: ((data >> 47) & 1) != 0,
                 });
             }
         }
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn store(
         &self,
@@ -161,9 +199,10 @@ impl TranspositionTable {
         depth: u8,
         bound: ProbeBound,
         static_eval: i32,
+        was_pv: bool,
     ) {
         let cluster = &self.clusters[(hash as usize) & self.mask];
-        let age = self.generation.load(Ordering::Relaxed) & 0x3F;
+        let age = self.generation.load(Ordering::Relaxed) & 0x1F;
 
         let mut target_idx = 0usize;
         let mut first_empty: Option<usize> = None;
@@ -181,7 +220,7 @@ impl TranspositionTable {
             }
             let same_key = (old_key_xor ^ old_data) == hash;
             let old_depth = ((old_data >> 32) & 0xFF) as u8;
-            let old_age = ((old_data >> 42) & 0x3F) as u8;
+            let old_age = ((old_data >> 42) & 0x1F) as u8;
             let old_bound = ((old_data >> 40) & 0x03) as u8;
 
             if same_key {
@@ -206,7 +245,7 @@ impl TranspositionTable {
                 break;
             }
 
-            let age_dist = age.wrapping_sub(old_age) & 0x3F;
+            let age_dist = age.wrapping_sub(old_age) & 0x1F;
             let priority = (old_depth as i32)
                 - 8 * (age_dist as i32)
                 + if old_bound == ProbeBound::Exact as u8 {
@@ -234,6 +273,7 @@ impl TranspositionTable {
             | ((depth as u64) << 32)
             | ((bound as u64) << 40)
             | ((age as u64) << 42)
+            | ((u64::from(was_pv)) << 47)
             | ((packed_eval as u64) << 48);
 
         let slot = &cluster.slots[target_idx];

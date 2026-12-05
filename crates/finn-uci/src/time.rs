@@ -15,7 +15,7 @@ pub struct TimeBudget {
     pub hard_ms: u64,
 }
 
-const OVERHEAD_MS: u64 = 25;
+const DEFAULT_OVERHEAD_MS: u64 = 25;
 
 // Allocates a move budget using remaining clock, increment, estimated moves
 // to go, and optional root uncertainty/policy entropy complexity scaling while
@@ -27,9 +27,18 @@ pub fn allocate_time(
     fullmove: u16,
     mlh_estimate: Option<f32>,
 ) -> Option<TimeBudget> {
-    allocate_time_with_context(clock, is_white, fullmove, mlh_estimate, None, None)
+    allocate_time_with_overhead(
+        clock,
+        is_white,
+        fullmove,
+        mlh_estimate,
+        None,
+        None,
+        DEFAULT_OVERHEAD_MS,
+    )
 }
 
+#[allow(dead_code)]
 pub fn allocate_time_with_context(
     clock: GoClock,
     is_white: bool,
@@ -38,11 +47,31 @@ pub fn allocate_time_with_context(
     uncertainty: Option<f32>,
     policy_entropy: Option<f32>,
 ) -> Option<TimeBudget> {
+    allocate_time_with_overhead(
+        clock,
+        is_white,
+        fullmove,
+        mlh_estimate,
+        uncertainty,
+        policy_entropy,
+        DEFAULT_OVERHEAD_MS,
+    )
+}
+
+pub fn allocate_time_with_overhead(
+    clock: GoClock,
+    is_white: bool,
+    fullmove: u16,
+    mlh_estimate: Option<f32>,
+    uncertainty: Option<f32>,
+    policy_entropy: Option<f32>,
+    overhead_ms: u64,
+) -> Option<TimeBudget> {
     if clock.infinite {
         return None;
     }
     if let Some(mt) = clock.movetime_ms {
-        let clamped = mt.saturating_sub(OVERHEAD_MS).max(1);
+        let clamped = mt.saturating_sub(overhead_ms).max(1);
         return Some(TimeBudget {
             soft_ms: clamped,
             hard_ms: clamped,
@@ -60,13 +89,13 @@ pub fn allocate_time_with_context(
         clock.binc_ms
     };
 
-    if remaining <= OVERHEAD_MS {
+    if remaining <= overhead_ms {
         return Some(TimeBudget {
             soft_ms: 1,
             hard_ms: 1,
         });
     }
-    let usable = remaining - OVERHEAD_MS;
+    let usable = remaining - overhead_ms;
 
     let horizon = if let Some(mtg) = clock.movestogo {
         f64::from(mtg.max(1))
@@ -164,7 +193,18 @@ mod tests {
             complex.soft_ms,
             calm.soft_ms
         );
-        let max_usable_cap = ((20_000 - OVERHEAD_MS) as f64 * 0.45).round() as u64;
+        let max_usable_cap = ((20_000 - DEFAULT_OVERHEAD_MS) as f64 * 0.45).round() as u64;
         assert!(complex.hard_ms <= max_usable_cap);
+    }
+
+    #[test]
+    fn custom_overhead_reserves_requested_margin() {
+        let clock = GoClock {
+            movetime_ms: Some(1_000),
+            ..Default::default()
+        };
+        let b = allocate_time_with_overhead(clock, true, 1, None, None, None, 200).expect("budget");
+        assert_eq!(b.soft_ms, 800);
+        assert_eq!(b.hard_ms, 800);
     }
 }

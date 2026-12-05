@@ -29,7 +29,6 @@ use crate::trigger::{
 
 const AB_QUEUE_CAPACITY: usize = 256;
 const QS_PREFILTER_MAX_NODES: u64 = 64;
-const QS_PREFILTER_MAX_PLY: usize = 3;
 const COORDINATOR_POLL_MS: u64 = 2;
 const INFO_INTERVAL_MS: u64 = 50;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
@@ -461,7 +460,7 @@ impl HybridEngine {
         nnue: NnueWeights,
         tb: SyzygyTablebase,
     ) -> Self {
-        let tt = Arc::new(TranspositionTable::new(config.hash_mb));
+        let tt = Arc::new(TranspositionTable::new_parallel(config.hash_mb, config.cpu_threads));
         let cache = Arc::new(NeuralCache::new(config.cache_mb));
         let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
         let disagree_log = config
@@ -564,7 +563,7 @@ impl HybridEngine {
         Arc::get_mut(&mut self.mcgs)
             .expect("mcgs idle between searches")
             .reset();
-        self.tt.clear();
+        self.tt.clear_parallel(self.config.cpu_threads);
         self.cache.clear();
         self.ab_pool
             .lock()
@@ -752,7 +751,7 @@ impl HybridEngine {
             let gpu_threads = self.config.gpu_threads.max(1);
             let cpu_threads = self.config.cpu_threads;
             let root_ab_threads = if cpu_threads >= 2 {
-                ((cpu_threads * 3) / 4).clamp(1, cpu_threads - 1).min(32)
+                ((cpu_threads * 3) / 4).clamp(1, cpu_threads - 1).min(256)
             } else {
                 0
             };
@@ -2344,8 +2343,7 @@ fn gpu_feeder_worker(
                     }
 
                     // 3. Fast quiescence tactical pre-filter on shallow or checking leaves.
-                    let (qs_spike, qs_cp) = if path.len() <= QS_PREFILTER_MAX_PLY || pos.in_check()
-                    {
+                    let (qs_spike, qs_cp) = if path.len() <= 2 || pos.in_check() {
                         let qs = qs_searcher.quiescence_filter(&pos, QS_PREFILTER_MAX_NODES);
                         let spike = qs.delta_cp.abs() >= config.qs_spike_cp
                             || qs.qs_cp.abs() >= MATE_THRESHOLD;
@@ -3238,6 +3236,13 @@ fn cpu_root_ab_worker(
                     ab_queue,
                     &mut probed_supersede,
                 );
+            }
+
+            if probe.depth >= 12
+                && root_node.is_expanded()
+                && (probe.score_cp >= q_to_cp(root_gpu_q) + 120 || disagree)
+            {
+                mcgs.boost_edge_prior(root_id, probe.best_move, 0.25);
             }
 
             // Anchor the deepest AB best move's child node so select_best_move has an

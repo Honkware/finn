@@ -572,13 +572,22 @@ fn four_way_tt_cluster_and_non_thrashing_probe() {
     // 4 distinct keys landing in the exact same cluster must all coexist simultaneously.
     for i in 0..4u64 {
         let h = base_hash.wrapping_add(i.wrapping_mul(stride));
-        tt.store(h, Move(10 + i as u16), 100 + i as i32 * 50, 8 + i as u8, finn_ab::ProbeBound::Exact, 40);
+        tt.store(
+            h,
+            Move(10 + i as u16),
+            100 + i as i32 * 50,
+            8 + i as u8,
+            finn_ab::ProbeBound::Exact,
+            40,
+            i == 0,
+        );
     }
     for i in 0..4u64 {
         let h = base_hash.wrapping_add(i.wrapping_mul(stride));
         let entry = tt.probe(h).expect("all 4 colliding cluster entries must coexist");
         assert_eq!(entry.score, 100 + i as i16 * 50);
         assert_eq!(entry.depth, 8 + i as u8);
+        assert_eq!(entry.was_pv, i == 0);
     }
 
     // Running probe_tactical must NOT increment TT generation and invalidate deep entries.
@@ -589,7 +598,7 @@ fn four_way_tt_cluster_and_non_thrashing_probe() {
     let _ = s.probe_tactical(&pos, 3, 2_000, &stop);
     // A depth-0 store on the same key must NOT overwrite our depth-11 entry of the same generation.
     let deep_hash = base_hash.wrapping_add(3u64.wrapping_mul(stride));
-    tt.store(deep_hash, Move(99), -500, 0, finn_ab::ProbeBound::Upper, 0);
+    tt.store(deep_hash, Move(99), -500, 0, finn_ab::ProbeBound::Upper, 0, false);
     let kept = tt.probe(deep_hash).expect("deep entry preserved");
     assert_eq!(kept.depth, 11, "probe_tactical must not advance TT generation and allow depth-0 overwrite");
 }

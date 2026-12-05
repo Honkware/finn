@@ -4015,8 +4015,8 @@ mod v3_tests {
             };
         }
         for b in 0..OUTPUT_BUCKETS {
-            for j in 0..L2_SIZE_V5 {
-                fc0_biases[b][j] = ((next_u64() % 2001) as i32 - 1000) * Q_L_V5;
+            for bias in fc0_biases[b].iter_mut().take(L2_SIZE_V5) {
+                *bias = ((next_u64() % 2001) as i32 - 1000) * Q_L_V5;
             }
             for m in 0..L3_SIZE_V5 {
                 for (k, w) in fc1_weights[b][m].iter_mut().enumerate().take(30) {
