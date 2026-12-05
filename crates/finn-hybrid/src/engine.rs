@@ -402,6 +402,7 @@ pub struct HybridEngine {
     backend: Arc<EvalBackend>,
     nnue: Arc<NnueWeights>,
     small_nnue: Option<Arc<NnueWeights>>,
+    small_net_thresh: i32,
     tt: Arc<TranspositionTable>,
     cache: Arc<NeuralCache>,
     tb: Arc<SyzygyTablebase>,
@@ -487,6 +488,7 @@ impl HybridEngine {
             backend: Arc::new(backend),
             nnue: Arc::new(nnue),
             small_nnue: None,
+            small_net_thresh: 310,
             tt,
             cache,
             tb: Arc::new(tb),
@@ -504,6 +506,12 @@ impl HybridEngine {
     /// Attaches an optional fast Small NNUE (SF17+ Dual-Net lazy eval) alongside the primary NNUE.
     pub fn with_small_nnue(mut self, small: Option<NnueWeights>) -> Self {
         self.small_nnue = small.map(Arc::new);
+        self
+    }
+
+    /// Sets the O(1) material-imbalance centipawn threshold for Dual-Net Small NNUE dispatch.
+    pub fn with_small_net_thresh(mut self, thresh: i32) -> Self {
+        self.small_net_thresh = thresh.clamp(0, 2000);
         self
     }
 
@@ -1562,6 +1570,7 @@ impl HybridEngine {
         for tid in 0..threads {
             let nnue = Arc::clone(&self.nnue);
             let small_nnue = self.small_nnue.clone();
+            let small_net_thresh = self.small_net_thresh;
             let tt = Arc::clone(&self.tt);
             let tb = Arc::clone(&self.tb);
             let ab_pool = Arc::clone(&self.ab_pool);
@@ -1576,6 +1585,7 @@ impl HybridEngine {
             self.worker_pool.submit(move || {
                 let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
                 searcher.set_small_nnue(small_nnue);
+                searcher.set_small_net_thresh(small_net_thresh);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
                 let mut prev_nodes = 0u64;
                 let worker_stop = AtomicBool::new(false);
