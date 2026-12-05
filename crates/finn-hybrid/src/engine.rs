@@ -1161,12 +1161,14 @@ impl HybridEngine {
                         >= self.config.disagree_tau;
 
                 let mut mcgs_ab_depth = 0u8;
+                let mut mcgs_ab_parent_cp: Option<i32> = None;
                 let fused_mcgs_q = if !mcgs_choice.child.is_none() {
                     let cn = arena.node(mcgs_choice.child);
                     let cp = cn.ab_eval_cp.load(Ordering::Relaxed);
                     let d = cn.ab_depth.load(Ordering::Acquire);
                     if cp != UNPROBED_CP {
                         mcgs_ab_depth = d;
+                        mcgs_ab_parent_cp = Some(-(cp as i32));
                         fuse_gpu_ab_q(
                             mcgs_choice.q,
                             cn.uncertainty().max(0.08),
@@ -1215,8 +1217,12 @@ impl HybridEngine {
                     && final_ab.depth >= 16
                     && mcgs_ab_depth >= 10
                     && fused_ab_q > fused_mcgs_q + 0.04;
+                let tactical_rescue_handoff = final_ab.depth >= 12
+                    && mcgs_ab_depth >= 7
+                    && mcgs_ab_parent_cp.is_some_and(|m_cp| final_ab.score_cp - m_cp >= 150)
+                    && fused_ab_q > fused_mcgs_q + 0.12;
 
-                if endgame_handoff {
+                if endgame_handoff || tactical_rescue_handoff {
                     best_move = final_ab.best_move;
                     let tt_pv = self.extract_tt_pv(root_pos, best_move, 24);
                     final_info.pv = if tt_pv.is_empty() {
@@ -1796,9 +1802,10 @@ impl HybridEngine {
         let verify_start = Instant::now();
         let verify_budget_ms = match limits.max_time_ms {
             Some(ms) if ms < 80 => 12u64,
-            _ => 30u64,
+            Some(ms) if ms < 160 => 30u64,
+            _ => 48u64,
         };
-        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(6, 10);
+        let verify_depth = root_ab_depth.max(self.config.ab_probe_depth).clamp(8, 12);
         let stop_flag = AtomicBool::new(false);
         let mut searcher = acquire_searcher(&self.ab_pool, &self.nnue, &self.tt, &self.tb, 0);
         let mut verified_this_pass: Vec<Move> = Vec::with_capacity(32);
@@ -2003,10 +2010,20 @@ impl HybridEngine {
                 if over_budget_fast_checks >= 10 {
                     break;
                 }
+                let first_over = over_budget_fast_checks == 0;
                 over_budget_fast_checks += 1;
-                (3, 1_500)
+                if first_over && choice.mv != root_ab_best {
+                    (6, 12_000)
+                } else {
+                    (3, 1_500)
+                }
             } else {
-                (verify_depth, 24_000)
+                let cap = if choice.mv != root_ab_best {
+                    64_000
+                } else {
+                    32_000
+                };
+                (verify_depth, cap)
             };
 
             if let Some(cp) = verify_single(&mut searcher, edge_idx, choice.mv, d, cap) {

@@ -47,6 +47,7 @@ pub struct SelectScratch {
     history: Vec<Position>,
     path_hashes: Vec<u64>,
     move_buf: MoveList,
+    descent_counter: u64,
 }
 
 impl SelectScratch {
@@ -55,6 +56,7 @@ impl SelectScratch {
             history: Vec::with_capacity(64),
             path_hashes: Vec::with_capacity(64),
             move_buf: MoveList::new(),
+            descent_counter: 0,
         }
     }
 }
@@ -243,6 +245,13 @@ impl McgsSearch {
         scratch.path_hashes.clear();
         scratch.path_hashes.push(root_pos.hash);
 
+        let cpuct_mult = if (scratch.descent_counter & 1) == 0 {
+            0.85
+        } else {
+            1.15
+        };
+        scratch.descent_counter = scratch.descent_counter.wrapping_add(1);
+
         let mut path = Vec::with_capacity(32);
         let mut curr_id = root;
         let mut curr_pos = *root_pos;
@@ -319,7 +328,7 @@ impl McgsSearch {
                 };
             }
 
-            let best_idx = self.pick_puct_edge(curr_node, edges, path.is_empty());
+            let best_idx = self.pick_puct_edge(curr_node, edges, path.is_empty(), cpuct_mult);
             let edge = &edges[best_idx];
 
             let mut next_pos = curr_pos;
@@ -422,7 +431,13 @@ impl McgsSearch {
         }
     }
 
-    fn pick_puct_edge(&self, parent: &GraphNode, edges: &[GraphEdge], is_root: bool) -> usize {
+    fn pick_puct_edge(
+        &self,
+        parent: &GraphNode,
+        edges: &[GraphEdge],
+        is_root: bool,
+        cpuct_mult: f32,
+    ) -> usize {
         // Immediate forced-mate selection: pick child with ProvedLoss and shortest bound_ply.
         let mut best_win_idx: Option<usize> = None;
         let mut best_win_ply = i16::MAX;
@@ -464,7 +479,7 @@ impl McgsSearch {
         let c_base = ((n_total as f32 + self.config.c_puct_base + 1.0) / self.config.c_puct_base)
             .ln()
             + c_init;
-        let c_puct = c_base * (1.0 + self.config.uncertainty_weight * sigma);
+        let c_puct = c_base * cpuct_mult * (1.0 + self.config.uncertainty_weight * sigma);
         let sqrt_parent = (n_total as f32).sqrt();
 
         let parent_q = parent.effective_q(self.config.minimax_blend_visits);
@@ -538,8 +553,8 @@ impl McgsSearch {
             }
 
             if eif > 0 {
-                let denom = (ev + eif) as f32;
-                q = (q * ev as f32 - self.config.virtual_loss * eif as f32) / denom;
+                let frac = eif as f32 / (ev + eif) as f32;
+                q = (q - 0.50 * self.config.virtual_loss * frac).clamp(-1.0, 1.0);
             }
 
             let u = c_puct * prior * sqrt_parent / (1.0 + (ev + eif) as f32);
@@ -1061,7 +1076,7 @@ impl McgsSearch {
     }
 
     /// Ceres-style Q-based root selection: prefers shortest forced win, avoids proved losses,
-    /// and otherwise picks highest effective Q among mature moves (`visits >= 0.15 * max_visits`).
+    /// and otherwise picks highest effective Q among mature moves (`visits >= 0.35 * max_visits`).
     pub fn select_best_move(&self, root: NodeId) -> Option<RootChoice> {
         self.select_best_move_inner(root, None)
     }
@@ -1274,10 +1289,12 @@ impl McgsSearch {
             });
         }
 
-        let min_visits = ((ref_max_visits as f32) * 0.15).ceil().max(1.0) as u32;
+        let min_visits = ((ref_max_visits as f32) * 0.35).ceil().max(1.0) as u32;
         let lcb_score = |c: &Candidate| -> f32 {
-            let penalty = (0.15 / (c.visits.max(1) as f32).sqrt()).min(0.08);
-            c.q - penalty
+            let v_ratio = (c.visits as f32 / ref_max_visits.max(1) as f32).clamp(0.0, 1.0);
+            let unc_pen = (0.35 / (c.visits.max(1) as f32).sqrt()).min(0.12);
+            let share_pen = 0.035 * (1.0 - v_ratio);
+            c.q - unc_pen - share_pen
         };
         let mut chosen: Option<&Candidate> = None;
         for cand in &candidates {

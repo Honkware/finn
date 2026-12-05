@@ -955,10 +955,10 @@ fn empirical_bayes_wdl_lcb_penalizes_high_variance_low_visit_move() {
     after_d4.make_move(d4);
     let (cid_d4, _) = search.arena().get_or_create_node(after_d4.hash).unwrap();
     let c_d4 = search.arena().node(cid_d4);
-    c_d4.visits.store(800, Ordering::Relaxed);
-    c_d4.w_sum.store((800.0 * 0.345 * 1_000_000.0) as i64, Ordering::Relaxed);
-    c_d4.d_sum.store((800.0 * 0.200 * 1_000_000.0) as i64, Ordering::Relaxed);
-    c_d4.l_sum.store((800.0 * 0.455 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.visits.store(2000, Ordering::Relaxed);
+    c_d4.w_sum.store((2000.0 * 0.345 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.d_sum.store((2000.0 * 0.200 * 1_000_000.0) as i64, Ordering::Relaxed);
+    c_d4.l_sum.store((2000.0 * 0.455 * 1_000_000.0) as i64, Ordering::Relaxed);
     c_d4.uncertainty_bits.store(0.50f32.to_bits(), Ordering::Relaxed);
 
     let edges = search.arena().edges(search.arena().node(root));
@@ -966,13 +966,37 @@ fn empirical_bayes_wdl_lcb_penalizes_high_variance_low_visit_move() {
     edges[1].child.store(cid_d4.0, Ordering::Release);
     edges[0].visits.store(5000, Ordering::Relaxed);
     edges[0].q_edge_sum.store((5000.0 * 0.100 * 1_000_000.0) as i64, Ordering::Relaxed);
-    edges[1].visits.store(800, Ordering::Relaxed);
-    edges[1].q_edge_sum.store((800.0 * 0.102 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].visits.store(2000, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((2000.0 * 0.102 * 1_000_000.0) as i64, Ordering::Relaxed);
 
     let choice = search.select_best_move(root).expect("best move");
     assert_eq!(choice.mv, e4, "low-variance 5000-visit consensus must beat lower-visit +0.002 Q");
 
-    edges[1].q_edge_sum.store((800.0 * 0.180 * 1_000_000.0) as i64, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((2000.0 * 0.180 * 1_000_000.0) as i64, Ordering::Relaxed);
     let choice2 = search.select_best_move(root).expect("best move");
-    assert_eq!(choice2.mv, d4, "genuinely stronger 800-visit move at Q=+0.18 must still win");
+    assert_eq!(choice2.mv, d4, "genuinely stronger mature 2000-visit move at Q=+0.18 must still win");
+}
+
+#[test]
+fn immature_move_below_maturity_ratio_cannot_override_consensus() {
+    let start = Position::startpos();
+    let e4 = Move::from_uci(&start, "e2e4").unwrap();
+    let d4 = Move::from_uci(&start, "d2d4").unwrap();
+
+    let search = McgsSearch::with_mb(16, McgsConfig::default());
+    let root = search.get_or_create_root(&start).unwrap();
+    search.apply_eval(root, [0.4, 0.4, 0.2], 0.1, 1.0, 30.0, &[e4, d4], &[0.5, 0.5]);
+
+    let edges = search.arena().edges(search.arena().node(root));
+    edges[0].visits.store(5000, Ordering::Relaxed);
+    edges[0].q_edge_sum.store((5000.0 * 0.100 * 1_000_000.0) as i64, Ordering::Relaxed);
+    // 1000 visits is 20% of 5000 (< 35% maturity threshold), so higher Q must not override consensus.
+    edges[1].visits.store(1000, Ordering::Relaxed);
+    edges[1].q_edge_sum.store((1000.0 * 0.220 * 1_000_000.0) as i64, Ordering::Relaxed);
+
+    let choice = search.select_best_move(root).expect("best move");
+    assert_eq!(
+        choice.mv, e4,
+        "immature 20%-visit move must not override 5000-visit consensus"
+    );
 }

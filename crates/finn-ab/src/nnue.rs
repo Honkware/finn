@@ -956,33 +956,46 @@ impl Accumulator {
             }
         }
 
-        let prev_pawn_threats = if weights.threat_v5 {
-            [
-                pawn_attacks_bb(
-                    Color::White,
-                    prev.color_bb[Color::White.index()] & prev.piece_bb[Piece::Pawn.index()],
-                ),
-                pawn_attacks_bb(
-                    Color::Black,
-                    prev.color_bb[Color::Black.index()] & prev.piece_bb[Piece::Pawn.index()],
-                ),
-            ]
+        let (prev_pawn_threats, next_pawn_threats, moved_sq_mask) = if weights.threat_v5 {
+            let prev_wp =
+                prev.color_bb[Color::White.index()] & prev.piece_bb[Piece::Pawn.index()];
+            let prev_bp =
+                prev.color_bb[Color::Black.index()] & prev.piece_bb[Piece::Pawn.index()];
+            let next_wp =
+                next.color_bb[Color::White.index()] & next.piece_bb[Piece::Pawn.index()];
+            let next_bp =
+                next.color_bb[Color::Black.index()] & next.piece_bb[Piece::Pawn.index()];
+            let prev_pt = [
+                pawn_attacks_bb(Color::White, prev_wp),
+                pawn_attacks_bb(Color::Black, prev_bp),
+            ];
+            let next_pt = [
+                if next_wp == prev_wp {
+                    prev_pt[0]
+                } else {
+                    pawn_attacks_bb(Color::White, next_wp)
+                },
+                if next_bp == prev_bp {
+                    prev_pt[1]
+                } else {
+                    pawn_attacks_bb(Color::Black, next_bp)
+                },
+            ];
+            let cap_mask = match cap_opt {
+                Some((_, cap_sq)) => 1u64 << cap_sq.0,
+                None => 0,
+            };
+            let castle_mask = match (us, kind) {
+                (Color::White, MoveKind::CastleKing) => (1u64 << 7) | (1u64 << 5),
+                (Color::White, MoveKind::CastleQueen) => (1u64 << 0) | (1u64 << 3),
+                (Color::Black, MoveKind::CastleKing) => (1u64 << 63) | (1u64 << 61),
+                (Color::Black, MoveKind::CastleQueen) => (1u64 << 56) | (1u64 << 59),
+                _ => 0,
+            };
+            let sq_mask = (1u64 << from.0) | (1u64 << to.0) | cap_mask | castle_mask;
+            (prev_pt, next_pt, sq_mask)
         } else {
-            [0, 0]
-        };
-        let next_pawn_threats = if weights.threat_v5 {
-            [
-                pawn_attacks_bb(
-                    Color::White,
-                    next.color_bb[Color::White.index()] & next.piece_bb[Piece::Pawn.index()],
-                ),
-                pawn_attacks_bb(
-                    Color::Black,
-                    next.color_bb[Color::Black.index()] & next.piece_bb[Piece::Pawn.index()],
-                ),
-            ]
-        } else {
-            [0, 0]
+            ([0, 0], [0, 0], 0)
         };
 
         for c in [Color::White, Color::Black] {
@@ -998,6 +1011,13 @@ impl Accumulator {
                 let new_opp_hit = next.color_bb[ci] & new_opp_atk;
                 let old_opp_pawn = prev_pawn_threats[oi];
                 let new_opp_pawn = next_pawn_threats[oi];
+                if old_opp_hit == new_opp_hit
+                    && old_own_atk == new_own_atk
+                    && old_opp_pawn == new_opp_pawn
+                    && (old_opp_hit & moved_sq_mask) == 0
+                {
+                    continue;
+                }
                 let kinds = [
                     (
                         false,
@@ -1025,7 +1045,7 @@ impl Accumulator {
                     ),
                 ];
                 for (defended, by_pawn, old_all, new_all) in kinds {
-                    if (old_all | new_all) == 0 {
+                    if ((old_all ^ new_all) | (old_all & moved_sq_mask)) == 0 {
                         continue;
                     }
                     for piece in Piece::ALL {
@@ -2608,12 +2628,20 @@ unsafe fn pairwise_screlu_dot_avx512(stm: &[i16], w_stm: &[i8], ntm: &[i16], w_n
 
 #[repr(align(64))]
 struct AlignedActV5 {
-    vals: [u8; L1_MAX],
+    vals: std::mem::MaybeUninit<[u8; L1_MAX]>,
 }
 
-impl Default for AlignedActV5 {
-    fn default() -> Self {
-        Self { vals: [0; L1_MAX] }
+impl AlignedActV5 {
+    #[inline]
+    fn uninit() -> Self {
+        Self {
+            vals: std::mem::MaybeUninit::uninit(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.vals.as_mut_ptr().cast::<u8>()
     }
 }
 
@@ -2668,44 +2696,42 @@ fn eval_deep_v5_scalar(
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
     let half = l1 / 2;
-    let mut ft_out = AlignedActV5::default();
-    for i in 0..half {
-        let s0 = (stm[i] as i32).clamp(0, QA);
-        let s1 = (stm[i + half] as i32).clamp(0, QA);
-        ft_out.vals[i] = ((s0 * s1 + 256) >> 9) as u8;
-        let n0 = (ntm[i] as i32).clamp(0, QA);
-        let n1 = (ntm[i + half] as i32).clamp(0, QA);
-        ft_out.vals[half + i] = ((n0 * n1 + 256) >> 9) as u8;
-    }
+    let mut ft_out = AlignedActV5::uninit();
+    let ft_ptr = ft_out.as_mut_ptr();
+    // SAFETY: pairwise loop initializes all `[0..l1)` elements before any read in chunk loop.
+    unsafe {
+        for i in 0..half {
+            let s0 = (stm[i] as i32).clamp(0, QA);
+            let s1 = (stm[i + half] as i32).clamp(0, QA);
+            ft_ptr.add(i).write(((s0 * s1 + 256) >> 9) as u8);
+            let n0 = (ntm[i] as i32).clamp(0, QA);
+            let n1 = (ntm[i + half] as i32).clamp(0, QA);
+            ft_ptr.add(half + i).write(((n0 * n1 + 256) >> 9) as u8);
+        }
 
-    let mut acc0 = head.fc0_biases[bucket];
-    let fc0_b = head.fc0_bucket(bucket, l1);
-    let n_chunks = l1 / 4;
-    for c in 0..n_chunks {
-        let off = c * 4;
-        let chunk = u32::from_ne_bytes([
-            ft_out.vals[off],
-            ft_out.vals[off + 1],
-            ft_out.vals[off + 2],
-            ft_out.vals[off + 3],
-        ]);
-        if chunk == 0 {
-            continue;
+        let mut acc0 = head.fc0_biases[bucket];
+        let fc0_b = head.fc0_bucket(bucket, l1);
+        let n_chunks = l1 / 4;
+        for c in 0..n_chunks {
+            let off = c * 4;
+            let u0 = ft_ptr.add(off).read() as i32;
+            let u1 = ft_ptr.add(off + 1).read() as i32;
+            let u2 = ft_ptr.add(off + 2).read() as i32;
+            let u3 = ft_ptr.add(off + 3).read() as i32;
+            if (u0 | u1 | u2 | u3) == 0 {
+                continue;
+            }
+            let w_chunk = &fc0_b[c * 64..(c + 1) * 64];
+            for j in 0..L2_SIZE_V5 {
+                let wj = &w_chunk[j * 4..j * 4 + 4];
+                acc0[j] += u0 * (wj[0] as i32)
+                    + u1 * (wj[1] as i32)
+                    + u2 * (wj[2] as i32)
+                    + u3 * (wj[3] as i32);
+            }
         }
-        let u0 = ft_out.vals[off] as i32;
-        let u1 = ft_out.vals[off + 1] as i32;
-        let u2 = ft_out.vals[off + 2] as i32;
-        let u3 = ft_out.vals[off + 3] as i32;
-        let w_chunk = &fc0_b[c * 64..(c + 1) * 64];
-        for j in 0..L2_SIZE_V5 {
-            let wj = &w_chunk[j * 4..j * 4 + 4];
-            acc0[j] += u0 * (wj[0] as i32)
-                + u1 * (wj[1] as i32)
-                + u2 * (wj[2] as i32)
-                + u3 * (wj[3] as i32);
-        }
+        eval_deep_v5_tail_scalar(head, bucket, &acc0)
     }
-    eval_deep_v5_tail_scalar(head, bucket, &acc0)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2754,10 +2780,11 @@ unsafe fn eval_deep_v5_avx2(
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
     let half = l1 / 2;
-    let mut ft_out = AlignedActV5::default();
+    let mut ft_out = AlignedActV5::uninit();
+    let ft_ptr = ft_out.as_mut_ptr();
     let mut acc0 = [0i32; L2_SIZE_V5];
 
-    // SAFETY: CPU feature detection verified AVX2, `l1 % 64 == 0` (`half % 32 == 0`), and all buffers match length.
+    // SAFETY: CPU feature detection verified AVX2, `l1 % 64 == 0` (`half % 32 == 0`), and all bytes `0..l1` are written before read.
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa_vec = _mm256_set1_epi16(QA as i16);
@@ -2767,8 +2794,8 @@ unsafe fn eval_deep_v5_avx2(
         let stm_hi = stm.as_ptr().add(half);
         let ntm_lo = ntm.as_ptr();
         let ntm_hi = ntm.as_ptr().add(half);
-        let out_stm = ft_out.vals.as_mut_ptr();
-        let out_ntm = ft_out.vals.as_mut_ptr().add(half);
+        let out_stm = ft_ptr;
+        let out_ntm = ft_ptr.add(half);
 
         let mut i = 0usize;
         while i < half {
@@ -2798,7 +2825,7 @@ unsafe fn eval_deep_v5_avx2(
         let mut acc0_lo = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().cast());
         let mut acc0_hi = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().add(8).cast());
         let fc0_b = head.fc0_bucket(bucket, l1);
-        let chunk_ptr = ft_out.vals.as_ptr().cast::<u32>();
+        let chunk_ptr = ft_ptr.cast::<u32>();
         let n_chunks = l1 / 4;
         for c in 0..n_chunks {
             let chunk = chunk_ptr.add(c).read();
@@ -2845,17 +2872,18 @@ unsafe fn eval_deep_v5_avx512(
         _mm256_set1_epi16, _mm256_storeu_si256, _mm512_add_epi32, _mm512_cvtepi16_epi8,
         _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_max_epi16,
         _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16, _mm512_set1_epi32,
-        _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
+        _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512, _mm512_test_epi32_mask,
     };
 
     let l1 = stm.len();
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
     let half = l1 / 2;
-    let mut ft_out = AlignedActV5::default();
+    let mut ft_out = AlignedActV5::uninit();
+    let ft_ptr = ft_out.as_mut_ptr();
     let mut acc0 = [0i32; L2_SIZE_V5];
 
-    // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, and `l1 % 64 == 0` (`half % 32 == 0`).
+    // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, `l1 % 64 == 0`, and `0..l1` is initialized before read.
     unsafe {
         let zero = _mm512_setzero_si512();
         let qa_vec = _mm512_set1_epi16(QA as i16);
@@ -2865,8 +2893,8 @@ unsafe fn eval_deep_v5_avx512(
         let stm_hi = stm.as_ptr().add(half);
         let ntm_lo = ntm.as_ptr();
         let ntm_hi = ntm.as_ptr().add(half);
-        let out_stm = ft_out.vals.as_mut_ptr();
-        let out_ntm = ft_out.vals.as_mut_ptr().add(half);
+        let out_stm = ft_ptr;
+        let out_ntm = ft_ptr.add(half);
 
         let mut i = 0usize;
         while i < half {
@@ -2885,9 +2913,25 @@ unsafe fn eval_deep_v5_avx512(
 
         let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
         let fc0_b = head.fc0_bucket(bucket, l1);
-        let chunk_ptr = ft_out.vals.as_ptr().cast::<u32>();
+        let chunk_ptr = ft_ptr.cast::<u32>();
         let n_chunks = l1 / 4;
-        for c in 0..n_chunks {
+        let mut g = 0usize;
+        while g + 16 <= n_chunks {
+            let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
+            let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
+            while nz_mask != 0 {
+                let bit = nz_mask.trailing_zeros() as usize;
+                nz_mask &= nz_mask - 1;
+                let c = g + bit;
+                let chunk = chunk_ptr.add(c).read();
+                let u_vec = _mm512_set1_epi32(chunk as i32);
+                let w_ptr = fc0_b.as_ptr().add(c * 64);
+                let p = _mm512_maddubs_epi16(u_vec, _mm512_loadu_si512(w_ptr.cast()));
+                acc0_vec = _mm512_add_epi32(acc0_vec, _mm512_madd_epi16(p, ones16));
+            }
+            g += 16;
+        }
+        for c in g..n_chunks {
             let chunk = chunk_ptr.add(c).read();
             if chunk == 0 {
                 continue;
@@ -2919,6 +2963,129 @@ unsafe fn eval_deep_v5_avx512(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+unsafe fn eval_deep_v5_avx512vnni(
+    stm: &[i16],
+    ntm: &[i16],
+    head: &DeepHeadV5,
+    bucket: usize,
+) -> i32 {
+    use std::arch::x86_64::{
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi16,
+        _mm256_storeu_si256, _mm512_broadcast_i64x4, _mm512_castsi512_si256,
+        _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
+        _mm512_max_epi16, _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
+        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
+        _mm512_test_epi32_mask, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32,
+    };
+
+    #[inline(always)]
+    unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
+        unsafe {
+            let lo = _mm256_castsi256_si128(v);
+            let hi = _mm256_extracti128_si256::<1>(v);
+            let sum4 = _mm_add_epi32(lo, hi);
+            let sum2 = _mm_add_epi32(sum4, _mm_shuffle_epi32::<0x4E>(sum4));
+            let sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32::<0xB1>(sum2));
+            _mm_cvtsi128_si32(sum1)
+        }
+    }
+
+    let l1 = stm.len();
+    debug_assert_eq!(ntm.len(), l1);
+    debug_assert_eq!(l1 % 64, 0);
+    let half = l1 / 2;
+    let mut ft_out = AlignedActV5::uninit();
+    let ft_ptr = ft_out.as_mut_ptr();
+    let mut acc0 = [0i32; L2_SIZE_V5];
+
+    // SAFETY: CPU feature detection verified AVX-512F, AVX-512BW, and AVX-512 VNNI; `0..l1` is initialized before read.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let qa_vec = _mm512_set1_epi16(QA as i16);
+
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let out_stm = ft_ptr;
+        let out_ntm = ft_ptr.add(half);
+
+        let mut i = 0usize;
+        while i < half {
+            let s_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
+            let s_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
+            let s_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(s_a), s_b);
+            _mm256_storeu_si256(out_stm.add(i).cast(), _mm512_cvtepi16_epi8(s_p));
+
+            let n_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
+            let n_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(n_a), n_b);
+            _mm256_storeu_si256(out_ntm.add(i).cast(), _mm512_cvtepi16_epi8(n_p));
+
+            i += 32;
+        }
+
+        let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
+        let fc0_b = head.fc0_bucket(bucket, l1);
+        let chunk_ptr = ft_ptr.cast::<u32>();
+        let n_chunks = l1 / 4;
+        let mut g = 0usize;
+        while g + 16 <= n_chunks {
+            let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
+            let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
+            while nz_mask != 0 {
+                let bit = nz_mask.trailing_zeros() as usize;
+                nz_mask &= nz_mask - 1;
+                let c = g + bit;
+                let chunk = chunk_ptr.add(c).read();
+                let u_vec = _mm512_set1_epi32(chunk as i32);
+                let w_ptr = fc0_b.as_ptr().add(c * 64);
+                acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
+            }
+            g += 16;
+        }
+        for c in g..n_chunks {
+            let chunk = chunk_ptr.add(c).read();
+            if chunk == 0 {
+                continue;
+            }
+            let u_vec = _mm512_set1_epi32(chunk as i32);
+            let w_ptr = fc0_b.as_ptr().add(c * 64);
+            acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
+        }
+        _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_vec);
+
+        let skip = acc0[15];
+        let mut h1 = [0u8; 32];
+        for j in 0..15 {
+            let t = ((acc0[j] + 32) >> 6).clamp(0, Q_ACT_V5);
+            h1[j] = t as u8;
+            h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
+        }
+        let h1_256 = _mm256_loadu_si256(h1.as_ptr().cast());
+        let h1_512 = _mm512_broadcast_i64x4(h1_256);
+        let fc1_ptr = head.fc1_weights[bucket].as_ptr().cast::<i8>();
+        let mut h2 = [0u8; L3_SIZE_V5];
+        let mut m = 0usize;
+        while m < L3_SIZE_V5 {
+            let w_pair = _mm512_loadu_si512(fc1_ptr.add(m * 32).cast());
+            let dp = _mm512_dpbusd_epi32(zero, h1_512, w_pair);
+            let acc_lo = head.fc1_biases[bucket][m] + hsum_epi32_256(_mm512_castsi512_si256(dp));
+            let acc_hi = head.fc1_biases[bucket][m + 1]
+                + hsum_epi32_256(_mm512_extracti64x4_epi64::<1>(dp));
+            h2[m] = ((acc_lo + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            h2[m + 1] = ((acc_hi + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            m += 2;
+        }
+        let ones16_256 = _mm256_set1_epi16(1);
+        let fc2 = head.fc2_biases[bucket]
+            + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16_256);
+        scale_deep_v5_i64((fc2 as i64) + (skip as i64))
+    }
+}
+
 #[inline]
 fn eval_deep_v5_dispatch(
     stm: &[i16],
@@ -2933,6 +3100,10 @@ fn eval_deep_v5_dispatch(
             && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
+            if std::arch::is_x86_feature_detected!("avx512vnni") {
+                // SAFETY: CPU feature detection verified AVX-512F, AVX-512BW, and AVX-512 VNNI, and `l1 % 64 == 0`.
+                return unsafe { eval_deep_v5_avx512vnni(stm, ntm, head, bucket) };
+            }
             // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, and `l1 % 64 == 0`.
             return unsafe { eval_deep_v5_avx512(stm, ntm, head, bucket) };
         }
@@ -3759,6 +3930,11 @@ mod v3_tests {
                     // SAFETY: `avx512f` + `avx512bw` verified at runtime and `l1 == 1024`.
                     let avx512_eval = unsafe { eval_deep_v5_avx512(stm_s, ntm_s, hd, b_idx) };
                     assert_eq!(avx512_eval, scalar_eval, "V5 AVX-512 mismatch after {uci}");
+                    if std::arch::is_x86_feature_detected!("avx512vnni") {
+                        // SAFETY: `avx512f` + `avx512bw` + `avx512vnni` verified at runtime and `l1 == 1024`.
+                        let vnni_eval = unsafe { eval_deep_v5_avx512vnni(stm_s, ntm_s, hd, b_idx) };
+                        assert_eq!(vnni_eval, scalar_eval, "V5 AVX-512 VNNI mismatch after {uci}");
+                    }
                 }
             }
             assert!(
@@ -3811,6 +3987,108 @@ mod v3_tests {
         std::fs::write(&tmp, &corrupt).expect("write corrupt V5");
         assert!(load_nnue_file(&tmp).is_err(), "corrupt V5 CRC should fail");
         std::fs::remove_file(&tmp).expect("remove V5 temp file");
+    }
+
+    #[test]
+    fn fnnue_v5_simd_extremal_parity() {
+        let l1 = 1024usize;
+        let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5].into_boxed_slice();
+        let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for (i, w) in fc0_weights.iter_mut().enumerate() {
+            *w = match i % 19 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                _ => ((next_u64() % 255) as i32 - 127) as i8,
+            };
+        }
+        for b in 0..OUTPUT_BUCKETS {
+            for j in 0..L2_SIZE_V5 {
+                fc0_biases[b][j] = ((next_u64() % 2001) as i32 - 1000) * Q_L_V5;
+            }
+            for m in 0..L3_SIZE_V5 {
+                for (k, w) in fc1_weights[b][m].iter_mut().enumerate().take(30) {
+                    *w = match (m + k) % 13 {
+                        0 => i8::MIN,
+                        1 => i8::MAX,
+                        _ => ((next_u64() % 255) as i32 - 127) as i8,
+                    };
+                }
+                fc1_biases[b][m] = ((next_u64() % 1601) as i32 - 800) * Q_L_V5;
+                fc2_weights[b][m] = if m == 0 {
+                    i8::MAX
+                } else if m == 1 {
+                    i8::MIN
+                } else {
+                    ((next_u64() % 255) as i32 - 127) as i8
+                };
+            }
+            fc2_biases[b] = ((next_u64() % 1201) as i32 - 600) * Q_L_V5;
+        }
+
+        let head = Box::new(DeepHeadV5 {
+            fc0_weights,
+            fc0_biases,
+            fc1_weights,
+            fc1_biases,
+            fc2_weights,
+            fc2_biases,
+        });
+
+        let mut stm = [0i16; 1024];
+        let mut ntm = [0i16; 1024];
+        for case_idx in 0..16 {
+            for idx in 0..l1 {
+                stm[idx] = match case_idx {
+                    0 => 0,
+                    1 => QA as i16,
+                    2 => if idx % 8 < 4 { QA as i16 } else { -200 },
+                    _ => ((next_u64() % 600) as i32 - 220) as i16,
+                };
+                ntm[idx] = match case_idx {
+                    0 => 0,
+                    1 => QA as i16,
+                    2 => if idx % 8 >= 4 { QA as i16 } else { -200 },
+                    _ => ((next_u64() % 600) as i32 - 220) as i16,
+                };
+            }
+            let bucket = case_idx % OUTPUT_BUCKETS;
+            let expected = eval_deep_v5_scalar(&stm, &ntm, &head, bucket);
+            let dispatched = eval_deep_v5_dispatch(&stm, &ntm, &head, bucket);
+            assert_eq!(dispatched, expected, "dispatch mismatch at case {case_idx}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime AVX2 verified and `l1 == 1024`.
+                    let got = unsafe { eval_deep_v5_avx2(&stm, &ntm, &head, bucket) };
+                    assert_eq!(got, expected, "avx2 mismatch at case {case_idx}");
+                }
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                {
+                    // SAFETY: runtime AVX-512 verified and `l1 == 1024`.
+                    let got = unsafe { eval_deep_v5_avx512(&stm, &ntm, &head, bucket) };
+                    assert_eq!(got, expected, "avx512 mismatch at case {case_idx}");
+                    if std::arch::is_x86_feature_detected!("avx512vnni") {
+                        // SAFETY: runtime AVX-512 VNNI verified and `l1 == 1024`.
+                        let got_v = unsafe { eval_deep_v5_avx512vnni(&stm, &ntm, &head, bucket) };
+                        assert_eq!(got_v, expected, "avx512vnni mismatch at case {case_idx}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
