@@ -1323,25 +1323,14 @@ impl TacticalSearcher {
         let static_eval_here = corrected_eval;
         self.static_evals[ply] = static_eval_here;
 
-        // Asynchronous Blackwell interior oracle: single-cache-line probe + drop-on-full enqueue.
+        // Asynchronous Blackwell interior oracle: 2-way associative zero-write probe (enqueue deferred post-NMP).
         let oracle_hit = if !in_check
             && excluded == Move::NONE
             && let Some(ref oracle) = self.oracle
             && (ply == 0
                 || (depth >= self.oracle_cfg.min_depth && ply <= self.oracle_cfg.max_probe_ply))
         {
-            match oracle.probe(pos.hash) {
-                Some(hit) => Some(hit),
-                None => {
-                    if ply > 0
-                        && depth >= self.oracle_cfg.min_depth
-                        && ply <= self.oracle_cfg.max_enqueue_ply
-                    {
-                        oracle.try_enqueue(self.smp_thread_idx, pos);
-                    }
-                    None
-                }
-            }
+            oracle.probe(pos.hash)
         } else {
             None
         };
@@ -1369,6 +1358,9 @@ impl TacticalSearcher {
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
             corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            if hit.sigma <= 0.25 {
+                self.static_evals[ply] = corrected_eval;
+            }
         }
 
         // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
@@ -1599,6 +1591,18 @@ impl TacticalSearcher {
                     }
                 }
             }
+        }
+
+        // Post-NMP/ProbCut selective GPU enqueue: focus Blackwell bandwidth on surviving PV/deep nodes.
+        if !in_check
+            && excluded == Move::NONE
+            && oracle_hit.is_none()
+            && ply > 0
+            && ply <= self.oracle_cfg.max_enqueue_ply
+            && ((is_pv && depth >= 4) || (tt_pv && depth >= 6) || depth >= 8)
+            && let Some(ref oracle) = self.oracle
+        {
+            oracle.try_enqueue(self.smp_thread_idx, pos);
         }
 
         // Internal iterative reductions on interior PV/cut nodes with missing or shallow TT guidance.
@@ -2119,11 +2123,8 @@ impl TacticalSearcher {
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
                         + smp_lmr_offset
-                        + if let Some(p) = oracle_move_prior
-                            && self.oracle_cfg.policy_lmr_scale > 0.0
-                        {
-                            (-((p / 0.06).log2()) * self.oracle_cfg.policy_lmr_scale)
-                                .clamp(-1024.0, 640.0) as i32
+                        + if let (Some(hit), Some(p)) = (&oracle_hit, oracle_move_prior) {
+                            hit.policy_lmr_delta_1024(p, self.oracle_cfg.policy_lmr_scale)
                         } else {
                             0
                         }

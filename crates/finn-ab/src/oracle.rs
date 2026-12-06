@@ -137,6 +137,19 @@ pub struct OracleHit {
     pub top_priors: [(u16, u16); ORACLE_TOP_K],
 }
 
+fn prior_log2_lut() -> &'static [i16; 256] {
+    static LUT: std::sync::OnceLock<[i16; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0i16; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let p = ((i as f32) / 255.0).max(0.004);
+            // Fixed-point 256-scaled -log2(p / 0.06)
+            *slot = (-((p / 0.06).log2()) * 256.0).round().clamp(-2048.0, 2048.0) as i16;
+        }
+        t
+    })
+}
+
 impl OracleHit {
     /// Returns the legal-move prior in `[0.004, 1.0]` from the top-10 table without allocation.
     #[inline]
@@ -149,6 +162,20 @@ impl OracleHit {
             }
         }
         0.004
+    }
+
+    /// Entropy-modulated, zero-`log2` policy LMR offset in 1024-scaled plies.
+    #[inline]
+    pub fn policy_lmr_delta_1024(&self, prior_f: f32, policy_lmr_scale: f32) -> i32 {
+        if policy_lmr_scale <= 0.0 {
+            return 0;
+        }
+        let idx = ((prior_f.clamp(0.0, 1.0) * 255.0) as usize).min(255);
+        let log_q8 = prior_log2_lut()[idx] as i32;
+        // Sharp low-entropy policies trust LMR strongly; ambiguous high-entropy policies back off.
+        let ent_mult = (1.20 - 0.30 * self.entropy).clamp(0.45, 1.15);
+        let eff_scale = (policy_lmr_scale * ent_mult) as i32;
+        ((log_q8 * eff_scale) >> 8).clamp(-1024, 640)
     }
 }
 
@@ -336,43 +363,46 @@ impl InteriorOracle {
         (word, bit)
     }
 
-    /// Non-blocking single-cache-line lookup. Performs ZERO atomic writes on hit or miss.
+    /// Non-blocking 2-way associative lookup. Performs ZERO atomic writes on hit or miss.
     #[inline]
     pub fn probe(&self, hash: u64) -> Option<OracleHit> {
-        let slot = &self.slots[self.slot_index(hash)];
-        for _ in 0..MAX_PROBE_RETRIES {
-            let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 == 0 || (s1 & 1) != 0 {
-                continue;
-            }
-            if slot.hash.load(Ordering::Relaxed) != hash {
-                return None;
-            }
-            let meta = slot.meta.load(Ordering::Relaxed);
-            let mut top_priors = [(EMPTY_POLICY_IDX, 0u16); ORACLE_TOP_K];
-            for i in 0..5 {
-                let w = slot.priors[i].load(Ordering::Relaxed);
-                let lo = w as u32;
-                let hi = (w >> 32) as u32;
-                top_priors[i * 2] = ((lo & 0xFFFF) as u16, (lo >> 16) as u16);
-                top_priors[i * 2 + 1] = ((hi & 0xFFFF) as u16, (hi >> 16) as u16);
-            }
-            fence(Ordering::Acquire);
-            let s2 = slot.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                let v_cp = (meta & 0xFFFF) as u16 as i16;
-                let sigma = ((meta >> 16) & 0xFFFF) as f32 / 4096.0;
-                let entropy = ((meta >> 32) & 0xFFFF) as f32 / 4096.0;
-                let tier = ((meta >> 48) & 0xFF) as u8;
-                let count = ((meta >> 56) & 0xFF) as u8;
-                return Some(OracleHit {
-                    v_cp,
-                    sigma,
-                    entropy,
-                    tier,
-                    count,
-                    top_priors,
-                });
+        let base = self.slot_index(hash) & !1;
+        for way in 0..2 {
+            let slot = &self.slots[base | way];
+            for _ in 0..MAX_PROBE_RETRIES {
+                let s1 = slot.seq.load(Ordering::Acquire);
+                if s1 == 0 || (s1 & 1) != 0 {
+                    break;
+                }
+                if slot.hash.load(Ordering::Relaxed) != hash {
+                    break;
+                }
+                let meta = slot.meta.load(Ordering::Relaxed);
+                let mut top_priors = [(EMPTY_POLICY_IDX, 0u16); ORACLE_TOP_K];
+                for i in 0..5 {
+                    let w = slot.priors[i].load(Ordering::Relaxed);
+                    let lo = w as u32;
+                    let hi = (w >> 32) as u32;
+                    top_priors[i * 2] = ((lo & 0xFFFF) as u16, (lo >> 16) as u16);
+                    top_priors[i * 2 + 1] = ((hi & 0xFFFF) as u16, (hi >> 16) as u16);
+                }
+                fence(Ordering::Acquire);
+                let s2 = slot.seq.load(Ordering::Relaxed);
+                if s1 == s2 {
+                    let v_cp = (meta & 0xFFFF) as u16 as i16;
+                    let sigma = ((meta >> 16) & 0xFFFF) as f32 / 4096.0;
+                    let entropy = ((meta >> 32) & 0xFFFF) as f32 / 4096.0;
+                    let tier = ((meta >> 48) & 0xFF) as u8;
+                    let count = ((meta >> 56) & 0xFF) as u8;
+                    return Some(OracleHit {
+                        v_cp,
+                        sigma,
+                        entropy,
+                        tier,
+                        count,
+                        top_priors,
+                    });
+                }
             }
         }
         None
@@ -428,7 +458,7 @@ impl InteriorOracle {
         total
     }
 
-    /// Stores a GPU evaluation + top-10 priors into the 64-byte seqlock slot and clears in-flight bit.
+    /// Stores a GPU evaluation + top-10 priors into the 2-way associative seqlock bucket and clears in-flight bit.
     #[inline]
     pub fn store(
         &self,
@@ -439,8 +469,36 @@ impl InteriorOracle {
         tier: u8,
         top_priors: &[(u16, u16)],
     ) {
-        let slot = &self.slots[self.slot_index(hash)];
-        let s = slot.seq.load(Ordering::Acquire);
+        let base = self.slot_index(hash) & !1;
+        let s0 = &self.slots[base];
+        let s1 = &self.slots[base | 1];
+        let seq0 = s0.seq.load(Ordering::Acquire);
+        let seq1 = s1.seq.load(Ordering::Acquire);
+        let h0 = s0.hash.load(Ordering::Relaxed);
+        let h1 = s1.hash.load(Ordering::Relaxed);
+
+        let (slot, s) = if seq0 > 0 && h0 == hash {
+            (s0, seq0)
+        } else if seq1 > 0 && h1 == hash {
+            (s1, seq1)
+        } else if seq0 == 0 {
+            (s0, seq0)
+        } else if seq1 == 0 {
+            (s1, seq1)
+        } else {
+            let t0 = ((s0.meta.load(Ordering::Relaxed) >> 48) & 0xFF) as u8;
+            let t1 = ((s1.meta.load(Ordering::Relaxed) >> 48) & 0xFF) as u8;
+            if t0 < t1 {
+                (s0, seq0)
+            } else if t1 < t0 {
+                (s1, seq1)
+            } else if seq0 <= seq1 {
+                (s0, seq0)
+            } else {
+                (s1, seq1)
+            }
+        };
+
         if (s & 1) != 0 {
             self.clear_inflight(hash);
             return;
