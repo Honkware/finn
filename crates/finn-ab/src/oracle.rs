@@ -44,9 +44,9 @@ impl Default for OracleConfig {
             min_depth: 6,
             max_probe_ply: 16,
             max_enqueue_ply: 14,
-            val_mg_pct: 26,
-            val_eg_pct: 14,
-            val_clamp_cp: 160,
+            val_mg_pct: 28,
+            val_eg_pct: 16,
+            val_clamp_cp: 180,
             policy_lmr_scale: 280.0,
             policy_order_scale: 40_000.0,
         }

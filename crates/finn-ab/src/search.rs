@@ -308,7 +308,7 @@ impl TacticalSearcher {
             tt,
             shared_hist: Arc::new(SharedHistory::new()),
             oracle: None,
-            oracle_cfg: OracleConfig::default(),
+            oracle_cfg: OracleConfig::from_env(),
             tb: None,
             finny: Box::new(FinnyTable::new()),
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
@@ -1353,8 +1353,14 @@ impl TacticalSearcher {
             } else {
                 self.oracle_cfg.val_eg_pct
             };
-            let sigma_scale = if hit.sigma > 0.40 { 65 } else { 100 };
-            let w_pct = (base_w * sigma_scale) / 100;
+            let sigma_scale = if hit.sigma <= 0.16 {
+                135
+            } else if hit.sigma >= 0.45 {
+                45
+            } else {
+                (135.0 - ((hit.sigma - 0.16) / 0.29) * 90.0).round() as i32
+            };
+            let w_pct = ((base_w * sigma_scale) / 100).clamp(0, 55);
             let clamp_cp = self.oracle_cfg.val_clamp_cp;
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
