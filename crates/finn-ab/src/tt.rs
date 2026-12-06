@@ -222,6 +222,7 @@ impl TranspositionTable {
             let old_depth = ((old_data >> 32) & 0xFF) as u8;
             let old_age = ((old_data >> 42) & 0x1F) as u8;
             let old_bound = ((old_data >> 40) & 0x03) as u8;
+            let old_was_pv = ((old_data >> 47) & 1) != 0;
 
             if same_key {
                 if mv_to_store == Move::NONE {
@@ -231,11 +232,9 @@ impl TranspositionTable {
                     old_age != age || old_depth == 0
                 } else {
                     old_age != age
-                        || (bound == ProbeBound::Exact
-                            && old_bound != ProbeBound::Exact as u8
-                            && depth.saturating_add(3) >= old_depth)
-                        || depth.saturating_add(2) >= old_depth
-                        || depth >= old_depth
+                        || bound == ProbeBound::Exact
+                        || (depth as i32 + 4 + 2 * i32::from(was_pv)
+                            > old_depth as i32 + 2 * i32::from(old_was_pv))
                 };
                 if !replace {
                     return;
@@ -252,7 +251,8 @@ impl TranspositionTable {
                     2
                 } else {
                     0
-                };
+                }
+                + if old_was_pv { 2 } else { 0 };
             if priority < lowest_priority {
                 lowest_priority = priority;
                 target_idx = i;

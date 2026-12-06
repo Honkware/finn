@@ -2973,7 +2973,7 @@ unsafe fn eval_deep_v5_avx512vnni(
 ) -> i32 {
     use std::arch::x86_64::{
         _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi16,
-        _mm256_storeu_si256, _mm512_broadcast_i64x4, _mm512_castsi512_si256,
+        _mm256_storeu_si256, _mm512_add_epi32, _mm512_broadcast_i64x4, _mm512_castsi512_si256,
         _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
         _mm512_max_epi16, _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
         _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
@@ -3028,6 +3028,7 @@ unsafe fn eval_deep_v5_avx512vnni(
         }
 
         let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
+        let mut acc0_vec_b = zero;
         let fc0_b = head.fc0_bucket(bucket, l1);
         let chunk_ptr = ft_ptr.cast::<u32>();
         let n_chunks = l1 / 4;
@@ -3035,12 +3036,23 @@ unsafe fn eval_deep_v5_avx512vnni(
         while g + 16 <= n_chunks {
             let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
             let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
-            while nz_mask != 0 {
-                let bit = nz_mask.trailing_zeros() as usize;
+            while (nz_mask & (nz_mask - 1)) != 0 {
+                let b0 = nz_mask.trailing_zeros() as usize;
                 nz_mask &= nz_mask - 1;
-                let c = g + bit;
-                let chunk = chunk_ptr.add(c).read();
-                let u_vec = _mm512_set1_epi32(chunk as i32);
+                let b1 = nz_mask.trailing_zeros() as usize;
+                nz_mask &= nz_mask - 1;
+                let c0 = g + b0;
+                let c1 = g + b1;
+                let u0 = _mm512_set1_epi32(chunk_ptr.add(c0).read() as i32);
+                let u1 = _mm512_set1_epi32(chunk_ptr.add(c1).read() as i32);
+                let w0 = fc0_b.as_ptr().add(c0 * 64);
+                let w1 = fc0_b.as_ptr().add(c1 * 64);
+                acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u0, _mm512_loadu_si512(w0.cast()));
+                acc0_vec_b = _mm512_dpbusd_epi32(acc0_vec_b, u1, _mm512_loadu_si512(w1.cast()));
+            }
+            if nz_mask != 0 {
+                let c = g + nz_mask.trailing_zeros() as usize;
+                let u_vec = _mm512_set1_epi32(chunk_ptr.add(c).read() as i32);
                 let w_ptr = fc0_b.as_ptr().add(c * 64);
                 acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
             }
@@ -3055,6 +3067,7 @@ unsafe fn eval_deep_v5_avx512vnni(
             let w_ptr = fc0_b.as_ptr().add(c * 64);
             acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
         }
+        acc0_vec = _mm512_add_epi32(acc0_vec, acc0_vec_b);
         _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_vec);
 
         let skip = acc0[15];
