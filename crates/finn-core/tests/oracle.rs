@@ -272,7 +272,9 @@ fn make_unmake_zobrist_threats_and_tactical_oracle_5000_plies() {
         assert_eq!(Move::from_uci(&pos, &uci), Some(mv));
 
         let before = pos;
+        let expected_gc = pos.move_gives_check(mv);
         let undo = pos.make_move(mv);
+        assert_eq!(expected_gc, pos.in_check(), "move_gives_check mismatch after {uci}");
         assert_eq!(pos.hash, pos.compute_zobrist_from_scratch(), "hash drift after {uci}");
         assert_eq!(pos.pawn_hash, pos.compute_pawn_hash_from_scratch(), "pawn_hash drift after {uci}");
         assert_eq!(pos.threats, pos.compute_threats_from_scratch(), "threats drift after {uci}");
@@ -470,3 +472,53 @@ fn is_legal_move_matches_movegen_exhaustively() {
         }
     }
 }
+
+#[test]
+fn move_gives_check_matches_make_move_across_special_fens() {
+    let fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
+        "3k4/8/8/3pP3/8/8/8/3RK3 w - d6 0 1",   // EP vertical discovered check
+        "k7/8/8/3pP3/8/8/8/B3K3 w - d6 0 1",    // EP diagonal discovered check
+        "8/8/8/1k1pP2R/8/8/8/4K3 w - d6 0 1",   // EP horizontal discovered check
+        "5k2/8/8/8/8/8/8/4K2R w K - 0 1",       // Castling rook check
+        "3k4/8/8/8/8/8/8/R3K3 w Q - 0 1",       // Queenside castling rook check
+        "4k3/1P6/8/8/8/8/8/4K3 w - - 0 1",      // Promotions including knight check
+        "4k3/4P3/8/8/8/8/8/4R1K1 w - - 0 1",    // Discovered + direct promotion checks
+    ];
+    let mut list = MoveList::new();
+    let mut list2 = MoveList::new();
+    for fen in fens {
+        let mut pos = Position::from_fen(fen).unwrap();
+        pos.generate_legal_moves(&mut list);
+        for &mv in list.as_slice() {
+            let fast = pos.move_gives_check(mv);
+            let undo = pos.make_move(mv);
+            assert_eq!(
+                fast,
+                pos.in_check(),
+                "move_gives_check mismatch on {fen} move {}",
+                mv.to_uci()
+            );
+            pos.generate_legal_moves(&mut list2);
+            for &mv2 in list2.as_slice() {
+                let fast2 = pos.move_gives_check(mv2);
+                let undo2 = pos.make_move(mv2);
+                assert_eq!(
+                    fast2,
+                    pos.in_check(),
+                    "2-ply move_gives_check mismatch on {fen} after {} {}",
+                    mv.to_uci(),
+                    mv2.to_uci()
+                );
+                pos.unmake_move(mv2, undo2);
+            }
+            pos.unmake_move(mv, undo);
+        }
+    }
+}
+

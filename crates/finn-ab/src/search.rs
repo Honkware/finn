@@ -1660,24 +1660,68 @@ impl TacticalSearcher {
                         continue;
                     }
                     had_legal_move = true;
-                    let n = list.len();
-                    self.score_quiet_moves(
-                        pos,
-                        ply,
-                        side_i,
-                        opp_threats,
-                        prev_pc12,
-                        prev_to,
-                        prev2_pc12,
-                        prev2_to,
-                        prev4_pc12,
-                        prev4_to,
-                        prev6_pc12,
-                        prev6_to,
-                        list.as_slice(),
-                        &mut scores[..n],
-                    );
-                    n
+                    let lmp_limit =
+                        (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
+                    if !is_pv
+                        && !in_check
+                        && best_score > -MATE_THRESHOLD
+                        && moves_searched > 0
+                        && depth <= 8
+                        && moves_searched >= lmp_limit
+                    {
+                        let mut kept = 0usize;
+                        let slice = list.as_mut_slice();
+                        for idx in 0..slice.len() {
+                            let mv = slice[idx];
+                            if pos.move_gives_check(mv) {
+                                slice[kept] = mv;
+                                kept += 1;
+                            }
+                        }
+                        if kept == 0 {
+                            continue;
+                        }
+                        if kept > 1 {
+                            self.score_quiet_moves(
+                                pos,
+                                ply,
+                                side_i,
+                                opp_threats,
+                                prev_pc12,
+                                prev_to,
+                                prev2_pc12,
+                                prev2_to,
+                                prev4_pc12,
+                                prev4_to,
+                                prev6_pc12,
+                                prev6_to,
+                                &list.as_slice()[..kept],
+                                &mut scores[..kept],
+                            );
+                        } else {
+                            scores[0] = 0;
+                        }
+                        kept
+                    } else {
+                        let n = list.len();
+                        self.score_quiet_moves(
+                            pos,
+                            ply,
+                            side_i,
+                            opp_threats,
+                            prev_pc12,
+                            prev_to,
+                            prev2_pc12,
+                            prev2_to,
+                            prev4_pc12,
+                            prev4_to,
+                            prev6_pc12,
+                            prev6_to,
+                            list.as_slice(),
+                            &mut scores[..n],
+                        );
+                        n
+                    }
                 }
                 _ => {
                     if bad_caps_len == 0 {
@@ -1736,7 +1780,7 @@ impl TacticalSearcher {
                         candidate
                     }
                     3 => {
-                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        pick_best_move(&mut list.as_mut_slice()[..len], &mut scores[..len], move_idx);
                         let candidate = list.as_slice()[move_idx];
                         move_idx += 1;
                         if candidate == excluded
@@ -1886,8 +1930,46 @@ impl TacticalSearcher {
                 }
             }
 
-            let undo = pos.make_move(mv);
-            let gives_check = pos.in_check();
+            let can_prune = !is_pv
+                && !in_check
+                && !prior_protected
+                && best_score > -MATE_THRESHOLD
+                && moves_searched > 0;
+
+            let mut gives_check_opt: Option<bool> = None;
+            if can_prune {
+                if !is_tactical {
+                    let lmp_limit =
+                        (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
+                    if depth <= 8 && moves_searched >= lmp_limit {
+                        let gc = pos.move_gives_check(mv);
+                        if !gc {
+                            continue;
+                        }
+                        gives_check_opt = Some(true);
+                    } else if depth <= 6
+                        && moves_searched >= 2
+                        && hist_score < -self.params.hist_prune_m * (depth as i32)
+                    {
+                        let gc = pos.move_gives_check(mv);
+                        if !gc {
+                            continue;
+                        }
+                        gives_check_opt = Some(true);
+                    }
+                } else if !mv.is_promotion()
+                    && depth <= 7
+                    && !see_ge(pos, mv, -self.params.see_cap_m * (depth as i32))
+                {
+                    let gc = pos.move_gives_check(mv);
+                    if !gc {
+                        continue;
+                    }
+                    gives_check_opt = Some(true);
+                }
+            }
+
+            let gives_check = gives_check_opt.unwrap_or_else(|| pos.move_gives_check(mv));
             let new_depth = ((depth as i16) - 1 + (extension as i16)).clamp(0, 120) as u8;
 
             let move_num = (moves_searched + 1) as u32;
@@ -1966,61 +2048,31 @@ impl TacticalSearcher {
             }
             let lmr_depth = new_depth.saturating_sub(reduction);
 
-            // Late move pruning, history pruning, futility, and SEE pruning before NNUE update.
-            if !is_pv
-                && !in_check
-                && !gives_check
-                && !prior_protected
-                && best_score > -MATE_THRESHOLD
-                && moves_searched > 0
-            {
-                if !is_tactical {
-                    let lmp_limit =
-                        (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
-                    if depth <= 8 && moves_searched >= lmp_limit {
-                        pos.unmake_move(mv, undo);
-                        continue;
-                    }
-                    if depth <= 6
-                        && moves_searched >= 2
-                        && hist_score < -self.params.hist_prune_m * (depth as i32)
-                    {
-                        pos.unmake_move(mv, undo);
-                        continue;
-                    }
-                    if lmr_depth <= 7
-                        && alpha.abs() < MATE_THRESHOLD
-                        && corrected_eval
-                            + self.params.fp_base
-                            + self.params.fp_d * (lmr_depth as i32)
-                            + hist_score / 64
-                            <= alpha
-                    {
-                        pos.unmake_move(mv, undo);
-                        continue;
-                    }
-                    if lmr_depth <= 7
-                        && !see_ge(
-                            &self.acc_step_pos[ply],
-                            mv,
-                            -self.params.see_quiet_m * (lmr_depth as i32) * (lmr_depth as i32),
-                        )
-                    {
-                        pos.unmake_move(mv, undo);
-                        continue;
-                    }
-                } else if !mv.is_promotion()
-                    && depth <= 7
+            // Futility and quiet SEE pruning before make_move and NNUE update.
+            if can_prune && !gives_check && !is_tactical {
+                if lmr_depth <= 7
+                    && alpha.abs() < MATE_THRESHOLD
+                    && corrected_eval
+                        + self.params.fp_base
+                        + self.params.fp_d * (lmr_depth as i32)
+                        + hist_score / 64
+                        <= alpha
+                {
+                    continue;
+                }
+                if lmr_depth <= 7
                     && !see_ge(
-                        &self.acc_step_pos[ply],
+                        pos,
                         mv,
-                        -self.params.see_cap_m * (depth as i32),
+                        -self.params.see_quiet_m * (lmr_depth as i32) * (lmr_depth as i32),
                     )
                 {
-                    pos.unmake_move(mv, undo);
                     continue;
                 }
             }
+
+            let undo = pos.make_move(mv);
+            debug_assert_eq!(gives_check, pos.in_check());
 
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);

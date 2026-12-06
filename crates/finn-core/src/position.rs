@@ -302,6 +302,139 @@ impl Position {
         self.checkers != 0
     }
 
+    /// Returns `true` iff playing legal move `mv` leaves the opponent in check,
+    /// without mutating `self` or recomputing full-board threat maps.
+    #[inline]
+    pub fn move_gives_check(&self, mv: Move) -> bool {
+        let us = self.side;
+        let them = us.flip();
+        let us_i = us.index();
+        let them_i = them.index();
+        let enemy_king_bb = self.color_bb[them_i] & self.piece_bb[Piece::King.index()];
+        if enemy_king_bb == 0 {
+            return false;
+        }
+        let ksq = Square(enemy_king_bb.trailing_zeros() as u8);
+        let from = mv.from();
+        let to = mv.to();
+        let from_bit = from.bit();
+        let to_bit = to.bit();
+        let kind = mv.kind();
+        let code = self.board[from.index()];
+        debug_assert!(code < EMPTY_SQ);
+        let mover = Piece::ALL[if code < 6 { code } else { code - 6 } as usize];
+        let occ = self.occupancy();
+
+        match kind {
+            MoveKind::Quiet | MoveKind::DoublePawn | MoveKind::Capture => {
+                let occ_after = (occ ^ from_bit) | to_bit;
+                let direct = match mover {
+                    Piece::Pawn => (pawn_attacks(them, ksq) & to_bit) != 0,
+                    Piece::Knight => (knight_attacks(ksq) & to_bit) != 0,
+                    Piece::Bishop => {
+                        line_bb(ksq, to) != 0 && (bishop_attacks(ksq, occ_after) & to_bit) != 0
+                    }
+                    Piece::Rook => {
+                        line_bb(ksq, to) != 0 && (rook_attacks(ksq, occ_after) & to_bit) != 0
+                    }
+                    Piece::Queen => {
+                        line_bb(ksq, to) != 0
+                            && ((bishop_attacks(ksq, occ_after) | rook_attacks(ksq, occ_after))
+                                & to_bit)
+                                != 0
+                    }
+                    Piece::King => false,
+                };
+                if direct {
+                    return true;
+                }
+                let l = line_bb(ksq, from);
+                if l != 0 && (l & to_bit) == 0 {
+                    let our_bb = self.color_bb[us_i] ^ from_bit;
+                    let queens = our_bb & self.piece_bb[Piece::Queen.index()];
+                    let diag = (our_bb & self.piece_bb[Piece::Bishop.index()]) | queens;
+                    if diag != 0 && (bishop_attacks(ksq, occ_after) & diag) != 0 {
+                        return true;
+                    }
+                    let ortho = (our_bb & self.piece_bb[Piece::Rook.index()]) | queens;
+                    if ortho != 0 && (rook_attacks(ksq, occ_after) & ortho) != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            MoveKind::EnPassant => {
+                let cap_sq = if us == Color::White {
+                    to.0 - 8
+                } else {
+                    to.0 + 8
+                };
+                if (pawn_attacks(them, ksq) & to_bit) != 0 {
+                    return true;
+                }
+                let occ_after = (occ ^ from_bit ^ (1u64 << cap_sq)) | to_bit;
+                let our_bb = self.color_bb[us_i] ^ from_bit;
+                let queens = our_bb & self.piece_bb[Piece::Queen.index()];
+                let diag = (our_bb & self.piece_bb[Piece::Bishop.index()]) | queens;
+                if diag != 0 && (bishop_attacks(ksq, occ_after) & diag) != 0 {
+                    return true;
+                }
+                let ortho = (our_bb & self.piece_bb[Piece::Rook.index()]) | queens;
+                ortho != 0 && (rook_attacks(ksq, occ_after) & ortho) != 0
+            }
+            MoveKind::CastleKing | MoveKind::CastleQueen => {
+                let (r_from, r_to) = match (us, kind) {
+                    (Color::White, MoveKind::CastleKing) => (7usize, 5usize),
+                    (Color::White, MoveKind::CastleQueen) => (0usize, 3usize),
+                    (Color::Black, MoveKind::CastleKing) => (63usize, 61usize),
+                    _ => (56usize, 59usize),
+                };
+                let r_from_bit = 1u64 << r_from;
+                let r_to_bit = 1u64 << r_to;
+                let occ_after = (occ ^ from_bit ^ r_from_bit) | to_bit | r_to_bit;
+                let our_bb = (self.color_bb[us_i] ^ from_bit ^ r_from_bit) | to_bit | r_to_bit;
+                let queens = our_bb & self.piece_bb[Piece::Queen.index()];
+                let ortho = ((our_bb & self.piece_bb[Piece::Rook.index()]) | r_to_bit) | queens;
+                if (rook_attacks(ksq, occ_after) & ortho) != 0 {
+                    return true;
+                }
+                let diag = (our_bb & self.piece_bb[Piece::Bishop.index()]) | queens;
+                diag != 0 && (bishop_attacks(ksq, occ_after) & diag) != 0
+            }
+            _ => {
+                let promo = mv.promotion_piece().unwrap_or(Piece::Queen);
+                let occ_after = (occ ^ from_bit) | to_bit;
+                let direct = match promo {
+                    Piece::Knight => (knight_attacks(ksq) & to_bit) != 0,
+                    Piece::Bishop => (bishop_attacks(ksq, occ_after) & to_bit) != 0,
+                    Piece::Rook => (rook_attacks(ksq, occ_after) & to_bit) != 0,
+                    Piece::Queen => {
+                        ((bishop_attacks(ksq, occ_after) | rook_attacks(ksq, occ_after)) & to_bit)
+                            != 0
+                    }
+                    _ => false,
+                };
+                if direct {
+                    return true;
+                }
+                let l = line_bb(ksq, from);
+                if l != 0 && (l & to_bit) == 0 {
+                    let our_bb = self.color_bb[us_i] ^ from_bit;
+                    let queens = our_bb & self.piece_bb[Piece::Queen.index()];
+                    let diag = (our_bb & self.piece_bb[Piece::Bishop.index()]) | queens;
+                    if diag != 0 && (bishop_attacks(ksq, occ_after) & diag) != 0 {
+                        return true;
+                    }
+                    let ortho = (our_bb & self.piece_bb[Piece::Rook.index()]) | queens;
+                    if ortho != 0 && (rook_attacks(ksq, occ_after) & ortho) != 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     #[inline]
     pub fn piece_on(&self, sq: Square) -> Option<(Color, Piece)> {
         let code = self.board[sq.index()];
