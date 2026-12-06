@@ -227,8 +227,8 @@ impl TranspositionTable {
                 if mv_to_store == Move::NONE {
                     mv_to_store = Move((old_data & 0xFFFF) as u16);
                 }
-                let replace = if depth == 0 {
-                    old_age != age || old_depth == 0
+                let replace = if depth <= 1 {
+                    old_age != age || old_depth <= depth
                 } else {
                     old_age != age
                         || (bound == ProbeBound::Exact
