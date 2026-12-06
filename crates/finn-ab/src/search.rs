@@ -1091,7 +1091,7 @@ impl TacticalSearcher {
         {
             tt_move = entry.best_move;
             tt_hit = Some(entry);
-            if ply > 0 && !is_pv && entry.depth >= depth {
+            if ply > 0 && !is_pv && entry.depth >= depth.saturating_add(1) {
                 let tt_score = score_from_tt(entry.score, ply);
                 match entry.bound {
                     ProbeBound::Exact => return tt_score,
@@ -1129,7 +1129,7 @@ impl TacticalSearcher {
                         pos.hash,
                         Move::NONE,
                         score_to_tt(tb_score, ply),
-                        depth.max(6),
+                        depth.max(6).saturating_add(1),
                         tb_bound,
                         EVAL_NONE,
                         tt_pv,
@@ -1337,7 +1337,7 @@ impl TacticalSearcher {
                 .min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
             let tt_blocks_pc = tt_hit.is_some_and(|e| {
-                e.depth >= pc_depth
+                e.depth >= pc_depth.saturating_add(1)
                     && score_from_tt(e.score, ply) < pc_beta
                     && matches!(e.bound, ProbeBound::Upper | ProbeBound::Exact)
             });
@@ -1396,7 +1396,7 @@ impl TacticalSearcher {
                             pos.hash,
                             mv,
                             score_to_tt(pc_score, ply),
-                            pc_depth + 1,
+                            pc_depth.saturating_add(2),
                             ProbeBound::Lower,
                             raw_static_eval,
                             tt_pv,
@@ -1412,7 +1412,7 @@ impl TacticalSearcher {
             && excluded == Move::NONE
             && (is_pv || cut_node)
             && ((depth >= 4 && tt_move == Move::NONE)
-                || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(4) < depth)))
+                || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(3) < depth)))
         {
             depth -= 1;
         }
@@ -1720,7 +1720,7 @@ impl TacticalSearcher {
                 && excluded == Move::NONE
                 && mv == tt_move
                 && let Some(entry) = tt_hit
-                && entry.depth >= depth - 3
+                && entry.depth >= depth - 2
                 && matches!(entry.bound, ProbeBound::Lower | ProbeBound::Exact)
             {
                 let tt_score = score_from_tt(entry.score, ply);
@@ -2198,7 +2198,7 @@ impl TacticalSearcher {
                 pos.hash,
                 best_move,
                 score_to_tt(best_score, ply),
-                depth,
+                depth.saturating_add(1),
                 bound,
                 eval_to_store,
                 tt_pv,
@@ -2240,6 +2240,7 @@ impl TacticalSearcher {
 
         let is_pv = beta - alpha > 1;
         let orig_alpha = alpha;
+        let qs_depth = u8::from(qs_ply == 0);
         let mut tt_move = Move::NONE;
         let mut tt_hit = None;
         if ply > 0
@@ -2247,7 +2248,7 @@ impl TacticalSearcher {
         {
             tt_move = entry.best_move;
             tt_hit = Some(entry);
-            if !is_pv && (entry.depth > 0 || qs_ply > 0) {
+            if !is_pv && entry.depth >= qs_depth {
                 let tt_score = score_from_tt(entry.score, ply);
                 match entry.bound {
                     ProbeBound::Exact => return tt_score,
@@ -2257,6 +2258,7 @@ impl TacticalSearcher {
                 }
             }
         }
+        let qs_tt_pv = is_pv || tt_hit.is_some_and(|e| e.was_pv);
 
         let in_check = pos.in_check();
         if ply >= MAX_PLY - 1 {
@@ -2271,6 +2273,7 @@ impl TacticalSearcher {
 
         let mut stand_pat = -MATE_SCORE + ply as i32;
         let mut raw_stand_pat = EVAL_NONE;
+        let mut p_corr_abs = 0i32;
         if !in_check {
             raw_stand_pat = if let Some(entry) = tt_hit
                 && entry.static_eval != TT_EVAL_NONE
@@ -2279,7 +2282,14 @@ impl TacticalSearcher {
             } else {
                 self.evaluate_ply(pos, ply)
             };
-            stand_pat = raw_stand_pat;
+            let side_i = pos.side.index();
+            let has_queens = usize::from(pos.piece_bb[Piece::Queen.index()] != 0);
+            let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+            let mat_scaled = (raw_stand_pat * (224 + material_units(pos))) / 280;
+            let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
+            let p_corr = (self.pawn_corr[side_i][has_queens][pawn_idx] as i32) / 256;
+            p_corr_abs = p_corr.abs();
+            stand_pat = (scaled + p_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             if let Some(entry) = tt_hit {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
@@ -2294,6 +2304,17 @@ impl TacticalSearcher {
                 }
             }
             if stand_pat >= beta {
+                if ply > 0 && tt_hit.is_none() {
+                    self.tt.store(
+                        pos.hash,
+                        Move::NONE,
+                        score_to_tt(stand_pat, ply),
+                        qs_depth,
+                        ProbeBound::Lower,
+                        raw_stand_pat,
+                        qs_tt_pv,
+                    );
+                }
                 return stand_pat;
             }
             if stand_pat > alpha {
@@ -2362,7 +2383,23 @@ impl TacticalSearcher {
                     if stand_pat + victim_val + 200 < alpha {
                         continue;
                     }
-                    if !see_ge(pos, mv, 0) {
+                    let cap_h = pos.piece_on(mv.from()).map_or(0, |(_, mover)| {
+                        let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                            Piece::Pawn.index()
+                        } else {
+                            pos.piece_on(mv.to()).map_or(0, |(_, p)| p.index())
+                        };
+                        let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
+                        let pc12 = side_i * 6 + mover.index();
+                        self.capture_hist[pc12][mv.to().index()][t_thr][victim_p6] as i32
+                    });
+                    // Reckless d6603046: history-adjusted QS SEE margin.
+                    let see_margin = ((alpha - stand_pat) / 8
+                        - p_corr_abs.min(68)
+                        - 74
+                        - cap_h / 48)
+                        .clamp(-100, 50);
+                    if !see_ge(pos, mv, see_margin) {
                         continue;
                     }
                 } else if !is_cap_or_promo && !see_ge(pos, mv, 0) {
@@ -2417,12 +2454,11 @@ impl TacticalSearcher {
                 ProbeBound::Upper
             };
             let eval_to_store = if in_check { EVAL_NONE } else { raw_stand_pat };
-            let qs_tt_pv = is_pv || tt_hit.is_some_and(|e| e.was_pv);
             self.tt.store(
                 pos.hash,
                 best_move,
                 score_to_tt(best_score, ply),
-                0,
+                qs_depth,
                 bound,
                 eval_to_store,
                 qs_tt_pv,
