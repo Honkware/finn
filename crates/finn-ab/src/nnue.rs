@@ -2,7 +2,9 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
+use finn_core::{
+    Color, Move, MoveKind, Piece, Position, Square, bishop_attacks, knight_attacks, rook_attacks,
+};
 
 pub const L1_SIZE: usize = 512;
 pub const L1_MAX: usize = 2048;
@@ -16,6 +18,18 @@ pub const NUM_FEATURES_V3: usize = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEAT
 pub const KING_BUCKETS_V5: usize = 12;
 pub const THREAT_FEATURES_V5: usize = 2 * 6 * 4 * 64;
 pub const NUM_FEATURES_V5: usize = KING_BUCKETS_V5 * HALF_PS_FEATURES + THREAT_FEATURES_V5;
+
+pub const KING_BUCKETS_V6: usize = 16;
+pub const V6_TO_V5_KING_BUCKET: [usize; KING_BUCKETS_V6] = [
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11,
+];
+pub const FACTOR_THREAT_FEATURES_V6: usize = 2 * 4 * 5 * 64;
+pub const PAWN_STRUCT_FEATURES_V6: usize = 2 * 4 * 64;
+pub const NUM_FEATURES_V6: usize = KING_BUCKETS_V6 * HALF_PS_FEATURES
+    + THREAT_FEATURES_V5
+    + FACTOR_THREAT_FEATURES_V6
+    + PAWN_STRUCT_FEATURES_V6;
+
 pub const L2_SIZE_V5: usize = 16;
 pub const L3_SIZE_V5: usize = 32;
 pub const Q_ACT_V5: i32 = 127;
@@ -31,6 +45,7 @@ pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
 pub const MAGIC_V3: &[u8; 8] = b"FNNUE003";
 pub const MAGIC_V4: &[u8; 8] = b"FNNUE004";
 pub const MAGIC_V5: &[u8; 8] = b"FNNUE005";
+pub const MAGIC_V6: &[u8; 8] = b"FNNUE006";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
@@ -102,6 +117,25 @@ pub const fn king_bucket_and_mirror_v5(persp: Color, king_sq: Square) -> (usize,
     (bucket, mirror)
 }
 
+/// Maps a perspective's king square to a 16-bucket horizontally-mirrored slot in `0..16`.
+/// Strict subdivision of `king_bucket_and_mirror_v5` (`V6_TO_V5_KING_BUCKET`) for 0.000 cp warm-start.
+#[inline]
+pub const fn king_bucket_and_mirror_v6(persp: Color, king_sq: Square) -> (usize, bool) {
+    let osq = orient_square(persp, king_sq);
+    let file = osq & 7;
+    let rank = osq >> 3;
+    let mirror = file >= 4;
+    let mf = if mirror { 7 - file } else { file };
+    let bucket = match rank {
+        0 => mf,
+        1 => 4 + mf,
+        2 | 3 => 8 + mf,
+        4 | 5 => 12 + (mf >> 1),
+        _ => 14 + (mf >> 1),
+    };
+    (bucket, mirror)
+}
+
 #[inline]
 pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (usize, bool) {
     if king_buckets <= 1 {
@@ -112,7 +146,9 @@ pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (us
         return (0, false);
     }
     let ksq = Square(kbb.trailing_zeros() as u8);
-    if king_buckets == KING_BUCKETS_V5 {
+    if king_buckets == KING_BUCKETS_V6 {
+        king_bucket_and_mirror_v6(persp, ksq)
+    } else if king_buckets == KING_BUCKETS_V5 {
         king_bucket_and_mirror_v5(persp, ksq)
     } else {
         king_bucket_and_mirror(persp, ksq)
@@ -197,6 +233,7 @@ pub struct NnueWeights {
     pub out_weights: Box<[i8]>,
     pub out_biases: [i32; OUTPUT_BUCKETS],
     pub threat_v5: bool,
+    pub threat_v6: bool,
     pub deep_head: Option<Box<DeepHeadV5>>,
 }
 
@@ -322,6 +359,144 @@ pub const fn threat_feature_v5(
     threat_base + (((rel_owner * 6 + victim_piece.index()) * 4 + kind) * 64) + osq
 }
 
+/// Exact-square horizontally-mirrored FNNUE006 factorized attacker(N/B/R/Q) x victim(P/N/B/R/Q) threat feature.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub const fn factor_threat_feature_v6(
+    threat_base: usize,
+    persp: Color,
+    mirror: bool,
+    victim_color: Color,
+    att_type: usize,
+    victim_piece: usize,
+    sq: Square,
+) -> usize {
+    let rel_owner = if (victim_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    let mut osq = orient_square(persp, sq);
+    if mirror {
+        osq ^= 7;
+    }
+    threat_base + THREAT_FEATURES_V5 + (((rel_owner * 4 + att_type) * 5 + victim_piece) * 64) + osq
+}
+
+/// Exact-square horizontally-mirrored FNNUE006 pawn-structure feature (0=passed, 1=isolated, 2=protected, 3=doubled).
+#[inline]
+pub const fn pawn_struct_feature_v6(
+    threat_base: usize,
+    persp: Color,
+    mirror: bool,
+    pawn_color: Color,
+    flag: usize,
+    sq: Square,
+) -> usize {
+    let rel_owner = if (pawn_color as u8) == (persp as u8) {
+        0
+    } else {
+        1
+    };
+    let mut osq = orient_square(persp, sq);
+    if mirror {
+        osq ^= 7;
+    }
+    threat_base
+        + THREAT_FEATURES_V5
+        + FACTOR_THREAT_FEATURES_V6
+        + ((rel_owner * 4 + flag) * 64)
+        + osq
+}
+
+/// Computes per-side non-pawn attack bitboards: `[color][0=N, 1=B, 2=R, 3=Q]`.
+#[inline]
+pub fn compute_non_pawn_threats(pos: &Position) -> [[u64; 4]; 2] {
+    let occ = pos.occupancy();
+    let mut out = [[0u64; 4]; 2];
+    for c in 0..2 {
+        let ours = pos.color_bb[c];
+        let mut n = ours & pos.piece_bb[Piece::Knight.index()];
+        let mut n_atk = 0u64;
+        while n != 0 {
+            n_atk |= knight_attacks(Square(n.trailing_zeros() as u8));
+            n &= n - 1;
+        }
+        let mut b = ours & pos.piece_bb[Piece::Bishop.index()];
+        let mut b_atk = 0u64;
+        while b != 0 {
+            b_atk |= bishop_attacks(Square(b.trailing_zeros() as u8), occ);
+            b &= b - 1;
+        }
+        let mut r = ours & pos.piece_bb[Piece::Rook.index()];
+        let mut r_atk = 0u64;
+        while r != 0 {
+            r_atk |= rook_attacks(Square(r.trailing_zeros() as u8), occ);
+            r &= r - 1;
+        }
+        let mut q = ours & pos.piece_bb[Piece::Queen.index()];
+        let mut q_atk = 0u64;
+        while q != 0 {
+            let sq = Square(q.trailing_zeros() as u8);
+            q_atk |= bishop_attacks(sq, occ) | rook_attacks(sq, occ);
+            q &= q - 1;
+        }
+        out[c] = [n_atk, b_atk, r_atk, q_atk];
+    }
+    out
+}
+
+#[inline]
+const fn nort_fill(mut b: u64) -> u64 {
+    b |= b << 8;
+    b |= b << 16;
+    b |= b << 32;
+    b
+}
+
+#[inline]
+const fn sout_fill(mut b: u64) -> u64 {
+    b |= b >> 8;
+    b |= b >> 16;
+    b |= b >> 32;
+    b
+}
+
+#[inline]
+const fn adj_files_bb(b: u64) -> u64 {
+    const FILE_A: u64 = 0x0101_0101_0101_0101;
+    const FILE_H: u64 = 0x8080_8080_8080_8080;
+    ((b & !FILE_A) >> 1) | ((b & !FILE_H) << 1)
+}
+
+/// Computes per-side O(1) pawn-structure bitboards: `[color][0=passed, 1=isolated, 2=protected, 3=doubled]`.
+#[inline]
+pub fn compute_pawn_struct(pos: &Position) -> [[u64; 4]; 2] {
+    let wp = pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()];
+    let bp = pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()];
+
+    let bp_front = sout_fill(bp >> 8);
+    let w_passed = wp & !(bp_front | adj_files_bb(bp_front));
+    let wp_front = nort_fill(wp << 8);
+    let b_passed = bp & !(wp_front | adj_files_bb(wp_front));
+
+    let w_file_fill = nort_fill(wp) | sout_fill(wp);
+    let b_file_fill = nort_fill(bp) | sout_fill(bp);
+    let w_isolated = wp & !adj_files_bb(w_file_fill);
+    let b_isolated = bp & !adj_files_bb(b_file_fill);
+
+    let w_protected = wp & pawn_attacks_bb(Color::White, wp);
+    let b_protected = bp & pawn_attacks_bb(Color::Black, bp);
+
+    let w_doubled = wp & (nort_fill(wp << 8) | sout_fill(wp >> 8));
+    let b_doubled = bp & (nort_fill(bp << 8) | sout_fill(bp >> 8));
+
+    [
+        [w_passed, w_isolated, w_protected, w_doubled],
+        [b_passed, b_isolated, b_protected, b_doubled],
+    ]
+}
+
 /// Per-(perspective, king_bucket, mirror) cached L1 accumulator ("Finny Table") that
 /// converts full board refreshes into incremental bitboard-diff updates.
 #[repr(C, align(64))]
@@ -332,6 +507,8 @@ struct FinnyEntry {
     piece_bb: [u64; 6],
     threats: [u64; 2],
     pawn_threats: [u64; 2],
+    np_threats: [[u64; 4]; 2],
+    pawn_struct: [[u64; 4]; 2],
     initialized: bool,
 }
 
@@ -343,13 +520,15 @@ impl Default for FinnyEntry {
             piece_bb: [0; 6],
             threats: [0; 2],
             pawn_threats: [0; 2],
+            np_threats: [[0; 4]; 2],
+            pawn_struct: [[0; 4]; 2],
             initialized: false,
         }
     }
 }
 
 pub struct FinnyTable {
-    entries: [[[FinnyEntry; 2]; KING_BUCKETS_V5]; 2],
+    entries: [[[FinnyEntry; 2]; KING_BUCKETS_V6]; 2],
 }
 
 impl Default for FinnyTable {
@@ -361,7 +540,7 @@ impl Default for FinnyTable {
 impl FinnyTable {
     pub fn new() -> Self {
         Self {
-            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS_V5]; 2],
+            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS_V6]; 2],
         }
     }
 
@@ -486,6 +665,57 @@ impl Accumulator {
             }
         }
 
+        if weights.threat_v6 {
+            let np_threats = compute_non_pawn_threats(pos);
+            let pawn_struct = compute_pawn_struct(pos);
+            for c in [Color::White, Color::Black] {
+                let ci = c.index();
+                let oi = c.flip().index();
+                let color_bb = pos.color_bb[ci];
+                for at in 0..4 {
+                    let atk_bb = np_threats[oi][at] & color_bb;
+                    if atk_bb == 0 {
+                        continue;
+                    }
+                    for vp in 0..5 {
+                        let mut m = atk_bb & pos.piece_bb[vp];
+                        while m != 0 {
+                            let sq = Square(m.trailing_zeros() as u8);
+                            adds[n_add] = factor_threat_feature_v6(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                at,
+                                vp,
+                                sq,
+                            );
+                            n_add += 1;
+                            if n_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                                n_add = 0;
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                }
+                for fl in 0..4 {
+                    let mut m = pawn_struct[ci][fl];
+                    while m != 0 {
+                        let sq = Square(m.trailing_zeros() as u8);
+                        adds[n_add] =
+                            pawn_struct_feature_v6(threat_base, persp, mirror, c, fl, sq);
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                            n_add = 0;
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+
         if src_init.is_some() || n_add > 0 {
             apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
         }
@@ -525,6 +755,8 @@ impl Accumulator {
             entry.piece_bb = [0; 6];
             entry.threats = [0; 2];
             entry.pawn_threats = [0; 2];
+            entry.np_threats = [[0; 4]; 2];
+            entry.pawn_struct = [[0; 4]; 2];
             entry.initialized = true;
             Some(&weights.ft_biases[..l1])
         } else {
@@ -713,6 +945,107 @@ impl Accumulator {
             }
         }
 
+        let (new_np_threats, new_pawn_struct) = if weights.threat_v6 {
+            let np = compute_non_pawn_threats(pos);
+            let ps = compute_pawn_struct(pos);
+            for c in [Color::White, Color::Black] {
+                let ci = c.index();
+                let oi = c.flip().index();
+                let old_c = entry.color_bb[ci];
+                let new_c = pos.color_bb[ci];
+                for at in 0..4 {
+                    let old_atk = entry.np_threats[oi][at] & old_c;
+                    let new_atk = np[oi][at] & new_c;
+                    if (old_atk | new_atk) == 0 {
+                        continue;
+                    }
+                    for vp in 0..5 {
+                        let old_t = old_atk & entry.piece_bb[vp];
+                        let new_t = new_atk & pos.piece_bb[vp];
+                        if old_t == new_t {
+                            continue;
+                        }
+                        let mut rem = old_t & !new_t;
+                        while rem != 0 {
+                            let rsq = Square(rem.trailing_zeros() as u8);
+                            subs[n_sub] = factor_threat_feature_v6(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                at,
+                                vp,
+                                rsq,
+                            );
+                            n_sub += 1;
+                            if n_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
+                            rem &= rem - 1;
+                        }
+                        let mut add = new_t & !old_t;
+                        while add != 0 {
+                            let asq = Square(add.trailing_zeros() as u8);
+                            adds[n_add] = factor_threat_feature_v6(
+                                threat_base,
+                                persp,
+                                mirror,
+                                c,
+                                at,
+                                vp,
+                                asq,
+                            );
+                            n_add += 1;
+                            if n_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                n_sub = 0;
+                                n_add = 0;
+                            }
+                            add &= add - 1;
+                        }
+                    }
+                }
+                for fl in 0..4 {
+                    let old_p = entry.pawn_struct[ci][fl];
+                    let new_p = ps[ci][fl];
+                    if old_p == new_p {
+                        continue;
+                    }
+                    let mut rem = old_p & !new_p;
+                    while rem != 0 {
+                        let rsq = Square(rem.trailing_zeros() as u8);
+                        subs[n_sub] =
+                            pawn_struct_feature_v6(threat_base, persp, mirror, c, fl, rsq);
+                        n_sub += 1;
+                        if n_sub == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
+                        rem &= rem - 1;
+                    }
+                    let mut add = new_p & !old_p;
+                    while add != 0 {
+                        let asq = Square(add.trailing_zeros() as u8);
+                        adds[n_add] =
+                            pawn_struct_feature_v6(threat_base, persp, mirror, c, fl, asq);
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
+                        add &= add - 1;
+                    }
+                }
+            }
+            (np, ps)
+        } else {
+            ([[0; 4]; 2], [[0; 4]; 2])
+        };
+
         if src_init.is_some() || n_sub > 0 || n_add > 0 {
             apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
         }
@@ -721,6 +1054,8 @@ impl Accumulator {
         entry.piece_bb = pos.piece_bb;
         entry.threats = pos.threats;
         entry.pawn_threats = new_pawn_threats;
+        entry.np_threats = new_np_threats;
+        entry.pawn_struct = new_pawn_struct;
         self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
     }
 
@@ -1340,6 +1675,245 @@ impl Accumulator {
             }
         }
 
+        if weights.threat_v6 {
+            let prev_np = compute_non_pawn_threats(prev);
+            let next_np = compute_non_pawn_threats(next);
+            for c in [Color::White, Color::Black] {
+                let ci = c.index();
+                let oi = c.flip().index();
+                let old_c = prev.color_bb[ci];
+                let new_c = next.color_bb[ci];
+                for at in 0..4 {
+                    let old_atk = prev_np[oi][at] & old_c;
+                    let new_atk = next_np[oi][at] & new_c;
+                    if ((old_atk ^ new_atk) | (old_atk & moved_sq_mask)) == 0 {
+                        continue;
+                    }
+                    for vp in 0..5 {
+                        let old_t = old_atk & prev.piece_bb[vp];
+                        let new_t = new_atk & next.piece_bb[vp];
+                        if old_t == new_t {
+                            continue;
+                        }
+                        let mut rem = old_t & !new_t;
+                        while rem != 0 {
+                            let sq = Square(rem.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_subs[wn_sub] = factor_threat_feature_v6(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    at,
+                                    vp,
+                                    sq,
+                                );
+                                wn_sub += 1;
+                                if wn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_subs[bn_sub] = factor_threat_feature_v6(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    at,
+                                    vp,
+                                    sq,
+                                );
+                                bn_sub += 1;
+                                if bn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            rem &= rem - 1;
+                        }
+                        let mut add = new_t & !old_t;
+                        while add != 0 {
+                            let sq = Square(add.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_adds[wn_add] = factor_threat_feature_v6(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    at,
+                                    vp,
+                                    sq,
+                                );
+                                wn_add += 1;
+                                if wn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_adds[bn_add] = factor_threat_feature_v6(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    at,
+                                    vp,
+                                    sq,
+                                );
+                                bn_add += 1;
+                                if bn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            add &= add - 1;
+                        }
+                    }
+                }
+            }
+            if prev.piece_bb[Piece::Pawn.index()] != next.piece_bb[Piece::Pawn.index()] {
+                let prev_ps = compute_pawn_struct(prev);
+                let next_ps = compute_pawn_struct(next);
+                for c in [Color::White, Color::Black] {
+                    let ci = c.index();
+                    for fl in 0..4 {
+                        let old_p = prev_ps[ci][fl];
+                        let new_p = next_ps[ci][fl];
+                        if old_p == new_p {
+                            continue;
+                        }
+                        let mut rem = old_p & !new_p;
+                        while rem != 0 {
+                            let sq = Square(rem.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_subs[wn_sub] = pawn_struct_feature_v6(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    fl,
+                                    sq,
+                                );
+                                wn_sub += 1;
+                                if wn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_subs[bn_sub] = pawn_struct_feature_v6(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    fl,
+                                    sq,
+                                );
+                                bn_sub += 1;
+                                if bn_sub == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            rem &= rem - 1;
+                        }
+                        let mut add = new_p & !old_p;
+                        while add != 0 {
+                            let sq = Square(add.trailing_zeros() as u8);
+                            if !refresh_w {
+                                w_adds[wn_add] = pawn_struct_feature_v6(
+                                    threat_base,
+                                    Color::White,
+                                    w_mir_next,
+                                    c,
+                                    fl,
+                                    sq,
+                                );
+                                wn_add += 1;
+                                if wn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[0][..l1],
+                                        w_src.take(),
+                                        &w_subs[..wn_sub],
+                                        &w_adds[..wn_add],
+                                        weights,
+                                    );
+                                    wn_sub = 0;
+                                    wn_add = 0;
+                                }
+                            }
+                            if !refresh_b {
+                                b_adds[bn_add] = pawn_struct_feature_v6(
+                                    threat_base,
+                                    Color::Black,
+                                    b_mir_next,
+                                    c,
+                                    fl,
+                                    sq,
+                                );
+                                bn_add += 1;
+                                if bn_add == DELTA_BATCH_CAP {
+                                    apply_feature_deltas(
+                                        &mut self.sides[1][..l1],
+                                        b_src.take(),
+                                        &b_subs[..bn_sub],
+                                        &b_adds[..bn_add],
+                                        weights,
+                                    );
+                                    bn_sub = 0;
+                                    bn_add = 0;
+                                }
+                            }
+                            add &= add - 1;
+                        }
+                    }
+                }
+            }
+        }
+
         if !refresh_w && (w_src.is_some() || wn_sub > 0 || wn_add > 0) {
             apply_feature_deltas(
                 &mut self.sides[0][..l1],
@@ -1458,6 +2032,7 @@ impl NnueWeights {
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
+            threat_v6: false,
             deep_head: None,
         };
 
@@ -1848,6 +2423,59 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
             }
         }
     }
+    if weights.threat_v6 {
+        let np_threats = compute_non_pawn_threats(pos);
+        let pawn_struct = compute_pawn_struct(pos);
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let oi = c.flip().index();
+            let color_bb = pos.color_bb[ci];
+            for at in 0..4 {
+                let atk_bb = np_threats[oi][at] & color_bb;
+                if atk_bb == 0 {
+                    continue;
+                }
+                for vp in 0..5 {
+                    let mut m = atk_bb & pos.piece_bb[vp];
+                    while m != 0 {
+                        let sq = Square(m.trailing_zeros() as u8);
+                        let wf = factor_threat_feature_v6(
+                            threat_base,
+                            Color::White,
+                            w_mir,
+                            c,
+                            at,
+                            vp,
+                            sq,
+                        );
+                        let bf = factor_threat_feature_v6(
+                            threat_base,
+                            Color::Black,
+                            b_mir,
+                            c,
+                            at,
+                            vp,
+                            sq,
+                        );
+                        add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                        add_l1_scalar(&mut sides[1], weights.ft_row(bf));
+                        m &= m - 1;
+                    }
+                }
+            }
+            for fl in 0..4 {
+                let mut m = pawn_struct[ci][fl];
+                while m != 0 {
+                    let sq = Square(m.trailing_zeros() as u8);
+                    let wf = pawn_struct_feature_v6(threat_base, Color::White, w_mir, c, fl, sq);
+                    let bf = pawn_struct_feature_v6(threat_base, Color::Black, b_mir, c, fl, sq);
+                    add_l1_scalar(&mut sides[0], weights.ft_row(wf));
+                    add_l1_scalar(&mut sides[1], weights.ft_row(bf));
+                    m &= m - 1;
+                }
+            }
+        }
+    }
     let bucket = output_bucket(pos.occupancy().count_ones());
     let stm_i = pos.side.index();
     let ntm_i = pos.side.flip().index();
@@ -1989,6 +2617,68 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
                         sides[1][i] += br[i] as f32;
                     }
                     defended &= defended - 1;
+                }
+            }
+        }
+    }
+
+    if weights.threat_v6 {
+        let np_threats = compute_non_pawn_threats(pos);
+        let pawn_struct = compute_pawn_struct(pos);
+        for c in [Color::White, Color::Black] {
+            let ci = c.index();
+            let oi = c.flip().index();
+            let color_bb = pos.color_bb[ci];
+            for at in 0..4 {
+                let atk_bb = np_threats[oi][at] & color_bb;
+                if atk_bb == 0 {
+                    continue;
+                }
+                for vp in 0..5 {
+                    let mut m = atk_bb & pos.piece_bb[vp];
+                    while m != 0 {
+                        let sq = Square(m.trailing_zeros() as u8);
+                        let wf = factor_threat_feature_v6(
+                            threat_base,
+                            Color::White,
+                            w_mir,
+                            c,
+                            at,
+                            vp,
+                            sq,
+                        );
+                        let bf = factor_threat_feature_v6(
+                            threat_base,
+                            Color::Black,
+                            b_mir,
+                            c,
+                            at,
+                            vp,
+                            sq,
+                        );
+                        let wr = weights.ft_row(wf);
+                        let br = weights.ft_row(bf);
+                        for i in 0..l1 {
+                            sides[0][i] += wr[i] as f32;
+                            sides[1][i] += br[i] as f32;
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+            for fl in 0..4 {
+                let mut m = pawn_struct[ci][fl];
+                while m != 0 {
+                    let sq = Square(m.trailing_zeros() as u8);
+                    let wf = pawn_struct_feature_v6(threat_base, Color::White, w_mir, c, fl, sq);
+                    let bf = pawn_struct_feature_v6(threat_base, Color::Black, b_mir, c, fl, sq);
+                    let wr = weights.ft_row(wf);
+                    let br = weights.ft_row(bf);
+                    for i in 0..l1 {
+                        sides[0][i] += wr[i] as f32;
+                        sides[1][i] += br[i] as f32;
+                    }
+                    m &= m - 1;
                 }
             }
         }
@@ -3199,18 +3889,23 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
     let l1 = weights.l1_size;
     if let Some(head) = weights.deep_head.as_deref() {
+        let (magic, expected_kb, expected_nf) = if weights.threat_v6 {
+            (MAGIC_V6, KING_BUCKETS_V6, NUM_FEATURES_V6)
+        } else {
+            (MAGIC_V5, KING_BUCKETS_V5, NUM_FEATURES_V5)
+        };
         if !weights.threat_v5
             || !weights.pairwise
-            || weights.king_buckets != KING_BUCKETS_V5
+            || weights.king_buckets != expected_kb
             || !(64..=L1_MAX).contains(&l1)
             || !l1.is_multiple_of(64)
             || weights.ft_biases.len() != l1
-            || weights.ft_weights.len() != NUM_FEATURES_V5 * l1
+            || weights.ft_weights.len() != expected_nf * l1
             || head.fc0_weights.len() != OUTPUT_BUCKETS * l1 * L2_SIZE_V5
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid FNNUE005 weight dimensions",
+                "invalid FNNUE005/FNNUE006 weight dimensions",
             ));
         }
         let per_bucket = l1 * L2_SIZE_V5
@@ -3220,10 +3915,10 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
             + L3_SIZE_V5
             + 4;
         let expected_len =
-            HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4;
+            HEADER_LEN + l1 * 2 + expected_nf * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4;
         let mut buf = Vec::with_capacity(expected_len);
-        buf.extend_from_slice(MAGIC_V5);
-        buf.extend_from_slice(&(NUM_FEATURES_V5 as u32).to_le_bytes());
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&(expected_nf as u32).to_le_bytes());
         buf.extend_from_slice(&(l1 as u32).to_le_bytes());
         buf.extend_from_slice(&(QA as u16).to_le_bytes());
         buf.extend_from_slice(&(Q_L_V5 as u16).to_le_bytes());
@@ -3324,7 +4019,9 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V5 {
+    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V6 {
+        (6u8, NUM_FEATURES_V6, KING_BUCKETS_V6, true)
+    } else if &buf[0..8] == MAGIC_V5 {
         (5u8, NUM_FEATURES_V5, KING_BUCKETS_V5, true)
     } else if &buf[0..8] == MAGIC_V4 {
         (4u8, NUM_FEATURES_V3, KING_BUCKETS, true)
@@ -3353,7 +4050,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     } else {
         l1_size == L1_SIZE
     };
-    let expected_qb = if format_ver == 5 { Q_L_V5 } else { QB };
+    let expected_qb = if format_ver >= 5 { Q_L_V5 } else { QB };
     if num_features != expected_features
         || !valid_l1
         || qa != QA
@@ -3420,7 +4117,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         off += 2;
     }
 
-    if format_ver == 5 {
+    if format_ver >= 5 {
         let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1_size * L2_SIZE_V5].into_boxed_slice();
         let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
         let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
@@ -3463,6 +4160,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
             out_weights: Box::new([]),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: true,
+            threat_v6: format_ver == 6,
             deep_head: Some(Box::new(DeepHeadV5 {
                 fc0_weights,
                 fc0_biases,
@@ -3483,6 +4181,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_width].into_boxed_slice(),
         out_biases: [0; OUTPUT_BUCKETS],
         threat_v5: false,
+        threat_v6: false,
         deep_head: None,
     };
 
@@ -3600,6 +4299,7 @@ mod v3_tests {
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
+            threat_v6: false,
             deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
@@ -3678,6 +4378,7 @@ mod v3_tests {
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
+            threat_v6: false,
             deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
@@ -3751,6 +4452,7 @@ mod v3_tests {
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
+            threat_v6: false,
             deep_head: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
@@ -3897,6 +4599,7 @@ mod v3_tests {
             out_weights: Box::new([]),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: true,
+            threat_v6: false,
             deep_head: Some(head),
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
@@ -4181,6 +4884,158 @@ mod v3_tests {
         }
         assert!(count >= 10, "expected >= 10 parity positions, got {count}");
         eprintln!("V5_PY_RUST_PARITY_OK positions={count} max_diff_cp={max_diff:.3}");
+    }
+
+    #[test]
+    fn fnnue_v6_roundtrip_incremental_finny_and_lossless_v5_upgrade_parity() {
+        let l1 = 256usize;
+        let mut v5_ft = vec![0i16; NUM_FEATURES_V5 * l1].into_boxed_slice();
+        let mut ft_biases = vec![0i16; l1].into_boxed_slice();
+        for i in 0..l1 {
+            ft_biases[i] = ((i as i32 * 13) % 41 - 20) as i16;
+        }
+        for f in 0..NUM_FEATURES_V5 {
+            for j in 0..l1 {
+                v5_ft[f * l1 + j] = (((f * 17 + j * 31) % 37) as i32 - 18) as i16;
+            }
+        }
+        let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5].into_boxed_slice();
+        let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+        for (idx, w) in fc0_weights.iter_mut().enumerate() {
+            *w = ((idx * 11 % 29) as i32 - 14) as i8;
+        }
+        for b in 0..OUTPUT_BUCKETS {
+            for j in 0..L2_SIZE_V5 {
+                fc0_biases[b][j] = ((b * 7 + j * 5) as i32 - 20) * Q_L_V5;
+            }
+            for m in 0..L3_SIZE_V5 {
+                for k in 0..30 {
+                    fc1_weights[b][m][k] = (((b + m * 3 + k * 7) % 23) as i32 - 11) as i8;
+                }
+                fc1_biases[b][m] = ((m as i32 % 11) - 5) * Q_L_V5;
+                fc2_weights[b][m] = (((b * 5 + m * 13) % 25) as i32 - 12) as i8;
+            }
+            fc2_biases[b] = (b as i32 - 3) * Q_L_V5;
+        }
+        let head = DeepHeadV5 {
+            fc0_weights,
+            fc0_biases,
+            fc1_weights,
+            fc1_biases,
+            fc2_weights,
+            fc2_biases,
+        };
+        let v5 = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS_V5,
+            pairwise: true,
+            ft_biases: ft_biases.clone(),
+            ft_weights: v5_ft.clone(),
+            out_weights: Box::new([]),
+            out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: true,
+            threat_v6: false,
+            deep_head: Some(Box::new(head.clone())),
+        };
+
+        // 1. Lossless V5 -> V6 warm-start (0.000 cp parity across diverse positions).
+        let mut v6_ft = vec![0i16; NUM_FEATURES_V6 * l1].into_boxed_slice();
+        for new_kb in 0..KING_BUCKETS_V6 {
+            let old_kb = V6_TO_V5_KING_BUCKET[new_kb];
+            let src = &v5_ft[old_kb * HALF_PS_FEATURES * l1..(old_kb + 1) * HALF_PS_FEATURES * l1];
+            let dst = &mut v6_ft[new_kb * HALF_PS_FEATURES * l1..(new_kb + 1) * HALF_PS_FEATURES * l1];
+            dst.copy_from_slice(src);
+        }
+        let v5_t_off = KING_BUCKETS_V5 * HALF_PS_FEATURES * l1;
+        let v6_t_off = KING_BUCKETS_V6 * HALF_PS_FEATURES * l1;
+        v6_ft[v6_t_off..v6_t_off + THREAT_FEATURES_V5 * l1]
+            .copy_from_slice(&v5_ft[v5_t_off..v5_t_off + THREAT_FEATURES_V5 * l1]);
+
+        let v6_warm = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS_V6,
+            pairwise: true,
+            ft_biases: ft_biases.clone(),
+            ft_weights: v6_ft.clone(),
+            out_weights: Box::new([]),
+            out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: true,
+            threat_v6: true,
+            deep_head: Some(Box::new(head.clone())),
+        };
+
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "3r2k1/1P3ppp/8/8/8/8/5PPP/6K1 w - - 0 1",
+            "4k3/2p2pp1/1p1p4/3P4/2P5/4P3/5PP1/3K4 w - - 0 1",
+        ];
+        for fen in fens {
+            let p = Position::from_fen(fen).expect("valid FEN");
+            assert_eq!(
+                v5.evaluate_position(&p),
+                v6_warm.evaluate_position(&p),
+                "lossless V5->V6 warm-start mismatch on {fen}"
+            );
+        }
+
+        // 2. Populate non-zero V6 factorized threat & pawn-structure weights and verify
+        //    incremental + Finny + scalar_i32 + scalar_f32 + file roundtrip parity.
+        let v6_new_start = KING_BUCKETS_V6 * HALF_PS_FEATURES + THREAT_FEATURES_V5;
+        for f in v6_new_start..NUM_FEATURES_V6 {
+            for j in 0..l1 {
+                v6_ft[f * l1 + j] = (((f * 19 + j * 23) % 29) as i32 - 14) as i16;
+            }
+        }
+        let v6 = NnueWeights {
+            ft_weights: v6_ft,
+            ..v6_warm
+        };
+
+        let mut finny = FinnyTable::new();
+        for fen in fens {
+            let p = Position::from_fen(fen).expect("valid FEN");
+            let mut base = Accumulator::default();
+            base.refresh_cached(&p, &v6, &mut finny);
+            let mut fresh_base = Accumulator::default();
+            fresh_base.refresh(&p, &v6);
+            assert_eq!(base, fresh_base, "V6 Finny mismatch on {fen}");
+
+            let mut moves = MoveList::new();
+            p.generate_legal_moves(&mut moves);
+            for &mv in moves.as_slice() {
+                let mut next = p;
+                next.make_move(mv);
+                let mut inc = Accumulator::default();
+                inc.update_from_cached(&base, &p, mv, &next, &v6, &mut finny);
+                let mut fresh = Accumulator::default();
+                fresh.refresh(&next, &v6);
+                assert_eq!(inc, fresh, "V6 incremental mismatch on {fen} {}", mv.to_uci());
+                let simd_cp = v6.evaluate_bucket(&inc, next.side, next.occupancy().count_ones());
+                let scalar_cp = eval_scalar_i32(&next, &v6);
+                let f32_cp = eval_scalar_f32(&next, &v6);
+                assert_eq!(simd_cp, scalar_cp, "V6 SIMD/scalar mismatch on {fen} {}", mv.to_uci());
+                assert!(
+                    (simd_cp as f32 - f32_cp).abs() <= 4.0,
+                    "V6 i32/f32 drift on {fen} {}: i32={simd_cp} f32={f32_cp:.2}",
+                    mv.to_uci()
+                );
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("finn_test_v6_256_roundtrip.fnnue");
+        write_nnue_file(&tmp, &v6).expect("write V6");
+        let loaded = load_nnue_file(&tmp).expect("load V6");
+        assert!(loaded.threat_v5);
+        assert!(loaded.threat_v6);
+        assert_eq!(loaded.king_buckets, KING_BUCKETS_V6);
+        assert_eq!(loaded, v6);
+        std::fs::remove_file(&tmp).expect("remove V6 temp file");
     }
 }
 

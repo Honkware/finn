@@ -687,6 +687,7 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
         out_weights: vec![1i8; finn_ab::nnue::OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
         out_biases: [0; finn_ab::nnue::OUTPUT_BUCKETS],
         threat_v5: false,
+        threat_v6: false,
         deep_head: None,
     };
 
