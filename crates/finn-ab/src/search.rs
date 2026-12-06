@@ -17,10 +17,76 @@ const MAX_QS_PLY: u8 = 12;
 const TACTICAL_SPIKE_CP: i32 = 150;
 const PAWN_CORR_SIZE: usize = 16_384;
 const CONT_HIST_LEN: usize = 12 * 64 * 6 * 64;
+const CONT_CORR2_LEN: usize = 12 * 64 * 6 * 64;
 const HIST_MAX: i32 = 16_384;
 const EVAL_NONE: i32 = 32_001;
 const NO_PREV_PIECE: u8 = 255;
 const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
+
+#[derive(Clone, Copy, Debug)]
+struct SearchParams {
+    rfp_d: i32,
+    rfp_imp: i32,
+    rfp_ow: i32,
+    razor_d: i32,
+    nmp_div: i32,
+    probcut_m: i32,
+    lmr_hist_div: i32,
+    lmr_cut: i32,
+    lmr_noimp: i32,
+    fp_base: i32,
+    fp_d: i32,
+    hist_prune_m: i32,
+    see_quiet_m: i32,
+    see_cap_m: i32,
+}
+
+impl SearchParams {
+    fn from_env() -> Self {
+        let mut p = Self {
+            rfp_d: 72,
+            rfp_imp: 52,
+            rfp_ow: 18,
+            razor_d: 220,
+            nmp_div: 200,
+            probcut_m: 200,
+            lmr_hist_div: 10_000,
+            lmr_cut: 1024,
+            lmr_noimp: 768,
+            fp_base: 115,
+            fp_d: 85,
+            hist_prune_m: 2_400,
+            see_quiet_m: 50,
+            see_cap_m: 85,
+        };
+        if let Ok(raw) = std::env::var("FINN_TUNE_PARAMS") {
+            for item in raw.split(',') {
+                if let Some((k, v)) = item.trim().split_once('=')
+                    && let Ok(val) = v.trim().parse::<i32>()
+                {
+                    match k.trim() {
+                        "rfp_d" => p.rfp_d = val.clamp(35, 130),
+                        "rfp_imp" => p.rfp_imp = val.clamp(10, 100),
+                        "rfp_ow" => p.rfp_ow = val.clamp(0, 60),
+                        "razor_d" => p.razor_d = val.clamp(100, 400),
+                        "nmp_div" => p.nmp_div = val.clamp(100, 360),
+                        "probcut_m" => p.probcut_m = val.clamp(100, 360),
+                        "lmr_hist_div" => p.lmr_hist_div = val.clamp(4_000, 20_000),
+                        "lmr_cut" => p.lmr_cut = val.clamp(256, 2048),
+                        "lmr_noimp" => p.lmr_noimp = val.clamp(128, 1600),
+                        "fp_base" => p.fp_base = val.clamp(40, 260),
+                        "fp_d" => p.fp_d = val.clamp(35, 160),
+                        "hist_prune_m" => p.hist_prune_m = val.clamp(800, 5_000),
+                        "see_quiet_m" => p.see_quiet_m = val.clamp(15, 110),
+                        "see_cap_m" => p.see_cap_m = val.clamp(35, 170),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        p
+    }
+}
 
 const SEE_VALUES: [i32; 6] = [100, 320, 330, 500, 950, 20_000];
 const MVV_LVA_VICTIM: [i32; 6] = [100, 320, 330, 500, 950, 10_000];
@@ -80,6 +146,7 @@ pub struct TacticalSearcher {
     major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
+    cont_corr2: Box<[i16]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     cutoff_cnt: [u8; MAX_PLY + 4],
@@ -100,6 +167,7 @@ pub struct TacticalSearcher {
     qs_best_move: Move,
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
+    params: SearchParams,
 }
 
 impl TacticalSearcher {
@@ -172,6 +240,7 @@ impl TacticalSearcher {
             major_corr,
             minor_corr,
             cont_corr,
+            cont_corr2: vec![0i16; CONT_CORR2_LEN].into_boxed_slice(),
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             cutoff_cnt: [0; MAX_PLY + 4],
@@ -192,6 +261,7 @@ impl TacticalSearcher {
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
+            params: SearchParams::from_env(),
         }
     }
 
@@ -1081,7 +1151,17 @@ impl TacticalSearcher {
         } else {
             let prev_pc_here = self.move_piece12[ply];
             let cont_c = if prev_pc_here < 12 {
-                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
+                let p1_to = self.move_to[ply] as usize;
+                let c1 = (self.cont_corr[prev_pc_here as usize][p1_to] as i32) / 384;
+                let c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                    let p2_pc = self.move_piece12[ply - 1] as usize;
+                    let p2_to = self.move_to[ply - 1] as usize;
+                    let c2_idx = cont_hist_idx(p2_pc, p2_to, (prev_pc_here as usize) % 6, p1_to);
+                    (self.cont_corr2[c2_idx] as i32) / 448
+                } else {
+                    0
+                };
+                c1 + c2
             } else {
                 0
             };
@@ -1149,9 +1229,9 @@ impl TacticalSearcher {
             && depth <= 8
             && beta.abs() < MATE_THRESHOLD
         {
-            let rfp_margin = (72 * (depth as i32)
-                - if improving { 52 } else { 0 }
-                - if opponent_worsening { 18 } else { 0 }
+            let rfp_margin = (self.params.rfp_d * (depth as i32)
+                - if improving { self.params.rfp_imp } else { 0 }
+                - if opponent_worsening { self.params.rfp_ow } else { 0 }
                 + if tt_pv { 25 } else { 0 })
             .max(40);
             if corrected_eval - rfp_margin >= beta {
@@ -1165,7 +1245,7 @@ impl TacticalSearcher {
             && excluded == Move::NONE
             && depth <= 3
             && alpha.abs() < MATE_THRESHOLD
-            && corrected_eval + 220 * (depth as i32) < alpha
+            && corrected_eval + self.params.razor_d * (depth as i32) < alpha
         {
             let q = self.qsearch(pos, ply, 0, alpha, alpha + 1, stop);
             if self.aborted {
@@ -1185,7 +1265,7 @@ impl TacticalSearcher {
             && corrected_eval >= beta
             && has_non_pawn_material(pos, pos.side)
         {
-            let r = 3 + depth / 3 + ((corrected_eval - beta) / 200).clamp(0, 3) as u8;
+            let r = 3 + depth / 3 + ((corrected_eval - beta) / self.params.nmp_div).clamp(0, 3) as u8;
             let undo = pos.make_null_move();
             self.tt.prefetch(pos.hash);
             self.mark_acc_null(ply + 1, *pos);
@@ -1240,7 +1320,7 @@ impl TacticalSearcher {
             && depth >= 5
             && beta.abs() < MATE_THRESHOLD
         {
-            let pc_beta = (beta + 200).min(MATE_THRESHOLD - 1);
+            let pc_beta = (beta + self.params.probcut_m).min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
             let tt_blocks_pc = tt_hit.is_some_and(|e| {
                 e.depth >= pc_depth
@@ -1692,8 +1772,8 @@ impl TacticalSearcher {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
                         - if is_pv { 512 } else { 0 }
-                        + if cut_node { 1024 } else { 0 }
-                        + if !improving && ply >= 2 { 768 } else { 0 }
+                        + if cut_node { self.params.lmr_cut } else { 0 }
+                        + if !improving && ply >= 2 { self.params.lmr_noimp } else { 0 }
                         - if opponent_worsening { 256 } else { 0 }
                         + if tt_move != Move::NONE && tt_move.is_capture() {
                             768
@@ -1704,7 +1784,7 @@ impl TacticalSearcher {
                         + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
-                        - (hist_score * 1024 / 10_000).clamp(-2048, 2048)
+                        - (hist_score * 1024 / self.params.lmr_hist_div).clamp(-2048, 2048)
                 } else if !mv.is_promotion() {
                     let cap_h =
                         self.capture_hist[cur_pc12][mv.to().index()][t_thr][victim_p6] as i32;
@@ -1713,7 +1793,7 @@ impl TacticalSearcher {
                         + victim_adj
                         - if tt_pv { 768 } else { 0 }
                         + if cut_node { 768 } else { 0 }
-                        - (cap_h * 1024 / 10_000).clamp(-1536, 1536)
+                        - (cap_h * 1024 / self.params.lmr_hist_div).clamp(-1536, 1536)
                 } else {
                     0
                 };
@@ -1738,13 +1818,17 @@ impl TacticalSearcher {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
-                    if depth <= 6 && moves_searched >= 2 && hist_score < -2_400 * (depth as i32) {
+                    if depth <= 6
+                        && moves_searched >= 2
+                        && hist_score < -self.params.hist_prune_m * (depth as i32)
+                    {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
                     if lmr_depth <= 7
                         && alpha.abs() < MATE_THRESHOLD
-                        && corrected_eval + 115 + 85 * (lmr_depth as i32) <= alpha
+                        && corrected_eval + self.params.fp_base + self.params.fp_d * (lmr_depth as i32)
+                            <= alpha
                     {
                         pos.unmake_move(mv, undo);
                         continue;
@@ -1753,7 +1837,7 @@ impl TacticalSearcher {
                         && !see_ge(
                             &self.acc_step_pos[ply],
                             mv,
-                            -50 * (lmr_depth as i32) * (lmr_depth as i32),
+                            -self.params.see_quiet_m * (lmr_depth as i32) * (lmr_depth as i32),
                         )
                     {
                         pos.unmake_move(mv, undo);
@@ -1761,7 +1845,11 @@ impl TacticalSearcher {
                     }
                 } else if !mv.is_promotion()
                     && depth <= 7
-                    && !see_ge(&self.acc_step_pos[ply], mv, -85 * (depth as i32))
+                    && !see_ge(
+                        &self.acc_step_pos[ply],
+                        mv,
+                        -self.params.see_cap_m * (depth as i32),
+                    )
                 {
                     pos.unmake_move(mv, undo);
                     continue;
@@ -2060,6 +2148,13 @@ impl TacticalSearcher {
                         residual,
                         c_weight,
                     );
+                    if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                        let p2_pc = self.move_piece12[ply - 1] as usize;
+                        let p2_to = self.move_to[ply - 1] as usize;
+                        let c2_idx =
+                            cont_hist_idx(p2_pc, p2_to, (prev_pc12 as usize) % 6, prev_to);
+                        update_corr_entry(&mut self.cont_corr2[c2_idx], residual, c_weight);
+                    }
                 }
             }
 
