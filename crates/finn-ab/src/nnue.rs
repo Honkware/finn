@@ -322,6 +322,63 @@ pub const fn threat_feature_v5(
     threat_base + (((rel_owner * 6 + victim_piece.index()) * 4 + kind) * 64) + osq
 }
 
+/// Extract exact FNNUE005 (12 king buckets + exact-square threat) active feature indices
+/// for one perspective into `out`, guaranteed bit-identical to `Accumulator::refresh_side`.
+pub fn extract_v5_features(pos: &Position, persp: Color, out: &mut Vec<u16>) {
+    out.clear();
+    let (kb, mirror) = side_king_state(pos, persp, KING_BUCKETS_V5);
+    let threat_base = KING_BUCKETS_V5 * HALF_PS_FEATURES;
+    let pawn_threats = [
+        pawn_attacks_bb(
+            Color::White,
+            pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Pawn.index()],
+        ),
+        pawn_attacks_bb(
+            Color::Black,
+            pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
+        ),
+    ];
+    for c in [Color::White, Color::Black] {
+        let ci = c.index();
+        let oi = c.flip().index();
+        let opp_atk = pos.threats[oi];
+        let own_atk = pos.threats[ci];
+        let opp_pawn = pawn_threats[oi];
+        for piece in Piece::ALL {
+            let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
+            let mut bb = cp_bb;
+            while bb != 0 {
+                let sq = Square(bb.trailing_zeros() as u8);
+                out.push(half_k_ps_feature(persp, kb, mirror, c, piece, sq) as u16);
+                bb &= bb - 1;
+            }
+            let opp_hit = cp_bb & opp_atk;
+            let masks = [
+                (false, false, opp_hit & !own_atk & !opp_pawn),
+                (false, true, opp_hit & !own_atk & opp_pawn),
+                (true, false, opp_hit & own_atk & !opp_pawn),
+                (true, true, opp_hit & own_atk & opp_pawn),
+            ];
+            for (defended, by_pawn, mut m) in masks {
+                while m != 0 {
+                    let sq = Square(m.trailing_zeros() as u8);
+                    out.push(threat_feature_v5(
+                        threat_base,
+                        persp,
+                        mirror,
+                        c,
+                        piece,
+                        sq,
+                        defended,
+                        by_pawn,
+                    ) as u16);
+                    m &= m - 1;
+                }
+            }
+        }
+    }
+}
+
 /// Per-(perspective, king_bucket, mirror) cached L1 accumulator ("Finny Table") that
 /// converts full board refreshes into incremental bitboard-diff updates.
 #[repr(C, align(64))]
