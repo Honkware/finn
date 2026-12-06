@@ -3075,11 +3075,11 @@ unsafe fn eval_deep_v5_avx512vnni(
         while g + 16 <= n_chunks {
             let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
             let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
-            while (nz_mask & (nz_mask - 1)) != 0 {
+            while (nz_mask & nz_mask.wrapping_sub(1)) != 0 {
                 let b0 = nz_mask.trailing_zeros() as usize;
-                nz_mask &= nz_mask - 1;
+                nz_mask &= nz_mask.wrapping_sub(1);
                 let b1 = nz_mask.trailing_zeros() as usize;
-                nz_mask &= nz_mask - 1;
+                nz_mask &= nz_mask.wrapping_sub(1);
                 let c0 = g + b0;
                 let c1 = g + b1;
                 let u0 = _mm512_set1_epi32(chunk_ptr.add(c0).read() as i32);
