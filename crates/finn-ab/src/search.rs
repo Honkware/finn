@@ -2150,7 +2150,12 @@ impl TacticalSearcher {
             } else {
                 self.evaluate_ply(pos, ply)
             };
-            stand_pat = raw_stand_pat;
+            let scaled_sp =
+                (raw_stand_pat * (200 - (pos.halfmove as i32).min(100))) / 200;
+            let qs_pawn_c = (self.pawn_corr[pos.side.index()]
+                [(pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1)] as i32)
+                / 256;
+            stand_pat = (scaled_sp + qs_pawn_c).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             if let Some(entry) = tt_hit {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
