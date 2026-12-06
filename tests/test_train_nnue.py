@@ -460,3 +460,62 @@ def test_nnue_power_loss_and_packed_npz_convergence(tmp_path: Path) -> None:
     assert losses[-1] < losses[0]
     assert model.l1_size == 128
 
+
+def test_oracle_effective_ft_forward_and_grad_parity() -> None:
+    import copy
+    import torch
+    from train.train_nnue import DeepThreatNnue, NUM_FEATURES_V5
+
+    torch.manual_seed(17)
+    ref_model = DeepThreatNnue(l1_size=64, use_factorizer=True)
+    opt_model = copy.deepcopy(ref_model)
+
+    gen = torch.Generator(device="cpu").manual_seed(29)
+    bsz = 12
+    stm = torch.cat(
+        (
+            torch.randint(0, ref_model.ps_limit, (bsz, 10), generator=gen, dtype=torch.int32),
+            torch.randint(ref_model.ps_limit, NUM_FEATURES_V5, (bsz, 6), generator=gen, dtype=torch.int32),
+            torch.full((bsz, 4), NUM_FEATURES_V5, dtype=torch.int32),
+        ),
+        dim=1,
+    )
+    ntm = torch.cat(
+        (
+            torch.randint(0, ref_model.ps_limit, (bsz, 10), generator=gen, dtype=torch.int32),
+            torch.randint(ref_model.ps_limit, NUM_FEATURES_V5, (bsz, 6), generator=gen, dtype=torch.int32),
+            torch.full((bsz, 4), NUM_FEATURES_V5, dtype=torch.int32),
+        ),
+        dim=1,
+    )
+    buckets = torch.randint(0, 8, (bsz,), generator=gen, dtype=torch.long)
+
+    ref_stm = ref_model._accumulate_padded(stm)
+    ref_ntm = ref_model._accumulate_padded(ntm)
+    ref_out = ref_model._forward_acc(ref_stm, ref_ntm, buckets, return_ft_out=False)
+    assert isinstance(ref_out, torch.Tensor)
+    opt_out = opt_model.forward_padded(stm, ntm, buckets)
+
+    assert float((ref_out - opt_out).abs().max().item()) < 1e-5
+
+    w_grad = torch.randn_like(ref_out)
+    (ref_out * w_grad).sum().backward()
+    (opt_out * w_grad).sum().backward()
+
+    for (name_r, pr), (name_o, po) in zip(
+        ref_model.named_parameters(), opt_model.named_parameters(), strict=True
+    ):
+        assert name_r == name_o
+        assert pr.grad is not None and po.grad is not None
+        diff = float((pr.grad - po.grad).abs().max().item())
+        assert diff < 1e-5, f"grad mismatch on {name_r}: {diff}"
+
+    # Verify ragged stm/ntm column widths (e.g. evaluate_fen_cp) also match.
+    ntm_ragged = ntm[:, :-3].contiguous()
+    with torch.no_grad():
+        r_s, r_n = ref_model._accumulate_padded(stm), ref_model._accumulate_padded(ntm_ragged)
+        o_s, o_n = opt_model._accumulate_pair_padded(stm, ntm_ragged)
+    assert float((r_s - o_s).abs().max().item()) < 1e-5
+    assert float((r_n - o_n).abs().max().item()) < 1e-5
+
+

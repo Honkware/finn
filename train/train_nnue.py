@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 # Exact layout and quantization constants matching crates/finn-ab/src/nnue.rs.
@@ -768,6 +769,39 @@ class DeepThreatNnue(nn.Module):
             )
         return acc
 
+    def _effective_ft_table(self) -> Tensor:
+        if not self.use_factorizer:
+            return self.ft.weight
+        ps_limit = self.ps_limit
+        l1 = self.l1_size
+        ps_part = (
+            self.ft.weight[:ps_limit].view(KING_ZONES_V5, 4, HALF_PS_FEATURES, l1)
+            + self.ft_virtual_ps.weight[:HALF_PS_FEATURES].view(1, 1, HALF_PS_FEATURES, l1)
+            + self.ft_virtual_kz.weight[: KING_ZONES_V5 * HALF_PS_FEATURES].view(
+                KING_ZONES_V5, 1, HALF_PS_FEATURES, l1
+            )
+        ).reshape(ps_limit, l1)
+        th_part = (
+            self.ft.weight[ps_limit:NUM_FEATURES_V5].view(THREAT_TYPES_V5, 64, l1)
+            + self.ft_virtual_threat.weight[:THREAT_TYPES_V5].view(THREAT_TYPES_V5, 1, l1)
+        ).reshape(NUM_FEATURES_V5 - ps_limit, l1)
+        return torch.cat(
+            (ps_part, th_part, self.ft.weight[NUM_FEATURES_V5 : NUM_FEATURES_V5 + 1]), dim=0
+        )
+
+    def _accumulate_pair_padded(self, stm_pad: Tensor, ntm_pad: Tensor) -> tuple[Tensor, Tensor]:
+        eff = self._effective_ft_table()
+        if stm_pad.shape[1] == ntm_pad.shape[1]:
+            both = torch.cat((stm_pad, ntm_pad), dim=0)
+            acc_both = (
+                F.embedding_bag(both, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
+            )
+            acc_stm, acc_ntm = acc_both.chunk(2, dim=0)
+            return acc_stm, acc_ntm
+        acc_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
+        acc_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
+        return acc_stm, acc_ntm
+
     def _accumulate_csr(self, idx: Tensor, offsets: Tensor) -> Tensor:
         acc = self.ft(idx, offsets) + self.ft_bias
         if self.use_factorizer:
@@ -921,8 +955,7 @@ class DeepThreatNnue(nn.Module):
         *,
         use_bf16: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        acc_stm = self._accumulate_padded(stm_pad)
-        acc_ntm = self._accumulate_padded(ntm_pad)
+        acc_stm, acc_ntm = self._accumulate_pair_padded(stm_pad, ntm_pad)
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
@@ -938,8 +971,7 @@ class DeepThreatNnue(nn.Module):
         *,
         use_bf16: bool = False,
     ) -> Tensor:
-        acc_stm = self._accumulate_padded(stm_pad)
-        acc_ntm = self._accumulate_padded(ntm_pad)
+        acc_stm, acc_ntm = self._accumulate_pair_padded(stm_pad, ntm_pad)
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
@@ -2394,7 +2426,28 @@ def train_nnue_npy_dir(
 
         batch_sz = min(config.batch_size, n_train)
         steps_per_epoch = max(1, (n_train + batch_sz - 1) // batch_sz)
+
+        t_wdl_train: Tensor | None = None
+        if teacher is not None and config.lwf_alpha > 0.0:
+            t_wdl_train = torch.empty(n_train, dtype=torch.float16, device=dst_dev)
+            teacher_chunk = max(batch_sz, 65536)
+            with torch.no_grad():
+                for t0 in range(0, n_train, teacher_chunk):
+                    t1 = min(n_train, t0 + teacher_chunk)
+                    ts = stm_train[t0:t1].to(device, dtype=torch.int32, non_blocking=not resident_gpu)
+                    tn = ntm_train[t0:t1].to(device, dtype=torch.int32, non_blocking=not resident_gpu)
+                    tb_b = (
+                        bkt_train[t0:t1].to(device, dtype=torch.long, non_blocking=not resident_gpu)
+                        if bkt_train is not None
+                        else None
+                    )
+                    t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
+                    t_wdl_train[t0:t1] = torch.sigmoid(t_cp / config.wdl_scale).to(
+                        dst_dev, dtype=torch.float16
+                    )
+            teacher = None
     else:
+        t_wdl_train = None
         s0_sh, s0_n = valid_shards[0]
         n_val = min(n_val_cap, int(s0_n * max(val_frac, 0.02))) if val_frac > 0.0 and s0_n >= 200 else 0
         s0_perm = rng.permutation(s0_n)
@@ -2460,6 +2513,7 @@ def train_nnue_npy_dir(
         is_last_chunk: bool,
         pair_fires: Tensor | None,
         surprise_energy: Tensor | None,
+        t_wdl_src: Tensor | None = None,
     ) -> tuple[float, int, int]:
         nonlocal global_step, last_ema_step
         n_ch = int(c_src.shape[0])
@@ -2481,6 +2535,7 @@ def train_nnue_npy_dir(
                 wb_raw = w_src[sel]
                 fb = f_src[sel]
                 bb = b_src[sel].long() if b_src is not None else None
+                t_wdl_cached = t_wdl_src[sel].float() if t_wdl_src is not None else None
             else:
                 sb = s_src[sel].to(device, dtype=torch.int32, non_blocking=True)
                 nb = n_src[sel].to(device, dtype=torch.int32, non_blocking=True)
@@ -2489,6 +2544,11 @@ def train_nnue_npy_dir(
                 wb_raw = w_src[sel].to(device, non_blocking=True)
                 fb = f_src[sel].to(device, non_blocking=True)
                 bb = b_src[sel].to(device, dtype=torch.long, non_blocking=True) if b_src is not None else None
+                t_wdl_cached = (
+                    t_wdl_src[sel].to(device, dtype=torch.float32, non_blocking=True)
+                    if t_wdl_src is not None
+                    else None
+                )
 
             blend = _wdl_blend_at_step(global_step, total_steps, config)
             tb = _compute_gpu_blended_wdl(cb, rb, blend, config.wdl_scale)
@@ -2511,10 +2571,14 @@ def train_nnue_npy_dir(
             )
             if config.group_l1 > 0.0 and ft_out is not None:
                 loss = loss + avx512_group_l1_penalty(ft_out, config.group_l1)
-            if teacher is not None and config.lwf_alpha > 0.0:
-                with torch.no_grad():
-                    t_cp = teacher.forward_padded(sb, nb, bb, use_bf16=use_bf16)
-                    t_wdl = torch.sigmoid(t_cp / config.wdl_scale)
+            if config.lwf_alpha > 0.0 and (t_wdl_cached is not None or teacher is not None):
+                if t_wdl_cached is not None:
+                    t_wdl = t_wdl_cached
+                else:
+                    assert teacher is not None
+                    with torch.no_grad():
+                        t_cp = teacher.forward_padded(sb, nb, bb, use_bf16=use_bf16)
+                        t_wdl = torch.sigmoid(t_cp / config.wdl_scale)
                 lwf_loss = wdl_sigmoid_mse(
                     eval_cp, t_wdl, wb, scale=config.wdl_scale, loss_power=2.0
                 )
@@ -2524,14 +2588,13 @@ def train_nnue_npy_dir(
                 with torch.no_grad():
                     act_s = ft_out[:, :half]
                     act_n = ft_out[:, half:]
-                    pair_fires.add_((act_s > 0.0).float().sum(dim=0))
-                    pair_fires.add_((act_n > 0.0).float().sum(dim=0))
+                    pair_fires.add_((act_s > 0.0).sum(dim=0, dtype=torch.float32))
+                    pair_fires.add_((act_n > 0.0).sum(dim=0, dtype=torch.float32))
                     surp_mask = ((fb & FLAG_SURPRISE) != 0).float()
-                    if float(surp_mask.sum().item()) > 0.0:
-                        err_abs = (torch.sigmoid(eval_cp.detach() / config.wdl_scale) - tb).abs()
-                        sw = (surp_mask * err_abs).unsqueeze(1)
-                        surprise_energy.add_((act_s * sw).sum(dim=0))
-                        surprise_energy.add_((act_n * sw).sum(dim=0))
+                    err_abs = (torch.sigmoid(eval_cp.detach() / config.wdl_scale) - tb).abs()
+                    sw_vec = (surp_mask * err_abs).to(dtype=act_s.dtype)
+                    surprise_energy.add_(torch.mv(act_s.t(), sw_vec))
+                    surprise_energy.add_(torch.mv(act_n.t(), sw_vec))
 
             loss.backward()
             optimizer.step()
@@ -2586,6 +2649,7 @@ def train_nnue_npy_dir(
                 True,
                 pair_fires,
                 surprise_energy,
+                t_wdl_train,
             )
             ep_loss_sum += ch_mean * float(ch_b)
             ep_batches += ch_b
