@@ -5,7 +5,7 @@ use std::path::Path;
 use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
 
 pub const L1_SIZE: usize = 512;
-pub const L1_MAX: usize = 2048;
+pub const L1_MAX: usize = 3072;
 pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
 pub const KING_BUCKETS: usize = 8;
 pub const THREAT_SQ_BUCKETS: usize = 8;
@@ -349,7 +349,7 @@ impl Default for FinnyEntry {
 }
 
 pub struct FinnyTable {
-    entries: [[[FinnyEntry; 2]; KING_BUCKETS_V5]; 2],
+    entries: Vec<[[FinnyEntry; 2]; KING_BUCKETS_V5]>,
 }
 
 impl Default for FinnyTable {
@@ -361,7 +361,7 @@ impl Default for FinnyTable {
 impl FinnyTable {
     pub fn new() -> Self {
         Self {
-            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS_V5]; 2],
+            entries: vec![[[FinnyEntry::default(); 2]; KING_BUCKETS_V5]; 2],
         }
     }
 
