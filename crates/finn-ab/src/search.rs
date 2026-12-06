@@ -1962,7 +1962,6 @@ impl TacticalSearcher {
 
             let mut move_idx = 0usize;
             while move_idx < len {
-                let mut stage3_score: Option<i32> = None;
                 let mv = match stage {
                     0 | 2 => {
                         let m = list.as_slice()[move_idx];
@@ -2007,7 +2006,6 @@ impl TacticalSearcher {
                     3 => {
                         pick_best_move(&mut list.as_mut_slice()[..len], &mut scores[..len], move_idx);
                         let candidate = list.as_slice()[move_idx];
-                        let sc = scores[move_idx];
                         move_idx += 1;
                         if candidate == excluded
                             || candidate == tried_tt
@@ -2015,7 +2013,6 @@ impl TacticalSearcher {
                         {
                             continue;
                         }
-                        stage3_score = Some(sc);
                         candidate
                     }
                     _ => {
@@ -2049,65 +2046,54 @@ impl TacticalSearcher {
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
 
             let hist_score = if !is_tactical {
-                if let Some(s3) = stage3_score
-                    && oracle_hit.is_none()
-                {
-                    let low_h = if ply < 4 {
-                        (self.low_ply_hist[ply][mv.from().index()][mv.to().index()] as i32) * 2
-                    } else {
-                        0
-                    };
-                    s3 - low_h
+                let main_h =
+                    self.threat_hist[side_i][mv.from().index()][mv.to().index()][f_thr][t_thr]
+                        as i32;
+                let cont_h = if prev_pc12 < 12 {
+                    self.cont_hist[cont_hist_idx(
+                        prev_pc12 as usize,
+                        prev_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
                 } else {
-                    let main_h =
-                        self.threat_hist[side_i][mv.from().index()][mv.to().index()][f_thr][t_thr]
-                            as i32;
-                    let cont_h = if prev_pc12 < 12 {
-                        self.cont_hist[cont_hist_idx(
-                            prev_pc12 as usize,
-                            prev_to,
-                            cur_p6,
-                            mv.to().index(),
-                        )] as i32
-                    } else {
-                        0
-                    };
-                    let cont_h2 = if prev2_pc12 < 12 {
-                        self.cont_hist2[cont_hist_idx(
-                            prev2_pc12 as usize,
-                            prev2_to,
-                            cur_p6,
-                            mv.to().index(),
-                        )] as i32
-                    } else {
-                        0
-                    };
-                    let cont_h4 = if prev4_pc12 < 12 {
-                        self.cont_hist4[cont_hist_idx(
-                            prev4_pc12 as usize,
-                            prev4_to,
-                            cur_p6,
-                            mv.to().index(),
-                        )] as i32
-                    } else {
-                        0
-                    };
-                    let cont_h6 = if prev6_pc12 < 12 {
-                        self.cont_hist6[cont_hist_idx(
-                            prev6_pc12 as usize,
-                            prev6_to,
-                            cur_p6,
-                            mv.to().index(),
-                        )] as i32
-                    } else {
-                        0
-                    };
-                    let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
-                    let pawn_h = self
-                        .shared_hist
-                        .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
-                    main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
-                }
+                    0
+                };
+                let cont_h2 = if prev2_pc12 < 12 {
+                    self.cont_hist2[cont_hist_idx(
+                        prev2_pc12 as usize,
+                        prev2_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
+                } else {
+                    0
+                };
+                let cont_h4 = if prev4_pc12 < 12 {
+                    self.cont_hist4[cont_hist_idx(
+                        prev4_pc12 as usize,
+                        prev4_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
+                } else {
+                    0
+                };
+                let cont_h6 = if prev6_pc12 < 12 {
+                    self.cont_hist6[cont_hist_idx(
+                        prev6_pc12 as usize,
+                        prev6_to,
+                        cur_p6,
+                        mv.to().index(),
+                    )] as i32
+                } else {
+                    0
+                };
+                let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+                let pawn_h = self
+                    .shared_hist
+                    .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
+                main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
             } else {
                 0
             };

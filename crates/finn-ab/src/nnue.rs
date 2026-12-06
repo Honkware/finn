@@ -161,33 +161,12 @@ pub struct DeepHeadV5 {
     pub fc0_weights: Box<[i8]>,
     pub fc0_biases: [[i32; L2_SIZE_V5]; OUTPUT_BUCKETS],
     pub fc1_weights: [[[i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS],
-    /// Load-time transposed FC1 weights `[bucket][chunk_4in (0..8)][out_half (0..2)][16_out * 4_in]`
-    /// enabling 16 zero-hsum `vpdpbusd` calls in AVX-512 VNNI.
-    pub fc1_weights_vnni: [[[[i8; 64]; 2]; 8]; OUTPUT_BUCKETS],
     pub fc1_biases: [[i32; L3_SIZE_V5]; OUTPUT_BUCKETS],
     pub fc2_weights: [[i8; L3_SIZE_V5]; OUTPUT_BUCKETS],
     pub fc2_biases: [i32; OUTPUT_BUCKETS],
 }
 
 impl DeepHeadV5 {
-    pub fn pack_fc1_vnni(
-        fc1_weights: &[[[i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS],
-    ) -> [[[[i8; 64]; 2]; 8]; OUTPUT_BUCKETS] {
-        let mut packed = [[[[0i8; 64]; 2]; 8]; OUTPUT_BUCKETS];
-        for b in 0..OUTPUT_BUCKETS {
-            for c in 0..8 {
-                for half in 0..2 {
-                    for m in 0..16 {
-                        let out_idx = half * 16 + m;
-                        for k in 0..4 {
-                            packed[b][c][half][m * 4 + k] = fc1_weights[b][out_idx][c * 4 + k];
-                        }
-                    }
-                }
-            }
-        }
-        packed
-    }
 
     #[inline]
     pub fn fc0_bucket(&self, bucket: usize, l1_size: usize) -> &[i8] {
@@ -3553,137 +3532,102 @@ unsafe fn eval_deep_v5_avx512vnni(
     bucket: usize,
 ) -> i32 {
     use std::arch::x86_64::{
-        _mm256_set1_epi16, _mm512_add_epi32, _mm512_castsi256_si512, _mm512_cvtepi16_epi8,
-        _mm512_cvtepi32_epi8, _mm512_dpbusd_epi32, _mm512_inserti64x4, _mm512_loadu_si512,
-        _mm512_max_epi16, _mm512_max_epi32, _mm512_min_epi16, _mm512_min_epi32,
-        _mm512_mulhrs_epi16, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512,
-        _mm512_slli_epi16, _mm512_srai_epi32, _mm512_store_si512, _mm512_storeu_si512,
-        _mm512_test_epi32_mask, _mm_storeu_si128,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi16,
+        _mm256_storeu_si256, _mm512_add_epi32, _mm512_broadcast_i64x4, _mm512_castsi512_si256,
+        _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
+        _mm512_max_epi16, _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
+        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
+        _mm512_test_epi32_mask, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32,
     };
 
-    #[repr(C, align(64))]
-    struct AlignedChunk16([u32; 16]);
+    #[inline(always)]
+    unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
+        unsafe {
+            let lo = _mm256_castsi256_si128(v);
+            let hi = _mm256_extracti128_si256::<1>(v);
+            let sum4 = _mm_add_epi32(lo, hi);
+            let sum2 = _mm_add_epi32(sum4, _mm_shuffle_epi32::<0x4E>(sum4));
+            let sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32::<0xB1>(sum2));
+            _mm_cvtsi128_si32(sum1)
+        }
+    }
 
     let l1 = stm.len();
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
     let half = l1 / 2;
+    let mut ft_out = AlignedActV5::uninit();
+    let ft_ptr = ft_out.as_mut_ptr();
     let mut acc0 = [0i32; L2_SIZE_V5];
 
-    // SAFETY: CPU feature detection verified AVX-512F, AVX-512BW, and AVX-512 VNNI.
+    // SAFETY: CPU feature detection verified AVX-512F, AVX-512BW, and AVX-512 VNNI; `0..l1` is initialized before read.
     unsafe {
         let zero = _mm512_setzero_si512();
         let qa_vec = _mm512_set1_epi16(QA as i16);
-        let fc0_b = head.fc0_bucket(bucket, l1).as_ptr();
 
-        let mut acc0_a = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
-        let mut acc0_b = zero;
-        let mut acc0_c = zero;
-        let mut acc0_d = zero;
-        let mut tmp_chunks = AlignedChunk16([0u32; 16]);
+        let stm_lo = stm.as_ptr();
+        let stm_hi = stm.as_ptr().add(half);
+        let ntm_lo = ntm.as_ptr();
+        let ntm_hi = ntm.as_ptr().add(half);
+        let out_stm = ft_ptr;
+        let out_ntm = ft_ptr.add(half);
 
-        // Process one 64-byte register block (16 u32 chunks) with 4-way VNNI accumulator ILP.
-        macro_rules! accum_block_16 {
-            ($v_chunks:expr, $base_chunk:expr) => {{
-                let mut nz_mask = _mm512_test_epi32_mask($v_chunks, $v_chunks);
-                if nz_mask != 0 {
-                    _mm512_store_si512(tmp_chunks.0.as_mut_ptr().cast(), $v_chunks);
-                    let g = $base_chunk;
-                    while nz_mask.count_ones() >= 4 {
-                        let b0 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let b1 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let b2 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let b3 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let u0 = _mm512_set1_epi32(tmp_chunks.0[b0] as i32);
-                        let u1 = _mm512_set1_epi32(tmp_chunks.0[b1] as i32);
-                        let u2 = _mm512_set1_epi32(tmp_chunks.0[b2] as i32);
-                        let u3 = _mm512_set1_epi32(tmp_chunks.0[b3] as i32);
-                        acc0_a = _mm512_dpbusd_epi32(
-                            acc0_a,
-                            u0,
-                            _mm512_loadu_si512(fc0_b.add((g + b0) * 64).cast()),
-                        );
-                        acc0_b = _mm512_dpbusd_epi32(
-                            acc0_b,
-                            u1,
-                            _mm512_loadu_si512(fc0_b.add((g + b1) * 64).cast()),
-                        );
-                        acc0_c = _mm512_dpbusd_epi32(
-                            acc0_c,
-                            u2,
-                            _mm512_loadu_si512(fc0_b.add((g + b2) * 64).cast()),
-                        );
-                        acc0_d = _mm512_dpbusd_epi32(
-                            acc0_d,
-                            u3,
-                            _mm512_loadu_si512(fc0_b.add((g + b3) * 64).cast()),
-                        );
-                    }
-                    while (nz_mask & nz_mask.wrapping_sub(1)) != 0 {
-                        let b0 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let b1 = nz_mask.trailing_zeros() as usize;
-                        nz_mask &= nz_mask.wrapping_sub(1);
-                        let u0 = _mm512_set1_epi32(tmp_chunks.0[b0] as i32);
-                        let u1 = _mm512_set1_epi32(tmp_chunks.0[b1] as i32);
-                        acc0_a = _mm512_dpbusd_epi32(
-                            acc0_a,
-                            u0,
-                            _mm512_loadu_si512(fc0_b.add((g + b0) * 64).cast()),
-                        );
-                        acc0_b = _mm512_dpbusd_epi32(
-                            acc0_b,
-                            u1,
-                            _mm512_loadu_si512(fc0_b.add((g + b1) * 64).cast()),
-                        );
-                    }
-                    if nz_mask != 0 {
-                        let b0 = nz_mask.trailing_zeros() as usize;
-                        let u0 = _mm512_set1_epi32(tmp_chunks.0[b0] as i32);
-                        acc0_a = _mm512_dpbusd_epi32(
-                            acc0_a,
-                            u0,
-                            _mm512_loadu_si512(fc0_b.add((g + b0) * 64).cast()),
-                        );
-                    }
-                }
-            }};
+        let mut i = 0usize;
+        while i < half {
+            let s_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
+            let s_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
+            let s_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(s_a), s_b);
+            _mm256_storeu_si256(out_stm.add(i).cast(), _mm512_cvtepi16_epi8(s_p));
+
+            let n_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
+            let n_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
+            let n_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(n_a), n_b);
+            _mm256_storeu_si256(out_ntm.add(i).cast(), _mm512_cvtepi16_epi8(n_p));
+
+            i += 32;
         }
 
-        // Single-pass register-resident pairwise SCReLU + sparse VNNI FC0 for STM then NTM.
-        for (side_idx, side) in [stm, ntm].iter().enumerate() {
-            let lo = side.as_ptr();
-            let hi = side.as_ptr().add(half);
-            let side_chunk_base = (side_idx * half) >> 2;
-            let mut i = 0usize;
-            while i + 64 <= half {
-                let a0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(lo.add(i).cast()), zero), qa_vec);
-                let b0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(hi.add(i).cast()), zero), qa_vec);
-                let p0 = _mm512_cvtepi16_epi8(_mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(a0), b0));
-
-                let a1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(lo.add(i + 32).cast()), zero), qa_vec);
-                let b1 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(hi.add(i + 32).cast()), zero), qa_vec);
-                let p1 = _mm512_cvtepi16_epi8(_mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(a1), b1));
-
-                let v_chunks = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0), p1);
-                accum_block_16!(v_chunks, side_chunk_base + (i >> 2));
-                i += 64;
+        let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
+        let mut acc0_vec_b = zero;
+        let fc0_b = head.fc0_bucket(bucket, l1);
+        let chunk_ptr = ft_ptr.cast::<u32>();
+        let n_chunks = l1 / 4;
+        let mut g = 0usize;
+        while g + 16 <= n_chunks {
+            let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
+            let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
+            while (nz_mask & nz_mask.wrapping_sub(1)) != 0 {
+                let b0 = nz_mask.trailing_zeros() as usize;
+                nz_mask &= nz_mask.wrapping_sub(1);
+                let b1 = nz_mask.trailing_zeros() as usize;
+                nz_mask &= nz_mask.wrapping_sub(1);
+                let c0 = g + b0;
+                let c1 = g + b1;
+                let u0 = _mm512_set1_epi32(chunk_ptr.add(c0).read() as i32);
+                let u1 = _mm512_set1_epi32(chunk_ptr.add(c1).read() as i32);
+                let w0 = fc0_b.as_ptr().add(c0 * 64);
+                let w1 = fc0_b.as_ptr().add(c1 * 64);
+                acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u0, _mm512_loadu_si512(w0.cast()));
+                acc0_vec_b = _mm512_dpbusd_epi32(acc0_vec_b, u1, _mm512_loadu_si512(w1.cast()));
             }
-            if i < half {
-                // Handles l1 == 64 (half == 32).
-                let a0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(lo.add(i).cast()), zero), qa_vec);
-                let b0 = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(hi.add(i).cast()), zero), qa_vec);
-                let p0 = _mm512_cvtepi16_epi8(_mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(a0), b0));
-                let v_chunks = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p0), std::arch::x86_64::_mm256_setzero_si256());
-                accum_block_16!(v_chunks, side_chunk_base + (i >> 2));
+            if nz_mask != 0 {
+                let c = g + nz_mask.trailing_zeros() as usize;
+                let u_vec = _mm512_set1_epi32(chunk_ptr.add(c).read() as i32);
+                let w_ptr = fc0_b.as_ptr().add(c * 64);
+                acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
             }
+            g += 16;
         }
-
-        let acc0_vec = _mm512_add_epi32(_mm512_add_epi32(acc0_a, acc0_b), _mm512_add_epi32(acc0_c, acc0_d));
+        for c in g..n_chunks {
+            let chunk = chunk_ptr.add(c).read();
+            if chunk == 0 {
+                continue;
+            }
+            let u_vec = _mm512_set1_epi32(chunk as i32);
+            let w_ptr = fc0_b.as_ptr().add(c * 64);
+            acc0_vec = _mm512_dpbusd_epi32(acc0_vec, u_vec, _mm512_loadu_si512(w_ptr.cast()));
+        }
+        acc0_vec = _mm512_add_epi32(acc0_vec, acc0_vec_b);
         _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_vec);
 
         let skip = acc0[15];
@@ -3693,28 +3637,21 @@ unsafe fn eval_deep_v5_avx512vnni(
             h1[j] = t as u8;
             h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
         }
-
-        // Zero-hsum FC1 via load-time transposed VNNI weights (16 vpdpbusd calls total).
-        let h1_chunks: [u32; 8] = core::mem::transmute(h1);
-        let mut fc1_lo = _mm512_loadu_si512(head.fc1_biases[bucket].as_ptr().cast());
-        let mut fc1_hi = _mm512_loadu_si512(head.fc1_biases[bucket].as_ptr().add(16).cast());
-        let fc1_vnni = &head.fc1_weights_vnni[bucket];
-        for c in 0..8 {
-            let chunk = h1_chunks[c];
-            if chunk != 0 {
-                let u = _mm512_set1_epi32(chunk as i32);
-                fc1_lo = _mm512_dpbusd_epi32(fc1_lo, u, _mm512_loadu_si512(fc1_vnni[c][0].as_ptr().cast()));
-                fc1_hi = _mm512_dpbusd_epi32(fc1_hi, u, _mm512_loadu_si512(fc1_vnni[c][1].as_ptr().cast()));
-            }
-        }
-        let r32 = _mm512_set1_epi32(32);
-        let max127 = _mm512_set1_epi32(Q_ACT_V5);
-        let q_lo = _mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32::<6>(_mm512_add_epi32(fc1_lo, r32)), zero), max127);
-        let q_hi = _mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32::<6>(_mm512_add_epi32(fc1_hi, r32)), zero), max127);
+        let h1_256 = _mm256_loadu_si256(h1.as_ptr().cast());
+        let h1_512 = _mm512_broadcast_i64x4(h1_256);
+        let fc1_ptr = head.fc1_weights[bucket].as_ptr().cast::<i8>();
         let mut h2 = [0u8; L3_SIZE_V5];
-        _mm_storeu_si128(h2.as_mut_ptr().cast(), _mm512_cvtepi32_epi8(q_lo));
-        _mm_storeu_si128(h2.as_mut_ptr().add(16).cast(), _mm512_cvtepi32_epi8(q_hi));
-
+        let mut m = 0usize;
+        while m < L3_SIZE_V5 {
+            let w_pair = _mm512_loadu_si512(fc1_ptr.add(m * 32).cast());
+            let dp = _mm512_dpbusd_epi32(zero, h1_512, w_pair);
+            let acc_lo = head.fc1_biases[bucket][m] + hsum_epi32_256(_mm512_castsi512_si256(dp));
+            let acc_hi = head.fc1_biases[bucket][m + 1]
+                + hsum_epi32_256(_mm512_extracti64x4_epi64::<1>(dp));
+            h2[m] = ((acc_lo + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            h2[m + 1] = ((acc_hi + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            m += 2;
+        }
         let ones16_256 = _mm256_set1_epi16(1);
         let fc2 = head.fc2_biases[bucket]
             + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16_256);
@@ -4050,7 +3987,6 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
             deep_head: Some(Box::new(DeepHeadV5 {
                 fc0_weights,
                 fc0_biases,
-                fc1_weights_vnni: DeepHeadV5::pack_fc1_vnni(&fc1_weights),
                 fc1_weights,
                 fc1_biases,
                 fc2_weights,
@@ -4467,7 +4403,6 @@ mod v3_tests {
         let head = Box::new(DeepHeadV5 {
             fc0_weights,
             fc0_biases,
-            fc1_weights_vnni: DeepHeadV5::pack_fc1_vnni(&fc1_weights),
             fc1_weights,
             fc1_biases,
             fc2_weights,
@@ -4679,7 +4614,6 @@ mod v3_tests {
         let head = Box::new(DeepHeadV5 {
             fc0_weights,
             fc0_biases,
-            fc1_weights_vnni: DeepHeadV5::pack_fc1_vnni(&fc1_weights),
             fc1_weights,
             fc1_biases,
             fc2_weights,
