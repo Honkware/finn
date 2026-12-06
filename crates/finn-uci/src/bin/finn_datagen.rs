@@ -21,7 +21,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,26 @@ const FLAG_REANALYZE: u8 = 4;
 
 const NPY_MAX_FEATS: usize = 64;
 const V5_PAD_IDX: i16 = 12_288; // NUM_FEATURES_V5 (12 * 768 + 3072)
+const WORKER_FLUSH_RECORDS: usize = 4_096;
+
+#[cfg(target_os = "linux")]
+fn pin_thread_to_cpu(cpu_idx: usize) {
+    #[repr(C)]
+    struct CpuSet {
+        bits: [u64; 16], // 1024 CPUs max
+    }
+    unsafe extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
+    }
+    let idx = cpu_idx % 1024;
+    let mut set = CpuSet { bits: [0u64; 16] };
+    set.bits[idx / 64] = 1u64 << (idx % 64);
+    // SAFETY: `pid = 0` pins the calling thread; `CpuSet` matches glibc `cpu_set_t` (128 bytes).
+    let _ = unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &set) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_thread_to_cpu(_cpu_idx: usize) {}
 
 #[derive(Clone, Debug)]
 struct Config {
@@ -61,10 +82,13 @@ struct Config {
     soft_deep_nodes: u64,
     full_prob_pct: u32,
     surprise_cp: i32,
+    save_fast: bool,
+    policy_prob_pct: u32,
+    pin_threads: bool,
     random_plies: usize,
     dfrc_pct: u32,
     max_open_cp: i32,
-    hash_mb_per_thread: usize,
+    hash_kb_per_thread: usize,
     shard_size: usize,
     seed: u64,
 }
@@ -83,15 +107,18 @@ impl Default for Config {
             threads: thread::available_parallelism().map_or(8, |n| n.get().clamp(1, 64)),
             target_positions: 1_000_000,
             fast_nodes: 2_400,
-            soft_fast_nodes: 1_000,
-            deep_nodes: 14_000,
-            soft_deep_nodes: 5_500,
-            full_prob_pct: 25,
-            surprise_cp: 85,
+            soft_fast_nodes: 1_200,
+            deep_nodes: 12_000,
+            soft_deep_nodes: 4_500,
+            full_prob_pct: 12,
+            surprise_cp: 160,
+            save_fast: true,
+            policy_prob_pct: 100,
+            pin_threads: true,
             random_plies: 8,
             dfrc_pct: 40,
             max_open_cp: 240,
-            hash_mb_per_thread: 2,
+            hash_kb_per_thread: 256,
             shard_size: 524_288,
             seed: 20_261_206,
         }
@@ -151,6 +178,12 @@ struct NpyRecord {
     bucket: u8,
 }
 
+struct IoPacket {
+    fnsp: Vec<u8>,
+    npy: Vec<NpyRecord>,
+    policy: String,
+}
+
 struct NpyShardWriter {
     dir: PathBuf,
     shard_size: usize,
@@ -166,7 +199,7 @@ impl NpyShardWriter {
             dir,
             shard_size: shard_size.max(1024),
             shard_idx: 0,
-            ring: Vec::with_capacity(shard_size.max(1024) + 512),
+            ring: Vec::with_capacity(shard_size.max(1024) + WORKER_FLUSH_RECORDS),
             rng: Rng::new(seed ^ 0xA5A5_5A5A_1357_2468),
         })
     }
@@ -188,53 +221,54 @@ impl NpyShardWriter {
     }
 
     fn flush_chunk(&mut self, count: usize) -> Result<(), String> {
-        let mut chunk: Vec<NpyRecord> = self.ring.drain(..count).collect();
-        // Online Fisher-Yates shuffle decorrelates positions across games on disk.
-        for i in (1..chunk.len()).rev() {
+        // Index-permutation Fisher-Yates avoids swapping 263-byte structs across 138 MiB of DRAM.
+        let mut perm: Vec<usize> = (0..count).collect();
+        for i in (1..count).rev() {
             let j = self.rng.gen_range(i + 1);
-            chunk.swap(i, j);
+            perm.swap(i, j);
         }
-        let n = chunk.len();
+        let slice = &self.ring[..count];
         let prefix = format!("shard_{:05}", self.shard_idx);
         self.shard_idx += 1;
 
         write_npy_2d_i16(
             &self.dir.join(format!("{prefix}_stm_idx.npy")),
-            n,
+            count,
             NPY_MAX_FEATS,
-            chunk.iter().map(|r| &r.stm_idx),
+            perm.iter().map(|&idx| &slice[idx].stm_idx),
         )?;
         write_npy_2d_i16(
             &self.dir.join(format!("{prefix}_ntm_idx.npy")),
-            n,
+            count,
             NPY_MAX_FEATS,
-            chunk.iter().map(|r| &r.ntm_idx),
+            perm.iter().map(|&idx| &slice[idx].ntm_idx),
         )?;
         write_npy_1d_i16(
             &self.dir.join(format!("{prefix}_cp.npy")),
-            n,
-            chunk.iter().map(|r| r.cp),
+            count,
+            perm.iter().map(|&idx| slice[idx].cp),
         )?;
         write_npy_1d_i8(
             &self.dir.join(format!("{prefix}_res.npy")),
-            n,
-            chunk.iter().map(|r| r.res),
+            count,
+            perm.iter().map(|&idx| slice[idx].res),
         )?;
         write_npy_1d_u16(
             &self.dir.join(format!("{prefix}_weight.npy")),
-            n,
-            chunk.iter().map(|r| r.weight_q),
+            count,
+            perm.iter().map(|&idx| slice[idx].weight_q),
         )?;
         write_npy_1d_u8(
             &self.dir.join(format!("{prefix}_flags.npy")),
-            n,
-            chunk.iter().map(|r| r.flags),
+            count,
+            perm.iter().map(|&idx| slice[idx].flags),
         )?;
         write_npy_1d_u8(
             &self.dir.join(format!("{prefix}_bucket.npy")),
-            n,
-            chunk.iter().map(|r| r.bucket),
+            count,
+            perm.iter().map(|&idx| slice[idx].bucket),
         )?;
+        self.ring.drain(..count);
         Ok(())
     }
 }
@@ -242,7 +276,6 @@ impl NpyShardWriter {
 /// Writes a standard NumPy v1.0 header aligned to 64 bytes.
 fn write_npy_header(w: &mut impl Write, descr: &str, shape: &str) -> Result<(), String> {
     let mut dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
-    // Total header size = 10 bytes (magic 6 + ver 2 + len 2) + dict.len() + 1 ('\n').
     let total_unaligned = 10 + dict.len() + 1;
     let pad = (64 - (total_unaligned % 64)) % 64;
     for _ in 0..pad {
@@ -266,16 +299,29 @@ fn write_npy_2d_i16<'a>(
     iter: impl Iterator<Item = &'a [i16; NPY_MAX_FEATS]>,
 ) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let mut w = BufWriter::with_capacity(4 << 20, f);
     write_npy_header(&mut w, "<i2", &format!("({rows}, {cols})"))?;
-    let mut row_bytes = [0u8; NPY_MAX_FEATS * 2];
-    for row in iter {
-        for (i, &v) in row.iter().enumerate() {
-            let b = v.to_le_bytes();
-            row_bytes[i * 2] = b[0];
-            row_bytes[i * 2 + 1] = b[1];
+    #[cfg(target_endian = "little")]
+    {
+        for row in iter {
+            // SAFETY: `[i16; NPY_MAX_FEATS]` is initialized contiguous little-endian bytes of exact length `NPY_MAX_FEATS * 2`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), NPY_MAX_FEATS * 2)
+            };
+            w.write_all(bytes).map_err(|e| e.to_string())?;
         }
-        w.write_all(&row_bytes).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut row_bytes = [0u8; NPY_MAX_FEATS * 2];
+        for row in iter {
+            for (i, &v) in row.iter().enumerate() {
+                let b = v.to_le_bytes();
+                row_bytes[i * 2] = b[0];
+                row_bytes[i * 2 + 1] = b[1];
+            }
+            w.write_all(&row_bytes).map_err(|e| e.to_string())?;
+        }
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -286,10 +332,22 @@ fn write_npy_1d_i16(
     iter: impl Iterator<Item = i16>,
 ) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::with_capacity(1 << 18, f);
+    let mut w = BufWriter::with_capacity(1 << 20, f);
     write_npy_header(&mut w, "<i2", &format!("({len},)"))?;
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
     for v in iter {
-        w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        let b = v.to_le_bytes();
+        buf[pos] = b[0];
+        buf[pos + 1] = b[1];
+        pos += 2;
+        if pos == buf.len() {
+            w.write_all(&buf).map_err(|e| e.to_string())?;
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        w.write_all(&buf[..pos]).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -300,10 +358,22 @@ fn write_npy_1d_u16(
     iter: impl Iterator<Item = u16>,
 ) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::with_capacity(1 << 18, f);
+    let mut w = BufWriter::with_capacity(1 << 20, f);
     write_npy_header(&mut w, "<u2", &format!("({len},)"))?;
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
     for v in iter {
-        w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        let b = v.to_le_bytes();
+        buf[pos] = b[0];
+        buf[pos + 1] = b[1];
+        pos += 2;
+        if pos == buf.len() {
+            w.write_all(&buf).map_err(|e| e.to_string())?;
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        w.write_all(&buf[..pos]).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -314,10 +384,20 @@ fn write_npy_1d_i8(
     iter: impl Iterator<Item = i8>,
 ) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::with_capacity(1 << 18, f);
+    let mut w = BufWriter::with_capacity(1 << 19, f);
     write_npy_header(&mut w, "|i1", &format!("({len},)"))?;
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
     for v in iter {
-        w.write_all(&[v as u8]).map_err(|e| e.to_string())?;
+        buf[pos] = v as u8;
+        pos += 1;
+        if pos == buf.len() {
+            w.write_all(&buf).map_err(|e| e.to_string())?;
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        w.write_all(&buf[..pos]).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
 }
@@ -328,12 +408,86 @@ fn write_npy_1d_u8(
     iter: impl Iterator<Item = u8>,
 ) -> Result<(), String> {
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::with_capacity(1 << 18, f);
+    let mut w = BufWriter::with_capacity(1 << 19, f);
     write_npy_header(&mut w, "|u1", &format!("({len},)"))?;
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
     for v in iter {
-        w.write_all(&[v]).map_err(|e| e.to_string())?;
+        buf[pos] = v;
+        pos += 1;
+        if pos == buf.len() {
+            w.write_all(&buf).map_err(|e| e.to_string())?;
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        w.write_all(&buf[..pos]).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
+}
+
+fn spawn_io_writer(
+    cfg: &Config,
+) -> Result<(SyncSender<IoPacket>, thread::JoinHandle<Result<usize, String>>), String> {
+    let mut fnsp_writer = match &cfg.out_path {
+        Some(p) => {
+            let mut out_file = File::create(p).map_err(|e| format!("create out: {e}"))?;
+            out_file
+                .write_all(MAGIC_FNSP)
+                .map_err(|e| format!("write header: {e}"))?;
+            Some(BufWriter::with_capacity(4 << 20, out_file))
+        }
+        None => None,
+    };
+    let mut npy_writer = match &cfg.npy_dir {
+        Some(dir) => Some(NpyShardWriter::new(dir.clone(), cfg.shard_size, cfg.seed)?),
+        None => None,
+    };
+    let mut policy_writer = match &cfg.policy_out {
+        Some(p) => {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(p)
+                .map_err(|e| format!("create policy out: {e}"))?;
+            Some(BufWriter::with_capacity(2 << 20, f))
+        }
+        None => None,
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<IoPacket>(64);
+    let handle = thread::spawn(move || -> Result<usize, String> {
+        while let Ok(pkt) = rx.recv() {
+            if let Some(ref mut w) = fnsp_writer
+                && !pkt.fnsp.is_empty()
+            {
+                w.write_all(&pkt.fnsp).map_err(|e| e.to_string())?;
+            }
+            if let Some(ref mut nw) = npy_writer
+                && !pkt.npy.is_empty()
+            {
+                nw.push_batch(&pkt.npy)?;
+            }
+            if let Some(ref mut pw) = policy_writer
+                && !pkt.policy.is_empty()
+            {
+                pw.write_all(pkt.policy.as_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(ref mut w) = fnsp_writer {
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        let mut npy_shards = 0usize;
+        if let Some(ref mut nw) = npy_writer {
+            npy_shards = nw.finish()?;
+        }
+        if let Some(ref mut pw) = policy_writer {
+            pw.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(npy_shards)
+    });
+    Ok((tx, handle))
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -387,7 +541,7 @@ fn parse_args() -> Result<Config, String> {
                 i += 2;
             }
             "--threads" => {
-                cfg.threads = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(1, 64);
+                cfg.threads = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(1, 128);
                 i += 2;
             }
             "--positions" => {
@@ -418,6 +572,22 @@ fn parse_args() -> Result<Config, String> {
                 cfg.surprise_cp = next(i)?.parse::<i32>().map_err(|e| e.to_string())?.max(0);
                 i += 2;
             }
+            "--save-fast" => {
+                cfg.save_fast = true;
+                i += 1;
+            }
+            "--no-save-fast" => {
+                cfg.save_fast = false;
+                i += 1;
+            }
+            "--policy-prob-pct" => {
+                cfg.policy_prob_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
+                i += 2;
+            }
+            "--no-pin" => {
+                cfg.pin_threads = false;
+                i += 1;
+            }
             "--random-plies" => {
                 cfg.random_plies = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.min(20);
                 i += 2;
@@ -430,8 +600,16 @@ fn parse_args() -> Result<Config, String> {
                 cfg.max_open_cp = next(i)?.parse::<i32>().map_err(|e| e.to_string())?.max(50);
                 i += 2;
             }
+            "--hash-kb" => {
+                cfg.hash_kb_per_thread = next(i)?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(64, 524_288);
+                i += 2;
+            }
             "--hash-mb" => {
-                cfg.hash_mb_per_thread = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(2, 512);
+                let mb = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(1, 512);
+                cfg.hash_kb_per_thread = mb * 1024;
                 i += 2;
             }
             "--shard-size" => {
@@ -448,9 +626,10 @@ fn parse_args() -> Result<Config, String> {
                      [--reanalyze-fens <prior_policy.jsonl>] \
                      [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] \
                      [--weights <path.finn>] [--syzygy <dir>] [--threads N] [--positions N] \
-                     [--fast-nodes 2400] [--soft-fast-nodes 1000] [--deep-nodes 14000] [--soft-deep-nodes 5500] \
-                     [--full-prob-pct 25] [--surprise-cp 85] [--random-plies 8] [--dfrc-pct 40] \
-                     [--max-open-cp 240] [--hash-mb 2] [--shard-size 524288] [--seed N]"
+                     [--fast-nodes 2400] [--soft-fast-nodes 1200] [--deep-nodes 12000] [--soft-deep-nodes 4500] \
+                     [--full-prob-pct 12] [--surprise-cp 160] [--save-fast|--no-save-fast] [--policy-prob-pct 100] \
+                     [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
+                     [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
                 std::process::exit(0);
             }
@@ -730,28 +909,31 @@ fn start_oracle_feeder(
 }
 
 /// 2-stage clean-room opening generator (40% castling-disabled DFRC + 60% startpos):
-/// Stage 1 rejects blatant blunders in ~10us via 64-node QS before Stage 2 shallow AB check.
+/// Stage 1 accepts cleanly balanced positions in ~10us via 64-node QS and rejects blatant
+/// blunders immediately; Stage 2 shallow AB runs only on borderline openings.
 fn generate_opening(
     searcher: &mut TacticalSearcher,
     rng: &mut Rng,
     random_plies: usize,
     dfrc_pct: u32,
     max_open_cp: i32,
+    moves: &mut MoveList,
+    hashes: &mut Vec<u64>,
     stop: &AtomicBool,
-) -> Option<(Position, Vec<u64>)> {
-    let mut moves = MoveList::new();
+) -> Option<Position> {
+    let fast_accept_cp = max_open_cp.saturating_sub(80);
     for _attempt in 0..48 {
         let mut pos = if (rng.next_u64() % 100) < u64::from(dfrc_pct) {
             random_dfrc_position(rng)
         } else {
             Position::startpos()
         };
-        let mut hashes = Vec::with_capacity(random_plies + 16);
+        hashes.clear();
         hashes.push(pos.hash);
         let mut ok = true;
         for _ in 0..random_plies {
             moves.clear();
-            pos.generate_legal_moves(&mut moves);
+            pos.generate_legal_moves(moves);
             if moves.is_empty() {
                 ok = false;
                 break;
@@ -764,19 +946,20 @@ fn generate_opening(
             continue;
         }
         moves.clear();
-        pos.generate_legal_moves(&mut moves);
+        pos.generate_legal_moves(moves);
         if moves.is_empty() {
             continue;
         }
-        // Stage 1: ultra-fast 64-node QS pre-filter rejects hopeless blunders 5x faster.
         let qs = searcher.quiescence_filter(&pos, 64);
         if qs.qs_cp.abs() > max_open_cp + 160 {
             continue;
         }
-        // Stage 2: shallow AB confirmation with soft-node stopping.
-        let probe = searcher.probe_tactical_with_history(&pos, &hashes, 6, 400, 1_000, stop);
+        if !qs.tactical_spike && qs.qs_cp.abs() <= fast_accept_cp {
+            return Some(pos);
+        }
+        let probe = searcher.probe_tactical_with_history(&pos, hashes, 6, 350, 900, stop);
         if !probe.is_mate && probe.score_cp.abs() <= max_open_cp {
-            return Some((pos, hashes));
+            return Some(pos);
         }
     }
     None
@@ -818,9 +1001,7 @@ fn run_reanalyze_mode(
     tb: &Arc<SyzygyTablebase>,
     oracle: &Option<Arc<InteriorOracle>>,
     stop: &Arc<AtomicBool>,
-    fnsp_writer: &Option<Arc<Mutex<BufWriter<File>>>>,
-    npy_writer: &Option<Arc<Mutex<NpyShardWriter>>>,
-    policy_writer: &Option<Arc<Mutex<BufWriter<File>>>>,
+    io_tx: &SyncSender<IoPacket>,
 ) -> Result<(), String> {
     let f = File::open(fens_path)
         .map_err(|e| format!("open reanalyze fens {}: {e}", fens_path.display()))?;
@@ -844,11 +1025,15 @@ fn run_reanalyze_mode(
     let saved_positions = Arc::new(AtomicU64::new(0));
     let total_nodes = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
+    let emit_fnsp = cfg.out_path.is_some();
+    let emit_npy = cfg.npy_dir.is_some();
+    let emit_policy = cfg.policy_out.is_some();
 
     eprintln!(
-        "finn-datagen [REANALYZE]: threads={} items={} soft_deep={} deep={} oracle={}",
+        "finn-datagen [REANALYZE]: threads={} items={} hash_kb={} soft_deep={} deep={} oracle={}",
         cfg.threads,
         total_items,
+        cfg.hash_kb_per_thread,
         cfg.soft_deep_nodes,
         cfg.deep_nodes,
         oracle.is_some(),
@@ -864,14 +1049,15 @@ fn run_reanalyze_mode(
         let tb = Arc::clone(tb);
         let oracle = oracle.clone();
         let stop = Arc::clone(stop);
-        let fnsp_writer = fnsp_writer.clone();
-        let npy_writer = npy_writer.clone();
-        let policy_writer = policy_writer.clone();
+        let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
         let total_nodes = Arc::clone(&total_nodes);
 
         handles.push(thread::spawn(move || {
-            let tt = Arc::new(TranspositionTable::new(cfg.hash_mb_per_thread));
+            if cfg.pin_threads && cfg.threads >= 4 {
+                pin_thread_to_cpu(tid);
+            }
+            let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
             let mut searcher =
                 TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_syzygy(tb);
             searcher.set_thread_idx(tid);
@@ -886,14 +1072,15 @@ fn run_reanalyze_mode(
             let mut tmp_w: Vec<u16> = Vec::with_capacity(64);
             let mut tmp_b: Vec<u16> = Vec::with_capacity(64);
             let mut enc_buf: Vec<u8> = Vec::with_capacity(16_384);
-            let mut npy_batch: Vec<NpyRecord> = Vec::with_capacity(256);
+            let mut npy_batch: Vec<NpyRecord> = Vec::with_capacity(128);
             let mut pol_buf = String::with_capacity(16_384);
+            let mut out_fnsp: Vec<u8> = Vec::with_capacity(65_536);
+            let mut out_npy: Vec<NpyRecord> = Vec::with_capacity(WORKER_FLUSH_RECORDS + 256);
+            let mut out_pol = String::with_capacity(65_536);
             let mut samples: Vec<PendingSample> = Vec::with_capacity(128);
             let mut results_white: Vec<i8> = Vec::with_capacity(128);
-            let emit_fnsp = fnsp_writer.is_some();
-            let emit_npy = npy_writer.is_some();
-            let emit_policy = policy_writer.is_some();
             let empty_hashes: [u64; 0] = [];
+            let mut rng = Rng::new(cfg.seed ^ ((tid as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)));
 
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -905,12 +1092,11 @@ fn run_reanalyze_mode(
                 }
                 let end = (idx + 64).min(items.len());
                 tt.new_search();
-                searcher.clear_game_state();
+                searcher.clear_datagen_game_state();
                 samples.clear();
                 results_white.clear();
                 feat_arena.clear();
 
-                // Predictive batch enqueue for GPU oracle before re-searching chunk.
                 if let Some(ref o) = oracle {
                     for (fen, _) in &items[idx..end] {
                         if let Ok(pos) = Position::from_fen(fen) {
@@ -926,15 +1112,23 @@ fn run_reanalyze_mode(
                     if pos.in_check() {
                         continue;
                     }
-                    let static_cp = searcher.eval_cp_cached(&pos);
-                    let probe = searcher.probe_tactical_with_history(
+                    let want_pol = emit_policy
+                        && (cfg.policy_prob_pct >= 100
+                            || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
+                    let res = searcher.probe_tactical_adaptive(
                         &pos,
                         &empty_hashes,
                         24,
                         cfg.soft_deep_nodes,
                         cfg.deep_nodes,
+                        cfg.soft_deep_nodes,
+                        cfg.deep_nodes,
+                        cfg.surprise_cp,
+                        true,
+                        want_pol,
                         &stop,
                     );
+                    let probe = res.probe;
                     total_nodes.fetch_add(probe.nodes, Ordering::Relaxed);
                     if probe.is_mate || probe.score_cp.abs() >= 2_500 {
                         continue;
@@ -943,7 +1137,7 @@ fn run_reanalyze_mode(
                     if mv == Move::NONE || mv.is_capture() || mv.is_promotion() {
                         continue;
                     }
-                    let is_surp = (probe.score_cp - static_cp).abs() >= cfg.surprise_cp;
+                    let is_surp = (probe.score_cp - res.root_static_cp).abs() >= cfg.surprise_cp;
                     let flags = FLAG_REANALYZE | if is_surp { FLAG_SURPRISE } else { 0 };
                     let weight_q = if is_surp { 1_500 } else { 1_000 };
 
@@ -956,7 +1150,7 @@ fn run_reanalyze_mode(
                     let b_len = tmp_b.len().min(NPY_MAX_FEATS) as u8;
                     feat_arena.extend_from_slice(&tmp_b[..b_len as usize]);
 
-                    let top_moves = if emit_policy {
+                    let top_moves = if want_pol {
                         format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
                     } else {
                         Vec::new()
@@ -977,16 +1171,13 @@ fn run_reanalyze_mode(
                         w_len,
                         b_off,
                         b_len,
-                        fen: if emit_policy { Some(fen.clone()) } else { None },
-                        best_move_uci: if emit_policy { Some(mv.to_uci()) } else { None },
+                        fen: if want_pol { Some(fen.clone()) } else { None },
+                        best_move_uci: if want_pol { Some(mv.to_uci()) } else { None },
                         top_moves,
                     });
                 }
 
                 if !samples.is_empty() {
-                    let mut chunk_npy = Vec::with_capacity(samples.len());
-                    let mut chunk_fnsp = Vec::new();
-                    let mut chunk_pol = String::new();
                     for (s, &wr) in samples.iter().zip(results_white.iter()) {
                         encode_game_records(
                             std::slice::from_ref(s),
@@ -998,25 +1189,24 @@ fn run_reanalyze_mode(
                             &mut npy_batch,
                             &mut pol_buf,
                         );
-                        chunk_fnsp.extend_from_slice(&enc_buf);
-                        chunk_npy.extend_from_slice(&npy_batch);
-                        chunk_pol.push_str(&pol_buf);
+                        out_fnsp.extend_from_slice(&enc_buf);
+                        out_npy.extend_from_slice(&npy_batch);
+                        out_pol.push_str(&pol_buf);
                     }
-                    if let Some(ref w) = fnsp_writer
-                        && let Ok(mut guard) = w.lock()
+                    if out_npy.len() >= WORKER_FLUSH_RECORDS
+                        || out_fnsp.len() >= 262_144
+                        || out_pol.len() >= 131_072
                     {
-                        let _ = guard.write_all(&chunk_fnsp);
-                    }
-                    if let Some(ref nw) = npy_writer
-                        && let Ok(mut guard) = nw.lock()
-                    {
-                        let _ = guard.push_batch(&chunk_npy);
-                    }
-                    if let Some(ref pw) = policy_writer
-                        && !chunk_pol.is_empty()
-                        && let Ok(mut guard) = pw.lock()
-                    {
-                        let _ = guard.write_all(chunk_pol.as_bytes());
+                        let pkt = IoPacket {
+                            fnsp: std::mem::take(&mut out_fnsp),
+                            npy: std::mem::take(&mut out_npy),
+                            policy: std::mem::take(&mut out_pol),
+                        };
+                        if io_tx.send(pkt).is_err() {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        out_npy.reserve(WORKER_FLUSH_RECORDS + 256);
                     }
                     let n_s = samples.len() as u64;
                     let now_saved = saved_positions.fetch_add(n_s, Ordering::Relaxed) + n_s;
@@ -1033,11 +1223,22 @@ fn run_reanalyze_mode(
                     }
                 }
             }
+            if (!out_fnsp.is_empty() || !out_npy.is_empty() || !out_pol.is_empty())
+                && io_tx
+                    .send(IoPacket {
+                        fnsp: out_fnsp,
+                        npy: out_npy,
+                        policy: out_pol,
+                    })
+                    .is_err()
+            {
+                stop.store(true, Ordering::Release);
+            }
         }));
     }
 
     for h in handles {
-        let _ = h.join();
+        h.join().map_err(|_| "reanalyze worker panicked".to_string())?;
     }
     let dt = start.elapsed().as_secs_f64().max(0.001);
     let saved = saved_positions.load(Ordering::Relaxed);
@@ -1078,41 +1279,7 @@ fn main() -> Result<(), String> {
         (None, None)
     };
 
-    let fnsp_writer = match &cfg.out_path {
-        Some(p) => {
-            let mut out_file = File::create(p).map_err(|e| format!("create out: {e}"))?;
-            out_file
-                .write_all(MAGIC_FNSP)
-                .map_err(|e| format!("write header: {e}"))?;
-            Some(Arc::new(Mutex::new(BufWriter::with_capacity(
-                1 << 20,
-                out_file,
-            ))))
-        }
-        None => None,
-    };
-
-    let npy_writer = match &cfg.npy_dir {
-        Some(dir) => Some(Arc::new(Mutex::new(NpyShardWriter::new(
-            dir.clone(),
-            cfg.shard_size,
-            cfg.seed,
-        )?))),
-        None => None,
-    };
-
-    let policy_writer = match &cfg.policy_out {
-        Some(p) => {
-            let f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(p)
-                .map_err(|e| format!("create policy out: {e}"))?;
-            Some(Arc::new(Mutex::new(BufWriter::with_capacity(1 << 18, f))))
-        }
-        None => None,
-    };
+    let (io_tx, io_handle) = spawn_io_writer(&cfg)?;
 
     if let Some(ref rf) = cfg.reanalyze_fens {
         run_reanalyze_mode(
@@ -1123,30 +1290,17 @@ fn main() -> Result<(), String> {
             &tb,
             &oracle,
             &stop,
-            &fnsp_writer,
-            &npy_writer,
-            &policy_writer,
+            &io_tx,
         )?;
         stop.store(true, Ordering::Release);
+        drop(io_tx);
         if let Some(h) = feeder_handle {
-            let _ = h.join();
+            h.join().map_err(|_| "oracle feeder panicked".to_string())?;
         }
-        if let Some(ref w) = fnsp_writer
-            && let Ok(mut guard) = w.lock()
-        {
-            let _ = guard.flush();
-        }
-        if let Some(ref nw) = npy_writer
-            && let Ok(mut guard) = nw.lock()
-        {
-            let shards = guard.finish()?;
-            eprintln!("[reanalyze] flushed {shards} .npy shards");
-        }
-        if let Some(ref pw) = policy_writer
-            && let Ok(mut guard) = pw.lock()
-        {
-            let _ = guard.flush();
-        }
+        let shards = io_handle
+            .join()
+            .map_err(|_| "io writer thread panicked".to_string())??;
+        eprintln!("[reanalyze] flushed {shards} .npy shards");
         return Ok(());
     }
 
@@ -1155,23 +1309,30 @@ fn main() -> Result<(), String> {
     let games_done = Arc::new(AtomicU64::new(0));
     let total_nodes = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
+    let emit_fnsp = cfg.out_path.is_some();
+    let emit_npy = cfg.npy_dir.is_some();
+    let emit_policy = cfg.policy_out.is_some();
 
     eprintln!(
-        "finn-datagen: threads={} target={} nnue={} (L1={}) fast={}/{} deep={}/{} full_pct={} dfrc_pct={} surprise_cp={} oracle={} tb={} npy={}",
+        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} surprise_cp={} pin={} oracle={} tb={} npy={}",
         cfg.threads,
         cfg.target_positions,
         cfg.nnue_mode,
         weights.l1_size,
+        cfg.hash_kb_per_thread,
         cfg.soft_fast_nodes,
         cfg.fast_nodes,
         cfg.soft_deep_nodes,
         cfg.deep_nodes,
         cfg.full_prob_pct,
+        cfg.save_fast,
+        cfg.policy_prob_pct,
         cfg.dfrc_pct,
         cfg.surprise_cp,
+        cfg.pin_threads && cfg.threads >= 4,
         oracle.is_some(),
         tb.max_pieces(),
-        cfg.npy_dir.is_some(),
+        emit_npy,
     );
 
     let mut handles = Vec::with_capacity(cfg.threads);
@@ -1182,16 +1343,17 @@ fn main() -> Result<(), String> {
         let tb = Arc::clone(&tb);
         let oracle = oracle.clone();
         let stop = Arc::clone(&stop);
-        let fnsp_writer = fnsp_writer.clone();
-        let npy_writer = npy_writer.clone();
-        let policy_writer = policy_writer.clone();
+        let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
         let surprise_positions = Arc::clone(&surprise_positions);
         let games_done = Arc::clone(&games_done);
         let total_nodes = Arc::clone(&total_nodes);
 
         handles.push(thread::spawn(move || {
-            let tt = Arc::new(TranspositionTable::new(cfg.hash_mb_per_thread));
+            if cfg.pin_threads && cfg.threads >= 4 {
+                pin_thread_to_cpu(tid);
+            }
+            let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
             let mut searcher =
                 TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt))
                     .with_syzygy(Arc::clone(&tb));
@@ -1211,23 +1373,26 @@ fn main() -> Result<(), String> {
             let mut tmp_b: Vec<u16> = Vec::with_capacity(64);
             let mut enc_buf: Vec<u8> = Vec::with_capacity(16_384);
             let mut npy_batch: Vec<NpyRecord> = Vec::with_capacity(160);
-            let mut pol_buf = String::with_capacity(12_288);
-            let mut legal = MoveList::new();
-            let emit_fnsp = fnsp_writer.is_some();
-            let emit_npy = npy_writer.is_some();
-            let emit_policy = policy_writer.is_some();
+            let mut pol_buf = String::with_capacity(8_192);
+            let mut out_fnsp: Vec<u8> = Vec::with_capacity(65_536);
+            let mut out_npy: Vec<NpyRecord> = Vec::with_capacity(WORKER_FLUSH_RECORDS + 256);
+            let mut out_pol = String::with_capacity(65_536);
+            let mut hashes: Vec<u64> = Vec::with_capacity(384);
+            let mut open_moves = MoveList::new();
 
             while !stop.load(Ordering::Relaxed)
                 && saved_positions.load(Ordering::Relaxed) < cfg.target_positions
             {
                 tt.new_search();
-                searcher.clear_game_state();
-                let Some((mut pos, mut hashes)) = generate_opening(
+                searcher.clear_datagen_game_state();
+                let Some(mut pos) = generate_opening(
                     &mut searcher,
                     &mut rng,
                     cfg.random_plies,
                     cfg.dfrc_pct,
                     cfg.max_open_cp,
+                    &mut open_moves,
+                    &mut hashes,
                     &stop,
                 ) else {
                     continue;
@@ -1245,16 +1410,6 @@ fn main() -> Result<(), String> {
 
                 for ply in 0..320usize {
                     if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    legal.clear();
-                    pos.generate_legal_moves(&mut legal);
-                    if legal.is_empty() {
-                        if pos.in_check() {
-                            white_result = if pos.side == Color::White { -1 } else { 1 };
-                        } else {
-                            white_result = 0;
-                        }
                         break;
                     }
                     if pos.is_fifty_move_draw() || pos.is_insufficient_material() {
@@ -1282,93 +1437,75 @@ fn main() -> Result<(), String> {
                     }
 
                     let in_check = pos.in_check();
-                    let static_cp = if !in_check {
-                        searcher.eval_cp_cached(&pos)
-                    } else {
-                        0
-                    };
-                    // Active Cross-Species Disagreement & Epistemic Uncertainty trigger when GPU oracle is live.
-                    let (oracle_disagree, oracle_sigma) = if !in_check
+                    let (oracle_disagree, oracle_sigma, oracle_v_cp) = if !in_check
                         && let Some(ref o) = oracle
                         && let Some(hit) = o.probe(pos.hash)
                     {
-                        let diff = (static_cp - i32::from(hit.v_cp)).abs();
-                        (diff >= cfg.surprise_cp || hit.sigma >= 0.32, hit.sigma)
+                        (hit.sigma >= 0.32, hit.sigma, Some(i32::from(hit.v_cp)))
                     } else {
-                        (false, 0.0f32)
+                        (false, 0.0f32, None)
                     };
                     let is_full = (rng.next_u64() % 100) < u64::from(cfg.full_prob_pct);
-                    let mut is_surprise = oracle_disagree;
-                    let (soft_lim, hard_lim) = if is_full || oracle_disagree {
-                        (cfg.soft_deep_nodes, cfg.deep_nodes)
-                    } else {
-                        (cfg.soft_fast_nodes, cfg.fast_nodes)
-                    };
-                    let mut probe = searcher.probe_tactical_with_history(
+                    let want_pol = emit_policy
+                        && (cfg.policy_prob_pct >= 100
+                            || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
+
+                    let adaptive = searcher.probe_tactical_adaptive(
                         &pos,
                         &hashes,
-                        24,
-                        soft_lim,
-                        hard_lim,
+                        28,
+                        cfg.soft_fast_nodes,
+                        cfg.fast_nodes,
+                        cfg.soft_deep_nodes,
+                        cfg.deep_nodes,
+                        cfg.surprise_cp,
+                        is_full || oracle_disagree,
+                        want_pol,
                         &stop,
                     );
+                    let probe = adaptive.probe;
                     total_nodes.fetch_add(probe.nodes, Ordering::Relaxed);
 
-                    let mut mv = probe.best_move;
-                    if mv == Move::NONE {
-                        mv = legal.as_slice()[0];
-                    }
-                    let mut is_quiet = !in_check && !mv.is_capture() && !mv.is_promotion();
-
-                    // Tactical-surprise escalation: when fast search contradicts static NNUE,
-                    // re-search deeply to capture clean tactical refutation labels.
-                    if !is_full
-                        && !oracle_disagree
-                        && is_quiet
-                        && !probe.is_mate
-                        && probe.score_cp.abs() < 1_800
-                        && (probe.score_cp - static_cp).abs() >= cfg.surprise_cp
-                    {
-                        is_surprise = true;
-                        probe = searcher.probe_tactical_with_history(
-                            &pos,
-                            &hashes,
-                            28,
-                            cfg.soft_deep_nodes,
-                            cfg.deep_nodes,
-                            &stop,
-                        );
-                        total_nodes.fetch_add(probe.nodes, Ordering::Relaxed);
-                        if probe.best_move != Move::NONE {
-                            mv = probe.best_move;
+                    if adaptive.legal_count == 0 {
+                        if in_check {
+                            white_result = if pos.side == Color::White { -1 } else { 1 };
+                        } else {
+                            white_result = 0;
                         }
-                        is_quiet = !in_check && !mv.is_capture() && !mv.is_promotion();
+                        break;
                     }
 
-                    if (is_full || is_surprise)
+                    let mv = probe.best_move;
+                    let is_quiet = !in_check && !mv.is_capture() && !mv.is_promotion();
+                    let static_cp = adaptive.root_static_cp;
+                    let cross_disagree = oracle_disagree
+                        || oracle_v_cp
+                            .is_some_and(|v| (static_cp - v).abs() >= cfg.surprise_cp);
+                    let is_surprise = adaptive.is_surprise || cross_disagree;
+                    let should_save = (cfg.save_fast || is_full || is_surprise)
                         && is_quiet
                         && !probe.is_mate
-                        && probe.score_cp.abs() < 2_500
-                    {
+                        && probe.score_cp.abs() < 2_500;
+
+                    if should_save {
                         let mut flags = 0u8;
                         if is_surprise {
                             flags |= FLAG_SURPRISE;
                         }
-                        if oracle_disagree {
+                        if cross_disagree {
                             flags |= FLAG_DISAGREE;
                         }
-                        // Continuous active weighting: reward high tactical surprise & GPU disagreement.
                         let surp_excess = ((probe.score_cp - static_cp).abs() - cfg.surprise_cp)
                             .clamp(0, 300) as u16;
                         let sigma_bonus = ((oracle_sigma - 0.25).clamp(0.0, 0.5) * 800.0) as u16;
                         let weight_q: u16 = (1_000
                             + if is_surprise { 400 } else { 0 }
-                            + if oracle_disagree { 300 } else { 0 }
+                            + if cross_disagree { 300 } else { 0 }
                             + surp_excess
                             + sigma_bonus)
                             .min(2_200);
 
-                        let top_moves = if emit_policy {
+                        let top_moves = if want_pol {
                             format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
                         } else {
                             Vec::new()
@@ -1402,16 +1539,8 @@ fn main() -> Result<(), String> {
                                 w_len,
                                 b_off,
                                 b_len,
-                                fen: if emit_policy && bm.is_some() {
-                                    Some(p.to_fen())
-                                } else {
-                                    None
-                                },
-                                best_move_uci: if emit_policy {
-                                    bm.map(Move::to_uci)
-                                } else {
-                                    None
-                                },
+                                fen: if bm.is_some() { Some(p.to_fen()) } else { None },
+                                best_move_uci: bm.map(Move::to_uci),
                                 top_moves: tm,
                             });
                         };
@@ -1421,7 +1550,7 @@ fn main() -> Result<(), String> {
                             probe.score_cp,
                             flags,
                             weight_q,
-                            Some(mv),
+                            if want_pol { Some(mv) } else { None },
                             top_moves,
                             &mut feat_arena,
                             &mut tmp_w,
@@ -1429,9 +1558,9 @@ fn main() -> Result<(), String> {
                             &mut samples,
                         );
 
-                        // TT-guarded surprise-child PV harvest: capture the verified quiet child
-                        // position only when its TT best move is quiet (or passes 64-node QS).
-                        if is_surprise {
+                        // In sparse mode (`--no-save-fast`), also harvest quiet TT-verified child.
+                        // In `--save-fast` mode, the very next ply IS `pos + mv`, so skip duplicate.
+                        if !cfg.save_fast && is_surprise {
                             let mut child = pos;
                             child.make_move(mv);
                             if !child.in_check() {
@@ -1494,7 +1623,6 @@ fn main() -> Result<(), String> {
 
                     pos.make_move(mv);
                     hashes.push(pos.hash);
-                    // Predictive root oracle enqueue overlaps GPU forward pass with next ply setup.
                     if let Some(ref o) = oracle {
                         o.try_enqueue(tid, &pos);
                     }
@@ -1516,22 +1644,26 @@ fn main() -> Result<(), String> {
                         &mut npy_batch,
                         &mut pol_buf,
                     );
-                    if let Some(ref w) = fnsp_writer
-                        && let Ok(mut guard) = w.lock()
+                    out_fnsp.extend_from_slice(&enc_buf);
+                    out_npy.extend_from_slice(&npy_batch);
+                    out_pol.push_str(&pol_buf);
+
+                    if out_npy.len() >= WORKER_FLUSH_RECORDS
+                        || out_fnsp.len() >= 262_144
+                        || out_pol.len() >= 131_072
                     {
-                        let _ = guard.write_all(&enc_buf);
+                        let pkt = IoPacket {
+                            fnsp: std::mem::take(&mut out_fnsp),
+                            npy: std::mem::take(&mut out_npy),
+                            policy: std::mem::take(&mut out_pol),
+                        };
+                        if io_tx.send(pkt).is_err() {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        out_npy.reserve(WORKER_FLUSH_RECORDS + 256);
                     }
-                    if let Some(ref nw) = npy_writer
-                        && let Ok(mut guard) = nw.lock()
-                    {
-                        let _ = guard.push_batch(&npy_batch);
-                    }
-                    if let Some(ref pw) = policy_writer
-                        && !pol_buf.is_empty()
-                        && let Ok(mut guard) = pw.lock()
-                    {
-                        let _ = guard.write_all(pol_buf.as_bytes());
-                    }
+
                     let prev = saved_positions.fetch_add(n_s, Ordering::Relaxed);
                     surprise_positions.fetch_add(n_surp, Ordering::Relaxed);
                     let g = games_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1556,32 +1688,32 @@ fn main() -> Result<(), String> {
                     }
                 }
             }
+
+            if (!out_fnsp.is_empty() || !out_npy.is_empty() || !out_pol.is_empty())
+                && io_tx
+                    .send(IoPacket {
+                        fnsp: out_fnsp,
+                        npy: out_npy,
+                        policy: out_pol,
+                    })
+                    .is_err()
+            {
+                stop.store(true, Ordering::Release);
+            }
         }));
     }
 
     for h in handles {
-        let _ = h.join();
+        h.join().map_err(|_| "datagen worker panicked".to_string())?;
     }
     stop.store(true, Ordering::Release);
+    drop(io_tx);
     if let Some(h) = feeder_handle {
-        let _ = h.join();
+        h.join().map_err(|_| "oracle feeder panicked".to_string())?;
     }
-    if let Some(ref w) = fnsp_writer
-        && let Ok(mut guard) = w.lock()
-    {
-        let _ = guard.flush();
-    }
-    let mut npy_shards = 0usize;
-    if let Some(ref nw) = npy_writer
-        && let Ok(mut guard) = nw.lock()
-    {
-        npy_shards = guard.finish()?;
-    }
-    if let Some(ref pw) = policy_writer
-        && let Ok(mut guard) = pw.lock()
-    {
-        let _ = guard.flush();
-    }
+    let npy_shards = io_handle
+        .join()
+        .map_err(|_| "io writer thread panicked".to_string())??;
 
     let dt = start.elapsed().as_secs_f64().max(0.001);
     let saved = saved_positions.load(Ordering::Relaxed);
@@ -1701,7 +1833,9 @@ mod tests {
     #[test]
     fn npy_shard_writer_creates_valid_aligned_headers() {
         let tmp = std::env::temp_dir().join("finn_datagen_npy_unit_test");
-        let _ = fs::remove_dir_all(&tmp);
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).expect("clean prior test dir");
+        }
         let mut writer = NpyShardWriter::new(tmp.clone(), 1024, 77).unwrap();
         let rec = NpyRecord {
             stm_idx: [V5_PAD_IDX; NPY_MAX_FEATS],
@@ -1721,6 +1855,89 @@ mod tests {
         let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
         assert_eq!((10 + hlen) % 64, 0);
         assert_eq!(bytes.len(), 10 + hlen + 2 * NPY_MAX_FEATS * 2);
-        let _ = fs::remove_dir_all(&tmp);
+        fs::remove_dir_all(&tmp).expect("cleanup test dir");
+    }
+
+    #[test]
+    fn oracle_npy_le_writer_and_shuffle_parity() {
+        let tmp = std::env::temp_dir().join("finn_datagen_npy_oracle_parity");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).expect("clean prior oracle test dir");
+        }
+        let mut records = Vec::new();
+        for k in 0..7i16 {
+            let mut stm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+            let mut ntm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+            stm_idx[0] = k * 13 + 1;
+            stm_idx[1] = -k - 1;
+            ntm_idx[0] = k * 17 + 3;
+            records.push(NpyRecord {
+                stm_idx,
+                ntm_idx,
+                cp: k * 50 - 150,
+                res: if k % 2 == 0 { 1 } else { -1 },
+                weight_q: 1000 + (k as u16) * 50,
+                flags: (k as u8) & 3,
+                bucket: (k as u8) % 8,
+            });
+        }
+        let mut writer = NpyShardWriter::new(tmp.clone(), 1024, 999).unwrap();
+        writer.push_batch(&records).unwrap();
+        assert_eq!(writer.finish().unwrap(), 1);
+
+        // Scalar reference shuffle with identical seed verifies exact byte-for-byte parity.
+        let mut oracle_rng = Rng::new(999 ^ 0xA5A5_5A5A_1357_2468);
+        let mut expected = records.clone();
+        for i in (1..expected.len()).rev() {
+            let j = oracle_rng.gen_range(i + 1);
+            expected.swap(i, j);
+        }
+
+        let stm_bytes = fs::read(tmp.join("shard_00000_stm_idx.npy")).unwrap();
+        let hlen = u16::from_le_bytes([stm_bytes[8], stm_bytes[9]]) as usize;
+        let payload = &stm_bytes[10 + hlen..];
+        assert_eq!(payload.len(), expected.len() * NPY_MAX_FEATS * 2);
+        for (row_i, rec) in expected.iter().enumerate() {
+            for col_i in 0..NPY_MAX_FEATS {
+                let off = (row_i * NPY_MAX_FEATS + col_i) * 2;
+                let got = i16::from_le_bytes([payload[off], payload[off + 1]]);
+                assert_eq!(got, rec.stm_idx[col_i]);
+            }
+        }
+        let cp_bytes = fs::read(tmp.join("shard_00000_cp.npy")).unwrap();
+        let cp_h = u16::from_le_bytes([cp_bytes[8], cp_bytes[9]]) as usize;
+        let cp_pay = &cp_bytes[10 + cp_h..];
+        for (row_i, rec) in expected.iter().enumerate() {
+            let got = i16::from_le_bytes([cp_pay[row_i * 2], cp_pay[row_i * 2 + 1]]);
+            assert_eq!(got, rec.cp);
+        }
+        fs::remove_dir_all(&tmp).expect("cleanup oracle test dir");
+    }
+
+    #[test]
+    fn oracle_adaptive_probe_and_micro_tt_parity() {
+        let weights = Arc::new(NnueWeights::bootstrap_fast());
+        let tt = Arc::new(TranspositionTable::new_kb(256));
+        let mut searcher = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt));
+        let stop = AtomicBool::new(false);
+        let pos = Position::startpos();
+        let expected_static = searcher.eval_cp_cached(&pos);
+        let res = searcher.probe_tactical_adaptive(
+            &pos,
+            &[pos.hash],
+            8,
+            600,
+            1_400,
+            1_800,
+            4_000,
+            160,
+            false,
+            false,
+            &stop,
+        );
+        assert_eq!(res.root_static_cp, expected_static);
+        assert_eq!(res.legal_count, 20);
+        assert_ne!(res.probe.best_move, Move::NONE);
+        assert!(res.probe.nodes >= 20);
     }
 }

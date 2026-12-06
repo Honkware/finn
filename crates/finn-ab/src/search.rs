@@ -194,6 +194,14 @@ pub struct TacticalProbe {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct AdaptiveProbe {
+    pub probe: TacticalProbe,
+    pub root_static_cp: i32,
+    pub is_surprise: bool,
+    pub legal_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct QsResult {
     pub stand_pat_cp: i32,
     pub qs_cp: i32,
@@ -690,6 +698,257 @@ impl TacticalSearcher {
         let res = self.probe_tactical_inner(pos, depth, soft_nodes, hard_nodes, stop, &[], true);
         self.root_history_hashes.clear();
         res
+    }
+
+    /// Lightweight per-game reset for short self-play games: clears small L2-resident tables
+    /// and halves `threat_hist`/`capture_hist` without evicting 2.4 MiB of continuation history.
+    pub fn clear_datagen_game_state(&mut self) {
+        self.killers = [[Move::NONE; 2]; MAX_PLY];
+        for r in self.countermoves.iter_mut() {
+            r.fill(Move::NONE);
+        }
+        for p in self.low_ply_hist.iter_mut() {
+            for f in p.iter_mut() {
+                f.fill(0);
+            }
+        }
+        for s in self.threat_hist.iter_mut() {
+            for f in s.iter_mut() {
+                for t in f.iter_mut() {
+                    for ft in t.iter_mut() {
+                        for e in ft.iter_mut() {
+                            *e >>= 1;
+                        }
+                    }
+                }
+            }
+        }
+        for a in self.capture_hist.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    for e in c.iter_mut() {
+                        *e >>= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Single-pass adaptive datagen search: computes root static NNUE eval and legal moves once,
+    /// skips `root_move_nodes` zeroing unless policy tracking is requested, and extends
+    /// iterative deepening from `base_soft_nodes` to `escalate_soft_nodes` on surprise without restart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_tactical_adaptive(
+        &mut self,
+        pos: &Position,
+        history_hashes: &[u64],
+        max_depth: u8,
+        base_soft_nodes: u64,
+        base_hard_nodes: u64,
+        escalate_soft_nodes: u64,
+        deep_hard_nodes: u64,
+        surprise_cp: i32,
+        force_deep: bool,
+        track_root_nodes: bool,
+        stop: &AtomicBool,
+    ) -> AdaptiveProbe {
+        let mut board = *pos;
+        self.root_parent_hash = None;
+        self.root_history_hashes.clear();
+        self.root_history_hashes.extend_from_slice(history_hashes);
+        self.killers = [[Move::NONE; 2]; MAX_PLY];
+        self.excluded_moves = [Move::NONE; MAX_PLY + 4];
+        self.static_evals = [EVAL_NONE; MAX_PLY + 4];
+        self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
+        self.move_to = [0; MAX_PLY + 4];
+        self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
+        self.laterality = [0; MAX_PLY + 4];
+        self.nmp_min_ply = 0;
+        self.root_priors.clear();
+
+        self.nodes = 0;
+        let deep_cap = deep_hard_nodes.max(base_hard_nodes).max(1);
+        let fast_cap = base_hard_nodes.max(1);
+        self.node_limit = if force_deep { deep_cap } else { fast_cap };
+        self.aborted = false;
+        self.root_best_move = Move::NONE;
+        if track_root_nodes {
+            self.root_move_nodes.fill(0);
+        }
+        self.path_hashes[0] = board.hash;
+        self.path_floor[0] = 0;
+
+        let mut root_moves = MoveList::new();
+        board.generate_legal_moves(&mut root_moves);
+        let legal_count = root_moves.len();
+        let in_check = board.in_check();
+        if legal_count == 0 {
+            self.root_history_hashes.clear();
+            let score_cp = if in_check { -MATE_SCORE } else { 0 };
+            return AdaptiveProbe {
+                probe: TacticalProbe {
+                    score_cp,
+                    best_move: Move::NONE,
+                    depth: 0,
+                    bound: ProbeBound::Exact,
+                    nodes: 1,
+                    is_mate: in_check,
+                    mate_plies: 0,
+                },
+                root_static_cp: 0,
+                is_surprise: false,
+                legal_count: 0,
+            };
+        }
+
+        self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
+        self.acc_step_pos[0] = board;
+        self.acc_valid[0] = true;
+        self.small_acc_valid[0] = false;
+        let root_static_cp = if in_check {
+            0
+        } else {
+            self.weights.evaluate_bucket(
+                &self.acc_stack[0],
+                board.side,
+                board.occupancy().count_ones(),
+            )
+        };
+
+        let target_depth = max_depth.max(1);
+        let mut best_score = 0i32;
+        let mut best_move = root_moves.as_slice()[0];
+        let mut completed_depth = 0u8;
+        let mut bound = ProbeBound::Exact;
+        let mut is_surprise = false;
+        let mut escalated = force_deep;
+
+        for cur_depth in 1..=target_depth {
+            self.root_best_move = Move::NONE;
+
+            let (mut alpha, mut beta) = if cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
+                let w = 40;
+                (
+                    (best_score - w).max(-MATE_SCORE),
+                    (best_score + w).min(MATE_SCORE),
+                )
+            } else {
+                (-MATE_SCORE, MATE_SCORE)
+            };
+
+            let mut window = 40i32;
+            let mut iter_score;
+            loop {
+                iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
+                if self.aborted {
+                    break;
+                }
+                if iter_score <= alpha {
+                    alpha = if window >= 800 {
+                        -MATE_SCORE
+                    } else {
+                        (iter_score - window).max(-MATE_SCORE)
+                    };
+                    window = window.saturating_mul(2);
+                } else if iter_score >= beta {
+                    beta = if window >= 800 {
+                        MATE_SCORE
+                    } else {
+                        (iter_score + window).min(MATE_SCORE)
+                    };
+                    window = window.saturating_mul(2);
+                } else {
+                    break;
+                }
+            }
+
+            if self.aborted {
+                if completed_depth == 0 {
+                    if self.root_best_move != Move::NONE {
+                        best_move = self.root_best_move;
+                    }
+                    best_score = root_static_cp;
+                    bound = ProbeBound::Upper;
+                } else if !escalated
+                    && !stop.load(Ordering::Relaxed)
+                    && !in_check
+                    && !best_move.is_capture()
+                    && !best_move.is_promotion()
+                    && best_score.abs() < 1_800
+                    && (best_score - root_static_cp).abs() >= surprise_cp
+                {
+                    // Seamless escalation on fast-cap hit when quiet search already shows surprise.
+                    is_surprise = true;
+                    escalated = true;
+                    self.aborted = false;
+                    self.node_limit = deep_cap;
+                    if escalate_soft_nodes == 0 || self.nodes < escalate_soft_nodes {
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            best_score = iter_score;
+            if self.root_best_move != Move::NONE {
+                best_move = self.root_best_move;
+            }
+            completed_depth = cur_depth;
+            bound = ProbeBound::Exact;
+
+            if best_score.abs() >= MATE_THRESHOLD {
+                let plies = MATE_SCORE - best_score.abs();
+                if plies <= cur_depth as i32 {
+                    break;
+                }
+            }
+
+            if !escalated {
+                if base_soft_nodes > 0 && self.nodes >= base_soft_nodes {
+                    let quiet_best =
+                        !in_check && !best_move.is_capture() && !best_move.is_promotion();
+                    if quiet_best
+                        && best_score.abs() < 1_800
+                        && (best_score - root_static_cp).abs() >= surprise_cp
+                    {
+                        is_surprise = true;
+                        escalated = true;
+                        self.node_limit = deep_cap;
+                        if escalate_soft_nodes > 0 && self.nodes >= escalate_soft_nodes {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else if escalate_soft_nodes > 0 && self.nodes >= escalate_soft_nodes {
+                break;
+            }
+        }
+
+        self.root_history_hashes.clear();
+        let is_mate = best_score.abs() >= MATE_THRESHOLD;
+        let mate_plies = if is_mate {
+            let p = (MATE_SCORE - best_score.abs()) as i16;
+            if best_score > 0 { p } else { -p }
+        } else {
+            0
+        };
+
+        AdaptiveProbe {
+            probe: TacticalProbe {
+                score_cp: best_score,
+                best_move,
+                depth: completed_depth,
+                bound,
+                nodes: self.nodes,
+                is_mate,
+                mate_plies,
+            },
+            root_static_cp,
+            is_surprise,
+            legal_count,
+        }
     }
 
     /// GPU-prior-guided tactical probe: boosts root move ordering from neural policy priors

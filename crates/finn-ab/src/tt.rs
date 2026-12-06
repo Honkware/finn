@@ -74,9 +74,16 @@ impl TranspositionTable {
         Self::new_parallel(mb, 1)
     }
 
+    pub fn new_kb(kb: usize) -> Self {
+        Self::new_bytes(kb.saturating_mul(1024), 1)
+    }
+
     pub fn new_parallel(mb: usize, threads: usize) -> Self {
+        Self::new_bytes(mb.saturating_mul(1024 * 1024), threads)
+    }
+
+    fn new_bytes(requested_bytes: usize, threads: usize) -> Self {
         let cluster_bytes = std::mem::size_of::<TtCluster>();
-        let requested_bytes = mb.saturating_mul(1024 * 1024);
         let len = (requested_bytes / cluster_bytes).max(256);
         let layout = std::alloc::Layout::array::<TtCluster>(len).expect("TT layout overflow");
         // SAFETY: `TtCluster` is `#[repr(C, align(64))]` containing only `AtomicU64` words;
@@ -84,10 +91,10 @@ impl TranspositionTable {
         // matches the exact allocation layout for subsequent `into_boxed_slice` deallocation.
         let clusters: Box<[TtCluster]> = unsafe {
             let ptr = std::alloc::alloc_zeroed(layout).cast::<TtCluster>();
-            assert!(!ptr.is_null(), "transposition table OOM for {mb} MiB");
+            assert!(!ptr.is_null(), "transposition table OOM for {requested_bytes} bytes");
             #[cfg(target_os = "linux")]
-            {
-                // Transparent hugepages are a best-effort hint; standard 4 KiB pages stay valid if unsupported.
+            if layout.size() >= 2 * 1024 * 1024 {
+                // Transparent hugepages are a best-effort hint for multi-MiB tables; skip for L2-sized micro-TTs.
                 let _thp_rc = madvise(
                     ptr.cast::<std::ffi::c_void>(),
                     layout.size(),

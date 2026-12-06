@@ -11,7 +11,7 @@ pub use nnue::{
 };
 pub use oracle::{InteriorOracle, ORACLE_TOP_K, OracleConfig, OracleHit, wdl_q_to_cp};
 pub use search::{
-    MATE_SCORE, MATE_THRESHOLD, MAX_PLY, QsResult, SharedHistory, TacticalProbe, TacticalSearcher,
-    see_ge, static_exchange_eval,
+    AdaptiveProbe, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, QsResult, SharedHistory, TacticalProbe,
+    TacticalSearcher, see_ge, static_exchange_eval,
 };
 pub use tt::{ProbeBound, TranspositionTable, TtEntry};
