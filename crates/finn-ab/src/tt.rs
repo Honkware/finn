@@ -61,11 +61,15 @@ const MADV_HUGEPAGE_ADVISORY: std::ffi::c_int = 14;
 /// Lockless XOR-verified 4-way cache-line-clustered power-of-two transposition table.
 pub struct TranspositionTable {
     clusters: Box<[TtCluster]>,
-    mask: usize,
     generation: AtomicU8,
 }
 
 impl TranspositionTable {
+    #[inline]
+    fn cluster_idx(&self, hash: u64) -> usize {
+        ((hash as u128).wrapping_mul(self.clusters.len() as u128) >> 64) as usize
+    }
+
     pub fn new(mb: usize) -> Self {
         Self::new_parallel(mb, 1)
     }
@@ -73,12 +77,7 @@ impl TranspositionTable {
     pub fn new_parallel(mb: usize, threads: usize) -> Self {
         let cluster_bytes = std::mem::size_of::<TtCluster>();
         let requested_bytes = mb.saturating_mul(1024 * 1024);
-        let raw_clusters = requested_bytes / cluster_bytes;
-        let len = if raw_clusters < 256 {
-            256
-        } else {
-            1usize << (usize::BITS - 1 - raw_clusters.leading_zeros())
-        };
+        let len = (requested_bytes / cluster_bytes).max(256);
         let layout = std::alloc::Layout::array::<TtCluster>(len).expect("TT layout overflow");
         // SAFETY: `TtCluster` is `#[repr(C, align(64))]` containing only `AtomicU64` words;
         // zeroed memory represents empty slots (`key_xor = 0, data = 0`), and `Vec::from_raw_parts`
@@ -99,7 +98,6 @@ impl TranspositionTable {
         };
         let tt = Self {
             clusters,
-            mask: len - 1,
             generation: AtomicU8::new(1),
         };
         if threads > 1 && len >= 4096 {
@@ -156,9 +154,9 @@ impl TranspositionTable {
 
     #[inline]
     pub fn prefetch(&self, hash: u64) {
-        let idx = (hash as usize) & self.mask;
+        let idx = self.cluster_idx(hash);
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `idx <= self.mask < self.clusters.len()`, and `_mm_prefetch` is a non-faulting hint.
+        // SAFETY: `idx < self.clusters.len()`, and `_mm_prefetch` is a non-faulting hint.
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             let ptr = self.clusters.as_ptr().add(idx).cast::<i8>();
@@ -170,7 +168,7 @@ impl TranspositionTable {
 
     #[inline]
     pub fn probe(&self, hash: u64) -> Option<TtEntry> {
-        let cluster = &self.clusters[(hash as usize) & self.mask];
+        let cluster = &self.clusters[self.cluster_idx(hash)];
         for slot in &cluster.slots {
             let key_xor = slot.key_xor.load(Ordering::Relaxed);
             let data = slot.data.load(Ordering::Relaxed);
@@ -201,7 +199,7 @@ impl TranspositionTable {
         static_eval: i32,
         was_pv: bool,
     ) {
-        let cluster = &self.clusters[(hash as usize) & self.mask];
+        let cluster = &self.clusters[self.cluster_idx(hash)];
         let age = self.generation.load(Ordering::Relaxed) & 0x1F;
 
         let mut target_idx = 0usize;

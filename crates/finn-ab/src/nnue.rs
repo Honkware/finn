@@ -2164,6 +2164,45 @@ unsafe fn apply_deltas_avx512(
     let mut i = 0usize;
     // SAFETY: `n` is a multiple of 32 and every source/destination pointer spans at least `n` elements.
     unsafe {
+        while i + 256 <= n {
+            let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
+            let mut a1 = _mm512_loadu_si512(src_ptr.add(i + 32).cast());
+            let mut a2 = _mm512_loadu_si512(src_ptr.add(i + 64).cast());
+            let mut a3 = _mm512_loadu_si512(src_ptr.add(i + 96).cast());
+            let mut a4 = _mm512_loadu_si512(src_ptr.add(i + 128).cast());
+            let mut a5 = _mm512_loadu_si512(src_ptr.add(i + 160).cast());
+            let mut a6 = _mm512_loadu_si512(src_ptr.add(i + 192).cast());
+            let mut a7 = _mm512_loadu_si512(src_ptr.add(i + 224).cast());
+            for &sp in subs {
+                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(sp.add(i).cast()));
+                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(sp.add(i + 32).cast()));
+                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(sp.add(i + 64).cast()));
+                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(sp.add(i + 96).cast()));
+                a4 = _mm512_sub_epi16(a4, _mm512_loadu_si512(sp.add(i + 128).cast()));
+                a5 = _mm512_sub_epi16(a5, _mm512_loadu_si512(sp.add(i + 160).cast()));
+                a6 = _mm512_sub_epi16(a6, _mm512_loadu_si512(sp.add(i + 192).cast()));
+                a7 = _mm512_sub_epi16(a7, _mm512_loadu_si512(sp.add(i + 224).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(ap.add(i).cast()));
+                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(ap.add(i + 32).cast()));
+                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(ap.add(i + 64).cast()));
+                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(ap.add(i + 96).cast()));
+                a4 = _mm512_add_epi16(a4, _mm512_loadu_si512(ap.add(i + 128).cast()));
+                a5 = _mm512_add_epi16(a5, _mm512_loadu_si512(ap.add(i + 160).cast()));
+                a6 = _mm512_add_epi16(a6, _mm512_loadu_si512(ap.add(i + 192).cast()));
+                a7 = _mm512_add_epi16(a7, _mm512_loadu_si512(ap.add(i + 224).cast()));
+            }
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), a0);
+            _mm512_storeu_si512(dst_ptr.add(i + 32).cast(), a1);
+            _mm512_storeu_si512(dst_ptr.add(i + 64).cast(), a2);
+            _mm512_storeu_si512(dst_ptr.add(i + 96).cast(), a3);
+            _mm512_storeu_si512(dst_ptr.add(i + 128).cast(), a4);
+            _mm512_storeu_si512(dst_ptr.add(i + 160).cast(), a5);
+            _mm512_storeu_si512(dst_ptr.add(i + 192).cast(), a6);
+            _mm512_storeu_si512(dst_ptr.add(i + 224).cast(), a7);
+            i += 256;
+        }
         while i + 64 <= n {
             let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
             let mut a1 = _mm512_loadu_si512(src_ptr.add(i + 32).cast());

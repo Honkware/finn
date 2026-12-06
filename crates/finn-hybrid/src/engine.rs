@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use finn_ab::{
-    MATE_THRESHOLD, NnueWeights, ProbeBound, TacticalProbe, TacticalSearcher, TranspositionTable,
+    MATE_THRESHOLD, NnueWeights, ProbeBound, SharedHistory, TacticalProbe, TacticalSearcher,
+    TranspositionTable,
 };
 use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
@@ -403,10 +404,12 @@ pub struct HybridEngine {
     nnue: Arc<NnueWeights>,
     small_nnue: Option<Arc<NnueWeights>>,
     tt: Arc<TranspositionTable>,
+    shared_hist: Arc<SharedHistory>,
     cache: Arc<NeuralCache>,
     tb: Arc<SyzygyTablebase>,
     mcgs: Arc<McgsSearch>,
     ab_pool: Arc<Mutex<Vec<TacticalSearcher>>>,
+    pinned_ab: Arc<Vec<Mutex<Option<TacticalSearcher>>>>,
     worker_pool: WorkerPool,
     last_root_mlh: Option<f32>,
     last_root_q: Option<f32>,
@@ -464,6 +467,7 @@ impl HybridEngine {
         tb: SyzygyTablebase,
     ) -> Self {
         let tt = Arc::new(TranspositionTable::new_parallel(config.hash_mb, config.cpu_threads));
+        let shared_hist = Arc::new(SharedHistory::new());
         let cache = Arc::new(NeuralCache::new(config.cache_mb));
         let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
         let disagree_log = config
@@ -482,16 +486,19 @@ impl HybridEngine {
         let pool_threads = (config.gpu_threads.max(1) + config.cpu_threads)
             .max(config.cpu_threads.clamp(1, 64));
         let worker_pool = WorkerPool::new(pool_threads);
+        let pinned_ab = Arc::new((0..64).map(|_| Mutex::new(None)).collect::<Vec<_>>());
         Self {
             config: Arc::new(config),
             backend: Arc::new(backend),
             nnue: Arc::new(nnue),
             small_nnue: None,
             tt,
+            shared_hist,
             cache,
             tb: Arc::new(tb),
             mcgs: Arc::new(mcgs),
             ab_pool: Arc::new(Mutex::new(Vec::new())),
+            pinned_ab,
             worker_pool,
             last_root_mlh: None,
             last_root_q: None,
@@ -575,11 +582,17 @@ impl HybridEngine {
             .expect("mcgs idle between searches")
             .reset();
         self.tt.clear_parallel(self.config.cpu_threads);
+        self.shared_hist.clear();
         self.cache.clear();
         self.ab_pool
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        for slot in self.pinned_ab.iter() {
+            *slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         self.last_root_mlh = None;
         self.last_root_q = None;
         self.gpu_ab_bias = 0.0;
@@ -1373,23 +1386,15 @@ impl HybridEngine {
 
             // Filter out forced-loss threads when non-losing alternatives exist.
             valid.retain(|(_, t)| !t.is_mate);
-            let max_depth = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(1);
-            let min_depth = max_depth.saturating_sub(3);
-            let active: Vec<(usize, ThreadBest)> = valid
-                .iter()
-                .copied()
-                .filter(|(_, t)| t.depth >= min_depth)
-                .collect();
-            let pool = if active.is_empty() { &valid } else { &active };
-            let min_score = pool.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
+            let min_score = valid.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
 
-            // Accumulate weighted votes per distinct candidate move.
+            // Accumulate smooth SF19-style weighted votes across all completed threads.
             let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
-            for &(tid, t) in pool {
+            for &(tid, t) in &valid {
                 let score_delta = (t.score_cp - min_score).max(0) as i64;
-                let base_w = (score_delta + 12) * (t.depth as i64).max(1);
+                let base_w = (score_delta + 14) * (t.depth as i64).max(1);
                 let w = if tid == 0 {
-                    base_w * 135 / 100
+                    base_w * 115 / 100
                 } else {
                     base_w
                 };
@@ -1499,22 +1504,42 @@ impl HybridEngine {
             1.0
         };
 
+        #[repr(align(64))]
+        struct PaddedWorkerSlot {
+            nodes: AtomicU64,
+            packed_best: AtomicU64,
+        }
+        fn pack_best(tb: ThreadBest) -> u64 {
+            let mv = tb.best_move.0 as u64;
+            let sc = tb.score_cp.clamp(-32_000, 32_000) as i16 as u16 as u64;
+            let dp = tb.depth as u64;
+            let mp = tb.mate_plies as u16 as u64;
+            let im = u64::from(tb.is_mate);
+            mv | (sc << 16) | (dp << 32) | (mp << 40) | (im << 56)
+        }
+        fn unpack_best(w: u64) -> ThreadBest {
+            ThreadBest {
+                best_move: Move((w & 0xFFFF) as u16),
+                score_cp: ((w >> 16) & 0xFFFF) as u16 as i16 as i32,
+                depth: ((w >> 32) & 0xFF) as u8,
+                mate_plies: ((w >> 40) & 0xFFFF) as u16 as i16,
+                is_mate: ((w >> 56) & 1) != 0,
+            }
+        }
+
         let threads = self.config.cpu_threads.clamp(1, 64);
         let max_depth = limits.max_depth.unwrap_or(64).clamp(1, 64) as u8;
         let rev_hashes: Arc<[u64]> = Arc::from(reversible_history_hashes(root_history));
         let shared_priors: Arc<[(Move, f32)]> = Arc::from(root_priors_vec);
         let local_stop = Arc::new(AtomicBool::new(false));
-        let total_nodes = Arc::new(AtomicU64::new(0));
-        let thread_bests = Arc::new(Mutex::new(vec![
-            ThreadBest {
-                best_move: Move::NONE,
-                score_cp: 0,
-                depth: 0,
-                is_mate: false,
-                mate_plies: 0,
-            };
-            threads
-        ]));
+        let worker_slots: Arc<Vec<PaddedWorkerSlot>> = Arc::new(
+            (0..threads)
+                .map(|_| PaddedWorkerSlot {
+                    nodes: AtomicU64::new(0),
+                    packed_best: AtomicU64::new(0),
+                })
+                .collect(),
+        );
         let tid0_tracker = Arc::new(Mutex::new(Tid0Tracker::default()));
 
         let build_info =
@@ -1563,24 +1588,40 @@ impl HybridEngine {
             let nnue = Arc::clone(&self.nnue);
             let small_nnue = self.small_nnue.clone();
             let tt = Arc::clone(&self.tt);
+            let shared_hist = Arc::clone(&self.shared_hist);
             let tb = Arc::clone(&self.tb);
-            let ab_pool = Arc::clone(&self.ab_pool);
+            let pinned_ab = Arc::clone(&self.pinned_ab);
             let hashes_ref = Arc::clone(&rev_hashes);
             let priors_ref = Arc::clone(&shared_priors);
-            let bests_ref = Arc::clone(&thread_bests);
+            let slots_ref = Arc::clone(&worker_slots);
             let tracker_ref = Arc::clone(&tid0_tracker);
-            let nodes_ref = Arc::clone(&total_nodes);
             let local_stop_ref = Arc::clone(&local_stop);
             let ext_stop = Arc::clone(&stop);
 
             self.worker_pool.submit(move || {
-                let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
+                let mut searcher = pinned_ab[tid]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .unwrap_or_else(|| {
+                        TacticalSearcher::new(Arc::clone(&nnue), Arc::clone(&tt))
+                            .with_shared_history(Arc::clone(&shared_hist))
+                            .with_syzygy(Arc::clone(&tb))
+                            .with_thread_idx(tid)
+                    });
+                searcher.set_thread_idx(tid);
                 searcher.set_small_nnue(small_nnue);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
                 searcher.set_root_node_limit(
                     limits.max_nodes.map(|n| (n / (threads as u64).max(1)).max(1)),
                 );
-                let mut prev_nodes = 0u64;
+                let mut local_best = ThreadBest {
+                    best_move: Move::NONE,
+                    score_cp: 0,
+                    depth: 0,
+                    is_mate: false,
+                    mate_plies: 0,
+                };
                 let worker_stop = AtomicBool::new(false);
                 let start_d = if tid == 0 {
                     1
@@ -1596,24 +1637,22 @@ impl HybridEngine {
                     &local_stop_ref,
                     &priors_ref,
                     |probe| {
-                        let delta = probe.nodes.saturating_sub(prev_nodes);
-                        prev_nodes = probe.nodes;
-                        let cur_total = nodes_ref.fetch_add(delta, Ordering::Relaxed) + delta;
+                        slots_ref[tid].nodes.store(probe.nodes, Ordering::Relaxed);
                         if probe.best_move != Move::NONE {
-                            let mut slots = bests_ref
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let slot = &mut slots[tid];
-                            if probe.depth >= slot.depth || (probe.is_mate && !slot.is_mate) {
-                                *slot = ThreadBest {
+                            if probe.depth >= local_best.depth
+                                || (probe.is_mate && !local_best.is_mate)
+                            {
+                                local_best = ThreadBest {
                                     best_move: probe.best_move,
                                     score_cp: probe.score_cp,
                                     depth: probe.depth,
                                     is_mate: probe.is_mate,
                                     mate_plies: probe.mate_plies,
                                 };
+                                slots_ref[tid]
+                                    .packed_best
+                                    .store(pack_best(local_best), Ordering::Release);
                             }
-                            drop(slots);
 
                             if tid == 0 {
                                 let mut tr = tracker_ref
@@ -1646,6 +1685,14 @@ impl HybridEngine {
                                 }
                             }
                         }
+                        let cur_total = if limits.max_nodes.is_some() {
+                            slots_ref
+                                .iter()
+                                .map(|s| s.nodes.load(Ordering::Relaxed))
+                                .sum::<u64>()
+                        } else {
+                            0
+                        };
                         if ext_stop.load(Ordering::Relaxed)
                             || limits.max_nodes.is_some_and(|n| cur_total >= n)
                             || (probe.is_mate
@@ -1660,7 +1707,9 @@ impl HybridEngine {
                 if tid == 0 && !worker_stop.load(Ordering::Relaxed) {
                     local_stop_ref.store(true, Ordering::Release);
                 }
-                release_searcher(&ab_pool, searcher);
+                *pinned_ab[tid]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(searcher);
             });
         }
 
@@ -1669,15 +1718,24 @@ impl HybridEngine {
         let scaled_soft_ms = limits
             .soft_time_ms
             .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
+        let mut snap_buf = vec![
+            ThreadBest {
+                best_move: Move::NONE,
+                score_cp: 0,
+                depth: 0,
+                is_mate: false,
+                mate_plies: 0,
+            };
+            threads
+        ];
         loop {
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            let cur_nodes = total_nodes.load(Ordering::Relaxed);
-            let (snap, _) = {
-                let slots = thread_bests
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                select_voted_best(&slots, root_moves[0])
-            };
+            let mut cur_nodes = 0u64;
+            for (i, slot) in worker_slots.iter().enumerate() {
+                cur_nodes = cur_nodes.saturating_add(slot.nodes.load(Ordering::Relaxed));
+                snap_buf[i] = unpack_best(slot.packed_best.load(Ordering::Acquire));
+            }
+            let (snap, _) = select_voted_best(&snap_buf, root_moves[0]);
 
             if snap.depth > last_depth
                 || (snap.depth > 0 && last_info_at.elapsed().as_millis() as u64 >= INFO_INTERVAL_MS)
@@ -1723,12 +1781,10 @@ impl HybridEngine {
         local_stop.store(true, Ordering::Release);
         self.worker_pool.wait_all();
 
-        let (mut final_snap, candidates) = {
-            let slots = thread_bests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            select_voted_best(&slots, root_moves[0])
-        };
+        for (i, slot) in worker_slots.iter().enumerate() {
+            snap_buf[i] = unpack_best(slot.packed_best.load(Ordering::Acquire));
+        }
+        let (mut final_snap, candidates) = select_voted_best(&snap_buf, root_moves[0]);
 
         // Contested-root Blackwell micro-burst tie-breaker: when multiple distinct SMP candidates
         // sit within 18cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
@@ -1832,7 +1888,11 @@ impl HybridEngine {
             }
         }
 
-        let final_nodes = total_nodes.load(Ordering::Relaxed).max(1);
+        let final_nodes = worker_slots
+            .iter()
+            .map(|s| s.nodes.load(Ordering::Relaxed))
+            .sum::<u64>()
+            .max(1);
         let final_info = build_info(
             final_snap,
             final_nodes,

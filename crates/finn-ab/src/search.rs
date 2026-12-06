@@ -1,5 +1,5 @@
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
 
 use finn_core::{
     Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase, TbOutcome,
@@ -16,11 +16,88 @@ pub const MAX_PLY: usize = 96;
 const MAX_QS_PLY: u8 = 12;
 const TACTICAL_SPIKE_CP: i32 = 150;
 const PAWN_CORR_SIZE: usize = 16_384;
+const PAWN_HIST_LEN: usize = 512 * 12 * 64;
+const PAWN_CORR_LEN: usize = 2 * 2 * PAWN_CORR_SIZE;
 const CONT_HIST_LEN: usize = 12 * 64 * 6 * 64;
 const HIST_MAX: i32 = 16_384;
 const EVAL_NONE: i32 = 32_001;
 const NO_PREV_PIECE: u8 = 255;
 const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
+
+/// Lock-free atomic pawn history & pawn correction tables shared across Lazy SMP threads
+/// (Pawnocchio c8b8e60f: +7.45 Elo at 32T).
+pub struct SharedHistory {
+    pawn_hist: Box<[AtomicI16]>,
+    pawn_corr: Box<[AtomicI16]>,
+}
+
+impl Default for SharedHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedHistory {
+    pub fn new() -> Self {
+        let pawn_hist: Vec<AtomicI16> = (0..PAWN_HIST_LEN).map(|_| AtomicI16::new(0)).collect();
+        let pawn_corr: Vec<AtomicI16> = (0..PAWN_CORR_LEN).map(|_| AtomicI16::new(0)).collect();
+        Self {
+            pawn_hist: pawn_hist.into_boxed_slice(),
+            pawn_corr: pawn_corr.into_boxed_slice(),
+        }
+    }
+
+    pub fn clear(&self) {
+        for v in self.pawn_hist.iter() {
+            v.store(0, Ordering::Relaxed);
+        }
+        for v in self.pawn_corr.iter() {
+            v.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load_pawn_hist(&self, idx: usize) -> i32 {
+        self.pawn_hist[idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_pawn_hist(&self, idx: usize, bonus: i32) {
+        let clamped = bonus.clamp(-HIST_MAX, HIST_MAX);
+        let cur = self.pawn_hist[idx].load(Ordering::Relaxed) as i32;
+        let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
+            .clamp(-HIST_MAX, HIST_MAX) as i16;
+        self.pawn_hist[idx].store(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn pawn_corr_idx(side: usize, has_queens: usize, pawn_idx: usize) -> usize {
+        ((side * 2 + has_queens) * PAWN_CORR_SIZE) + pawn_idx
+    }
+
+    #[inline]
+    pub fn load_pawn_corr(&self, side: usize, has_queens: usize, pawn_idx: usize) -> i32 {
+        self.pawn_corr[Self::pawn_corr_idx(side, has_queens, pawn_idx)].load(Ordering::Relaxed)
+            as i32
+    }
+
+    #[inline]
+    pub fn update_pawn_corr(
+        &self,
+        side: usize,
+        has_queens: usize,
+        pawn_idx: usize,
+        residual: i32,
+        weight: i32,
+    ) {
+        let idx = Self::pawn_corr_idx(side, has_queens, pawn_idx);
+        let cur = self.pawn_corr[idx].load(Ordering::Relaxed) as i32;
+        let target = residual * 256;
+        let next = ((cur * (256 - weight) + target * weight) / 256)
+            .clamp(-16_384, 16_384) as i16;
+        self.pawn_corr[idx].store(next, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct SearchParams {
@@ -130,6 +207,7 @@ type ThreatHistTable = [[[[[i16; 2]; 2]; 64]; 64]; 2];
 pub struct TacticalSearcher {
     weights: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
+    shared_hist: Arc<SharedHistory>,
     tb: Option<Arc<SyzygyTablebase>>,
     finny: Box<FinnyTable>,
     acc_stack: Vec<Accumulator>,
@@ -149,8 +227,6 @@ pub struct TacticalSearcher {
     cont_hist4: Box<[i16]>,
     cont_hist6: Box<[i16]>,
     low_ply_hist: Box<[[[i16; 64]; 64]; 4]>,
-    pawn_hist: Box<[i16]>,
-    pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
     non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
     major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
@@ -191,11 +267,6 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("low_ply_hist ply count");
-        let pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
-            vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
-                .into_boxed_slice()
-                .try_into()
-                .expect("pawn_corr side count");
         let non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
             vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
                 .into_boxed_slice()
@@ -225,6 +296,7 @@ impl TacticalSearcher {
         Self {
             weights,
             tt,
+            shared_hist: Arc::new(SharedHistory::new()),
             tb: None,
             finny: Box::new(FinnyTable::new()),
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
@@ -244,8 +316,6 @@ impl TacticalSearcher {
             cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist6: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             low_ply_hist,
-            pawn_hist: vec![0i16; 512 * 12 * 64].into_boxed_slice(),
-            pawn_corr,
             non_pawn_corr,
             major_corr,
             minor_corr,
@@ -276,9 +346,18 @@ impl TacticalSearcher {
         }
     }
 
+    pub fn with_shared_history(mut self, shared_hist: Arc<SharedHistory>) -> Self {
+        self.shared_hist = shared_hist;
+        self
+    }
+
     pub fn with_thread_idx(mut self, idx: usize) -> Self {
         self.smp_thread_idx = idx;
         self
+    }
+
+    pub fn thread_idx(&self) -> usize {
+        self.smp_thread_idx
     }
 
     pub fn set_thread_idx(&mut self, idx: usize) {
@@ -686,11 +765,15 @@ impl TacticalSearcher {
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
 
-        const SKIP_SIZE: [usize; 20] = [
+        const SKIP_SIZE: [usize; 48] = [
             1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+            1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4,
+            5, 5, 5, 5, 5, 5, 6, 6,
         ];
-        const SKIP_PHASE: [usize; 20] = [
+        const SKIP_PHASE: [usize; 48] = [
             0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
+            1, 0, 2, 3, 0, 1, 3, 4, 5, 0, 1, 2, 4, 5, 6, 7, 0, 1, 2, 3,
+            0, 2, 4, 6, 8, 1, 0, 3,
         ];
         let base_window = if self.smp_thread_idx == 0 {
             10i32
@@ -1179,7 +1262,7 @@ impl TacticalSearcher {
             } else {
                 0
             };
-            let corr = (self.pawn_corr[side_i][has_queens][pawn_idx] as i32) / 256
+            let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
                 + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
                 + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
                 + (self.major_corr[side_i][major_idx] as i32) / 384
@@ -1718,7 +1801,9 @@ impl TacticalSearcher {
                     0
                 };
                 let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
-                let pawn_h = self.pawn_hist[pawn_h_base + cur_pc12 * 64 + mv.to().index()] as i32;
+                let pawn_h = self
+                    .shared_hist
+                    .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
                 main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
             } else {
                 0
@@ -1806,6 +1891,11 @@ impl TacticalSearcher {
                 let base_r_1024 =
                     lmr_table_1024()[depth.min(63) as usize][moves_searched.min(63)];
                 let is_killer_or_cm = mv == k0 || mv == k1 || mv == countermove;
+                let smp_lmr_offset = if self.smp_thread_idx > 0 {
+                    ((self.smp_thread_idx % 5) as i32 - 2) * 32
+                } else {
+                    0
+                };
                 let r_1024 = if !is_tactical {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
@@ -1832,6 +1922,7 @@ impl TacticalSearcher {
                         + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
+                        + smp_lmr_offset
                         - (hist_score * 1024 / self.params.lmr_hist_div).clamp(-2048, 2048)
                 } else if !mv.is_promotion() {
                     let cap_h =
@@ -2015,8 +2106,8 @@ impl TacticalSearcher {
                                 );
                             }
                             let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
-                            update_hist_i16(
-                                &mut self.pawn_hist[pawn_h_base + cur_pc12 * 64 + mv.to().index()],
+                            self.shared_hist.update_pawn_hist(
+                                pawn_h_base + cur_pc12 * 64 + mv.to().index(),
                                 bonus,
                             );
 
@@ -2072,9 +2163,8 @@ impl TacticalSearcher {
                                     );
                                 }
                                 let q_pc12 = side_i * 6 + qp6 as usize;
-                                update_hist_i16(
-                                    &mut self.pawn_hist
-                                        [pawn_h_base + q_pc12 * 64 + qmv.to().index()],
+                                self.shared_hist.update_pawn_hist(
+                                    pawn_h_base + q_pc12 * 64 + qmv.to().index(),
                                     -bonus,
                                 );
                                 if prev_pc12 < 12 {
@@ -2188,11 +2278,8 @@ impl TacticalSearcher {
                 let residual = (best_score - static_eval_here).clamp(-1_024, 1_024);
                 let weight =
                     ((depth as i32) * (depth as i32) + 2 * (depth as i32) + 1).min(128);
-                update_corr_entry(
-                    &mut self.pawn_corr[side_i][has_queens][pawn_idx],
-                    residual,
-                    weight,
-                );
+                self.shared_hist
+                    .update_pawn_corr(side_i, has_queens, pawn_idx, residual, weight);
                 let np_weight = (weight * 3 / 4).max(1);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
                 update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
@@ -2316,7 +2403,7 @@ impl TacticalSearcher {
             let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
             let mat_scaled = (raw_stand_pat * (224 + material_units(pos))) / 280;
             let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
-            let p_corr = (self.pawn_corr[side_i][has_queens][pawn_idx] as i32) / 256;
+            let p_corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256;
             p_corr_abs = p_corr.abs();
             stand_pat = (scaled + p_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             if let Some(entry) = tt_hit {
@@ -2575,8 +2662,9 @@ impl TacticalSearcher {
                 .piece_on(mv.from())
                 .map(|(_, p)| p.index())
                 .unwrap_or(Piece::Pawn.index());
-            let pawn_h =
-                self.pawn_hist[pawn_h_base + (side_i * 6 + cur_p6) * 64 + mv.to().index()] as i32;
+            let pawn_h = self
+                .shared_hist
+                .load_pawn_hist(pawn_h_base + (side_i * 6 + cur_p6) * 64 + mv.to().index());
             let cont_h = if prev_pc12 < 12 {
                 self.cont_hist[cont_hist_idx(
                     prev_pc12 as usize,
@@ -2719,9 +2807,9 @@ impl TacticalSearcher {
                     .piece_on(mv.from())
                     .map(|(_, p)| p.index())
                     .unwrap_or(Piece::Pawn.index());
-                let pawn_h = self.pawn_hist
-                    [pawn_h_base + (side_i * 6 + cur_p6) * 64 + mv.to().index()]
-                    as i32;
+                let pawn_h = self
+                    .shared_hist
+                    .load_pawn_hist(pawn_h_base + (side_i * 6 + cur_p6) * 64 + mv.to().index());
                 let cont_h = if prev_pc12 < 12 {
                     self.cont_hist[cont_hist_idx(
                         prev_pc12 as usize,

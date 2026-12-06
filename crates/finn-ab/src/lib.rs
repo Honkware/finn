@@ -9,7 +9,7 @@ pub use nnue::{
     threat_feature, threat_sq_bucket, write_nnue_file,
 };
 pub use search::{
-    MATE_SCORE, MATE_THRESHOLD, MAX_PLY, QsResult, TacticalProbe, TacticalSearcher, see_ge,
-    static_exchange_eval,
+    MATE_SCORE, MATE_THRESHOLD, MAX_PLY, QsResult, SharedHistory, TacticalProbe, TacticalSearcher,
+    see_ge, static_exchange_eval,
 };
 pub use tt::{ProbeBound, TranspositionTable, TtEntry};
