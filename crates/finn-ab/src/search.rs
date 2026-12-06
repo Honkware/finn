@@ -1,5 +1,5 @@
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, Ordering};
 
 use finn_core::{
     Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase, TbOutcome,
@@ -253,6 +253,8 @@ pub struct TacticalSearcher {
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
     nmp_min_ply: usize,
+    root_move_nodes: Box<[u64; 4096]>,
+    root_node_frac_sink: Option<Arc<AtomicU16>>,
     params: SearchParams,
 }
 
@@ -342,8 +344,17 @@ impl TacticalSearcher {
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
             nmp_min_ply: 0,
+            root_move_nodes: vec![0u64; 4096]
+                .into_boxed_slice()
+                .try_into()
+                .expect("root_move_nodes size"),
+            root_node_frac_sink: None,
             params: SearchParams::from_env(),
         }
+    }
+
+    pub fn set_root_node_frac_sink(&mut self, sink: Option<Arc<AtomicU16>>) {
+        self.root_node_frac_sink = sink;
     }
 
     pub fn with_shared_history(mut self, shared_hist: Arc<SharedHistory>) -> Self {
@@ -734,6 +745,7 @@ impl TacticalSearcher {
         self.node_limit = u64::MAX;
         self.aborted = false;
         self.root_best_move = Move::NONE;
+        self.root_move_nodes.fill(0);
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
@@ -867,6 +879,13 @@ impl TacticalSearcher {
                 is_mate,
                 mate_plies,
             };
+            if let Some(sink) = &self.root_node_frac_sink {
+                let idx = (best_move.from().index() << 6) | best_move.to().index();
+                let frac_pm = ((self.root_move_nodes[idx].saturating_mul(1000))
+                    / self.nodes.max(1))
+                .min(1000) as u16;
+                sink.store(frac_pm, Ordering::Relaxed);
+            }
             on_depth(&iter_probe);
 
             if is_mate && (MATE_SCORE - best_score.abs()) <= cur_depth as i32 {
@@ -2016,6 +2035,7 @@ impl TacticalSearcher {
             self.move_to[ply + 1] = mv.to().index() as u8;
             self.laterality[ply + 1] = child_lat;
 
+            let root_nodes_before = if ply == 0 { self.nodes } else { 0 };
             let mut score;
             if moves_searched == 0 {
                 self.last_reduction[ply + 1] = 0;
@@ -2069,6 +2089,11 @@ impl TacticalSearcher {
 
             if self.aborted {
                 return 0;
+            }
+            if ply == 0 {
+                let idx = (mv.from().index() << 6) | mv.to().index();
+                self.root_move_nodes[idx] = self.root_move_nodes[idx]
+                    .saturating_add(self.nodes.saturating_sub(root_nodes_before));
             }
 
             moves_searched += 1;
