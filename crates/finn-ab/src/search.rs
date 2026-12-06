@@ -1160,7 +1160,8 @@ impl TacticalSearcher {
             && corrected_eval >= beta
             && has_non_pawn_material(pos, pos.side)
         {
-            let r = 3 + depth / 3 + ((corrected_eval - beta) / 200).clamp(0, 3) as u8;
+            let eval_r_cap = ((ply / 2) as i32).min(3);
+            let r = 3 + depth / 3 + ((corrected_eval - beta) / 200).clamp(0, eval_r_cap) as u8;
             let undo = pos.make_null_move();
             self.tt.prefetch(pos.hash);
             self.mark_acc_null(ply + 1, *pos);
@@ -1204,6 +1205,8 @@ impl TacticalSearcher {
                 if verified {
                     return if score >= MATE_THRESHOLD { beta } else { score };
                 }
+            } else if score >= beta - 57 && depth >= 2 {
+                depth -= 1;
             }
         }
 
