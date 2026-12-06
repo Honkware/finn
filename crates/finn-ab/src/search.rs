@@ -7,6 +7,7 @@ use finn_core::{
 };
 
 use crate::nnue::{Accumulator, FinnyTable, NnueWeights};
+use crate::oracle::{InteriorOracle, OracleConfig};
 use crate::tt::{ProbeBound, TT_EVAL_NONE, TranspositionTable, score_from_tt, score_to_tt};
 
 pub const MATE_SCORE: i32 = 30_000;
@@ -208,6 +209,8 @@ pub struct TacticalSearcher {
     weights: Arc<NnueWeights>,
     tt: Arc<TranspositionTable>,
     shared_hist: Arc<SharedHistory>,
+    oracle: Option<Arc<InteriorOracle>>,
+    oracle_cfg: OracleConfig,
     tb: Option<Arc<SyzygyTablebase>>,
     finny: Box<FinnyTable>,
     acc_stack: Vec<Accumulator>,
@@ -299,6 +302,8 @@ impl TacticalSearcher {
             weights,
             tt,
             shared_hist: Arc::new(SharedHistory::new()),
+            oracle: None,
+            oracle_cfg: OracleConfig::default(),
             tb: None,
             finny: Box::new(FinnyTable::new()),
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
@@ -360,6 +365,13 @@ impl TacticalSearcher {
     pub fn with_shared_history(mut self, shared_hist: Arc<SharedHistory>) -> Self {
         self.shared_hist = shared_hist;
         self
+    }
+
+    pub fn set_oracle(&mut self, oracle: Option<Arc<InteriorOracle>>) {
+        if let Some(ref o) = oracle {
+            self.oracle_cfg = o.config();
+        }
+        self.oracle = oracle;
     }
 
     pub fn with_thread_idx(mut self, idx: usize) -> Self {
@@ -1293,6 +1305,48 @@ impl TacticalSearcher {
         let static_eval_here = corrected_eval;
         self.static_evals[ply] = static_eval_here;
 
+        // Asynchronous Blackwell interior oracle: single-cache-line probe + drop-on-full enqueue.
+        let oracle_hit = if !in_check
+            && excluded == Move::NONE
+            && let Some(ref oracle) = self.oracle
+            && (ply == 0
+                || (depth >= self.oracle_cfg.min_depth && ply <= self.oracle_cfg.max_probe_ply))
+        {
+            match oracle.probe(pos.hash) {
+                Some(hit) => Some(hit),
+                None => {
+                    if ply > 0
+                        && depth >= self.oracle_cfg.min_depth
+                        && ply <= self.oracle_cfg.max_enqueue_ply
+                    {
+                        oracle.try_enqueue(self.smp_thread_idx, pos);
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref hit) = oracle_hit
+            && self.oracle_cfg.val_clamp_cp > 0
+            && corrected_eval != EVAL_NONE
+            && corrected_eval.abs() < 900
+            && (hit.v_cp as i32).abs() < 1200
+        {
+            let base_w = if material_units(pos) >= 30 {
+                self.oracle_cfg.val_mg_pct
+            } else {
+                self.oracle_cfg.val_eg_pct
+            };
+            let sigma_scale = if hit.sigma > 0.40 { 65 } else { 100 };
+            let w_pct = (base_w * sigma_scale) / 100;
+            let clamp_cp = self.oracle_cfg.val_clamp_cp;
+            let gpu_res =
+                (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
+            corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+        }
+
         // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
         if !is_pv
             && !in_check
@@ -1664,6 +1718,7 @@ impl TacticalSearcher {
                         (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
                     if !is_pv
                         && !in_check
+                        && oracle_hit.is_none()
                         && best_score > -MATE_THRESHOLD
                         && moves_searched > 0
                         && depth <= 8
@@ -1720,6 +1775,18 @@ impl TacticalSearcher {
                             list.as_slice(),
                             &mut scores[..n],
                         );
+                        if let Some(ref hit) = oracle_hit
+                            && self.oracle_cfg.policy_order_scale > 0.0
+                        {
+                            let scale = self.oracle_cfg.policy_order_scale;
+                            for (mv, sc) in list.as_slice()[..n].iter().zip(scores[..n].iter_mut())
+                            {
+                                let p = hit.move_prior(*mv, pos.side);
+                                if p > 0.01 {
+                                    *sc += (p * scale) as i32;
+                                }
+                            }
+                        }
                         n
                     }
                 }
@@ -1815,7 +1882,9 @@ impl TacticalSearcher {
             } else {
                 Piece::Pawn.index()
             };
-            let prior_protected = ply == 0 && self.root_prior(mv) >= HIGH_PRIOR_THRESHOLD;
+            let oracle_move_prior = oracle_hit.map(|h| h.move_prior(mv, pos.side));
+            let prior_protected = (ply == 0 && self.root_prior(mv) >= HIGH_PRIOR_THRESHOLD)
+                || oracle_move_prior.is_some_and(|p| p >= 0.25);
             let f_thr = usize::from((opp_threats & mv.from().bit()) != 0);
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
 
@@ -2024,6 +2093,14 @@ impl TacticalSearcher {
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
                         + smp_lmr_offset
+                        + if let Some(p) = oracle_move_prior
+                            && self.oracle_cfg.policy_lmr_scale > 0.0
+                        {
+                            (-((p / 0.06).log2()) * self.oracle_cfg.policy_lmr_scale)
+                                .clamp(-1024.0, 640.0) as i32
+                        } else {
+                            0
+                        }
                         - (hist_score * 1024 / self.params.lmr_hist_div).clamp(-2048, 2048)
                 } else if !mv.is_promotion() {
                     let cap_h =

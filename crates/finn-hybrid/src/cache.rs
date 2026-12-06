@@ -183,7 +183,6 @@ impl NeuralCache {
             let s2 = slot.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 let eval = unpack_eval([e0, e1, e2, e3]);
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(CachedEval { eval, top_priors });
             }
         }
@@ -291,7 +290,8 @@ mod tests {
         assert_eq!(hit.eval, eval_t1);
         assert_eq!(hit.top_priors[0], (12, 16_384));
         assert_eq!(hit.top_priors[1], (45, 8_192));
-        assert_eq!(cache.hits(), 1);
+        // Probe is strictly read-only to avoid cross-core MESI contention.
+        assert_eq!(cache.hits(), 0);
 
         let eval_t2 = EvalOut {
             wdl: [0.7, 0.2, 0.1],

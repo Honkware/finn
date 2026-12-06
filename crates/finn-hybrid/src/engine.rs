@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use finn_ab::{
-    MATE_THRESHOLD, NnueWeights, ProbeBound, SharedHistory, TacticalProbe, TacticalSearcher,
-    TranspositionTable,
+    InteriorOracle, MATE_THRESHOLD, NnueWeights, ProbeBound, SharedHistory, TacticalProbe,
+    TacticalSearcher, TranspositionTable, wdl_q_to_cp,
 };
 use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
@@ -405,6 +405,7 @@ pub struct HybridEngine {
     small_nnue: Option<Arc<NnueWeights>>,
     tt: Arc<TranspositionTable>,
     shared_hist: Arc<SharedHistory>,
+    oracle: Arc<InteriorOracle>,
     cache: Arc<NeuralCache>,
     tb: Arc<SyzygyTablebase>,
     mcgs: Arc<McgsSearch>,
@@ -468,6 +469,7 @@ impl HybridEngine {
     ) -> Self {
         let tt = Arc::new(TranspositionTable::new_parallel(config.hash_mb, config.cpu_threads));
         let shared_hist = Arc::new(SharedHistory::new());
+        let oracle = Arc::new(InteriorOracle::new(16));
         let cache = Arc::new(NeuralCache::new(config.cache_mb));
         let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
         let disagree_log = config
@@ -494,6 +496,7 @@ impl HybridEngine {
             small_nnue: None,
             tt,
             shared_hist,
+            oracle,
             cache,
             tb: Arc::new(tb),
             mcgs: Arc::new(mcgs),
@@ -583,6 +586,7 @@ impl HybridEngine {
             .reset();
         self.tt.clear_parallel(self.config.cpu_threads);
         self.shared_hist.clear();
+        self.oracle.clear();
         self.cache.clear();
         self.ab_pool
             .lock()
@@ -1472,67 +1476,24 @@ impl HybridEngine {
         let mut root_gpu_valid = false;
         let mut root_priors_vec: Vec<(Move, f32)> = Vec::new();
 
-        if use_gpu {
+        // Zero-stall t=0ms cache probe: use cached root priors immediately if already warm;
+        // otherwise launch CPU AB immediately and let the async Blackwell feeder warm root + interior.
+        if use_gpu
+            && let Some(cached) = self.cache.probe(root_pos.hash)
+        {
             let mut priors_buf = Vec::with_capacity(root_moves.len());
-            if let Some(cached) = self.cache.probe(root_pos.hash)
-                && cached.eval.tier >= 2
-            {
-                cached.expand_priors(root_moves, root_pos.side, &mut priors_buf);
-                root_gpu_q = (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
-                root_sigma = cached.eval.uncertainty;
-                root_entropy = cached.eval.policy_entropy;
-                root_mlh = cached.eval.mlh;
-                root_gpu_valid = true;
-                cache_hits += 1;
-                root_priors_vec = root_moves
-                    .iter()
-                    .copied()
-                    .zip(priors_buf.iter().copied())
-                    .collect();
-            } else {
-                let mut planes = [0u8; PLANE_STRIDE];
-                encode_position_planes(root_history, &mut planes);
-                let mut evals = [EvalOut::default(); 1];
-                let mut policy = vec![0.0f32; POLICY_SIZE];
-                if self
-                    .backend
-                    .eval_tier1_batch(0, &planes, 1, &mut evals, &mut policy)
-                    .is_ok()
-                {
-                    tier1_evals += 1;
-                    let mut final_eval = evals[0];
-                    let slots = [final_eval.hidden_slot];
-                    let mut t2_evals = [EvalOut::default(); 1];
-                    let mut t2_policy = vec![0.0f32; POLICY_SIZE];
-                    if self
-                        .backend
-                        .eval_tier2_refine(0, &slots, &planes, 1, &mut t2_evals, &mut t2_policy)
-                        .is_ok()
-                    {
-                        tier2_evals += 1;
-                        final_eval = t2_evals[0];
-                        policy = t2_policy;
-                    }
-                    let top_priors = softmax_legal_policy(
-                        root_pos,
-                        root_moves,
-                        &policy,
-                        self.config.policy_temp * self.config.root_policy_temp_mult,
-                        &mut priors_buf,
-                    );
-                    self.cache.store(root_pos.hash, final_eval, top_priors);
-                    root_gpu_q = (final_eval.wdl[0] - final_eval.wdl[2]).clamp(-1.0, 1.0);
-                    root_sigma = final_eval.uncertainty;
-                    root_entropy = final_eval.policy_entropy;
-                    root_mlh = final_eval.mlh;
-                    root_gpu_valid = true;
-                    root_priors_vec = root_moves
-                        .iter()
-                        .copied()
-                        .zip(priors_buf.iter().copied())
-                        .collect();
-                }
-            }
+            cached.expand_priors(root_moves, root_pos.side, &mut priors_buf);
+            root_gpu_q = (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
+            root_sigma = cached.eval.uncertainty;
+            root_entropy = cached.eval.policy_entropy;
+            root_mlh = cached.eval.mlh;
+            root_gpu_valid = true;
+            cache_hits += 1;
+            root_priors_vec = root_moves
+                .iter()
+                .copied()
+                .zip(priors_buf.iter().copied())
+                .collect();
         }
 
         let neural_lmr_bias = if root_gpu_valid {
@@ -1634,11 +1595,176 @@ impl HybridEngine {
             };
 
         let root_pos_copy = *root_pos;
+        let gpu_t1_evals = Arc::new(AtomicU64::new(0));
+        let oracle_feeder_handle = if use_gpu {
+            self.oracle.reset_queues();
+            let backend = Arc::clone(&self.backend);
+            let oracle = Arc::clone(&self.oracle);
+            let cache = Arc::clone(&self.cache);
+            let stop_flag = Arc::clone(&local_stop);
+            let t1_counter = Arc::clone(&gpu_t1_evals);
+            let root_hist_owned: Vec<Position> = root_history.to_vec();
+            let root_moves_owned: Vec<Move> = root_moves.to_vec();
+            let policy_temp = self.config.policy_temp;
+            let root_policy_temp = self.config.policy_temp * self.config.root_policy_temp_mult;
+            let num_threads = threads;
+
+            Some(thread::spawn(move || {
+                const MAX_BATCH: usize = 64;
+                let mut planes_buf = vec![0u8; MAX_BATCH * PLANE_STRIDE];
+                let mut evals_buf = vec![EvalOut::default(); MAX_BATCH];
+                let mut policy_buf = vec![0.0f32; MAX_BATCH * POLICY_SIZE];
+                let mut priors_buf = Vec::with_capacity(64);
+                let mut batch: Vec<Position> = Vec::with_capacity(MAX_BATCH);
+                let mut extra: Vec<Position> = Vec::with_capacity(MAX_BATCH);
+                let mut moves = MoveList::new();
+
+                // 1. Warm root + up to 15 root children in a single <=16 CUDA Graph bucket at t=0ms.
+                if !stop_flag.load(Ordering::Acquire) && oracle.probe(root_pos_copy.hash).is_none() {
+                    let mut warm_positions: Vec<Position> = Vec::with_capacity(16);
+                    let mut child_hist: Vec<Position> = Vec::with_capacity(root_hist_owned.len() + 1);
+                    warm_positions.push(root_pos_copy);
+                    let root_arr: &mut [u8; PLANE_STRIDE] =
+                        (&mut planes_buf[..PLANE_STRIDE]).try_into().expect("plane stride");
+                    encode_position_planes(&root_hist_owned, root_arr);
+
+                    for &mv in root_moves_owned.iter().take(15) {
+                        let mut child = root_pos_copy;
+                        child.make_move(mv);
+                        let slot_i = warm_positions.len();
+                        child_hist.clear();
+                        child_hist.extend_from_slice(&root_hist_owned);
+                        child_hist.push(child);
+                        let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                            [slot_i * PLANE_STRIDE..(slot_i + 1) * PLANE_STRIDE])
+                            .try_into()
+                            .expect("plane stride");
+                        encode_position_planes(&child_hist, dst);
+                        warm_positions.push(child);
+                    }
+                    let b_len = warm_positions.len();
+                    if backend
+                        .eval_tier1_batch(
+                            0,
+                            &planes_buf[..b_len * PLANE_STRIDE],
+                            b_len,
+                            &mut evals_buf[..b_len],
+                            &mut policy_buf[..b_len * POLICY_SIZE],
+                        )
+                        .is_ok()
+                    {
+                        t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
+                        for (i, pos) in warm_positions.iter().enumerate() {
+                            let e = evals_buf[i];
+                            let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                            let (mv_slice, temp) = if i == 0 {
+                                (root_moves_owned.as_slice(), root_policy_temp)
+                            } else {
+                                moves.clear();
+                                pos.generate_legal_moves(&mut moves);
+                                (moves.as_slice(), policy_temp)
+                            };
+                            let top_priors =
+                                softmax_legal_policy(pos, mv_slice, p_slice, temp, &mut priors_buf);
+                            let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                            oracle.store(
+                                pos.hash,
+                                wdl_q_to_cp(q),
+                                e.uncertainty,
+                                e.policy_entropy,
+                                e.tier,
+                                &top_priors,
+                            );
+                            if i == 0 {
+                                cache.store(pos.hash, e, top_priors);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Continuous interior batch loop draining lock-free per-thread SPSC rings.
+                while !stop_flag.load(Ordering::Acquire) {
+                    oracle.drain_batch(num_threads, &mut batch, MAX_BATCH);
+                    if batch.is_empty() {
+                        thread::sleep(Duration::from_micros(200));
+                        continue;
+                    }
+                    if batch.len() < 16 && !stop_flag.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_micros(250));
+                        let rem = MAX_BATCH - batch.len();
+                        if rem > 0 {
+                            oracle.drain_batch(num_threads, &mut extra, rem);
+                            batch.extend_from_slice(&extra);
+                        }
+                    }
+                    if stop_flag.load(Ordering::Acquire) {
+                        for pos in &batch {
+                            oracle.clear_inflight(pos.hash);
+                        }
+                        break;
+                    }
+                    let b_len = batch.len();
+                    for (i, pos) in batch.iter().enumerate() {
+                        let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                            [i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE])
+                            .try_into()
+                            .expect("plane stride");
+                        encode_position_planes(std::slice::from_ref(pos), dst);
+                    }
+                    if backend
+                        .eval_tier1_batch(
+                            0,
+                            &planes_buf[..b_len * PLANE_STRIDE],
+                            b_len,
+                            &mut evals_buf[..b_len],
+                            &mut policy_buf[..b_len * POLICY_SIZE],
+                        )
+                        .is_err()
+                    {
+                        for pos in &batch {
+                            oracle.clear_inflight(pos.hash);
+                        }
+                        break;
+                    }
+                    t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
+                    for (i, pos) in batch.iter().enumerate() {
+                        let e = evals_buf[i];
+                        let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
+                        moves.clear();
+                        pos.generate_legal_moves(&mut moves);
+                        let top_priors = softmax_legal_policy(
+                            pos,
+                            moves.as_slice(),
+                            p_slice,
+                            policy_temp,
+                            &mut priors_buf,
+                        );
+                        let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                        oracle.store(
+                            pos.hash,
+                            wdl_q_to_cp(q),
+                            e.uncertainty,
+                            e.policy_entropy,
+                            e.tier,
+                            &top_priors,
+                        );
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         for tid in 0..threads {
             let nnue = Arc::clone(&self.nnue);
             let small_nnue = self.small_nnue.clone();
             let tt = Arc::clone(&self.tt);
             let shared_hist = Arc::clone(&self.shared_hist);
+            let oracle_ref = if use_gpu {
+                Some(Arc::clone(&self.oracle))
+            } else {
+                None
+            };
             let tb = Arc::clone(&self.tb);
             let pinned_ab = Arc::clone(&self.pinned_ab);
             let hashes_ref = Arc::clone(&rev_hashes);
@@ -1662,6 +1788,7 @@ impl HybridEngine {
                     });
                 searcher.set_thread_idx(tid);
                 searcher.set_small_nnue(small_nnue);
+                searcher.set_oracle(oracle_ref);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
                 if tid == 0 {
                     searcher.set_root_node_frac_sink(Some(Arc::clone(&node_frac_ref)));
@@ -1841,6 +1968,18 @@ impl HybridEngine {
         }
         local_stop.store(true, Ordering::Release);
         self.worker_pool.wait_all();
+        if let Some(handle) = oracle_feeder_handle {
+            let _ = handle.join();
+        }
+        tier1_evals = tier1_evals.saturating_add(gpu_t1_evals.load(Ordering::Relaxed));
+        if use_gpu
+            && !root_gpu_valid
+            && let Some(cached) = self.cache.probe(root_pos.hash)
+        {
+            root_gpu_q = (cached.eval.wdl[0] - cached.eval.wdl[2]).clamp(-1.0, 1.0);
+            root_mlh = cached.eval.mlh;
+            root_gpu_valid = true;
+        }
 
         for (i, slot) in worker_slots.iter().enumerate() {
             snap_buf[i] = unpack_best(slot.packed_best.load(Ordering::Acquire));

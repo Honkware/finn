@@ -1,4 +1,5 @@
 pub mod nnue;
+pub mod oracle;
 pub mod search;
 pub mod tt;
 
@@ -8,6 +9,7 @@ pub use nnue::{
     eval_scalar_f32, eval_scalar_i32, half_ps_feature, load_nnue_file, orient_square,
     threat_feature, threat_sq_bucket, write_nnue_file,
 };
+pub use oracle::{InteriorOracle, ORACLE_TOP_K, OracleConfig, OracleHit, wdl_q_to_cp};
 pub use search::{
     MATE_SCORE, MATE_THRESHOLD, MAX_PLY, QsResult, SharedHistory, TacticalProbe, TacticalSearcher,
     see_ge, static_exchange_eval,
