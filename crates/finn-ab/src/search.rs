@@ -530,6 +530,93 @@ impl TacticalSearcher {
         self.weights.evaluate_position(pos)
     }
 
+    /// Evaluates `pos` using the thread's Finny-cached root accumulator (avoids full 8 KiB refresh).
+    pub fn eval_cp_cached(&mut self, pos: &Position) -> i32 {
+        self.acc_stack[0].refresh_cached(pos, &self.weights, &mut self.finny);
+        self.weights
+            .evaluate_bucket(&self.acc_stack[0], pos.side, pos.occupancy().count_ones())
+    }
+
+    /// Probes the transposition table best move for `hash` (or `Move::NONE`).
+    #[inline]
+    pub fn tt_best_move(&self, hash: u64) -> Move {
+        self.tt.probe(hash).map_or(Move::NONE, |e| e.best_move)
+    }
+
+    /// Clears per-game search heuristic tables once between independent self-play games.
+    pub fn clear_game_state(&mut self) {
+        self.killers = [[Move::NONE; 2]; MAX_PLY];
+        for r in self.countermoves.iter_mut() {
+            r.fill(Move::NONE);
+        }
+        for s in self.threat_hist.iter_mut() {
+            for f in s.iter_mut() {
+                for t in f.iter_mut() {
+                    for ft in t.iter_mut() {
+                        ft.fill(0);
+                    }
+                }
+            }
+        }
+        for p in self.low_ply_hist.iter_mut() {
+            for f in p.iter_mut() {
+                f.fill(0);
+            }
+        }
+        for a in self.capture_hist.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    c.fill(0);
+                }
+            }
+        }
+        self.cont_hist.fill(0);
+        self.cont_hist2.fill(0);
+        self.cont_hist4.fill(0);
+        self.cont_hist6.fill(0);
+        for s in self.non_pawn_corr.iter_mut() {
+            for c in s.iter_mut() {
+                c.fill(0);
+            }
+        }
+        for s in self.major_corr.iter_mut() {
+            s.fill(0);
+        }
+        for s in self.minor_corr.iter_mut() {
+            s.fill(0);
+        }
+        for r in self.cont_corr.iter_mut() {
+            r.fill(0);
+        }
+        for r in self.cont_corr2.iter_mut() {
+            r.fill(0);
+        }
+    }
+
+    /// Returns up to `k` top root moves sorted by root subtree node share from the last probe.
+    pub fn top_root_moves(&self, pos: &Position, best_move: Move, k: usize) -> Vec<(Move, u64)> {
+        let mut legal = MoveList::new();
+        pos.generate_legal_moves(&mut legal);
+        let mut scored: Vec<(Move, u64)> = Vec::with_capacity(legal.len());
+        for &mv in legal.as_slice() {
+            let idx = ((mv.from().0 as usize) << 6) | (mv.to().0 as usize);
+            let mut n = self.root_move_nodes[idx];
+            if mv == best_move && n == 0 {
+                n = 1;
+            }
+            if n > 0 {
+                scored.push((mv, n));
+            }
+        }
+        scored.sort_unstable_by(|a, b| {
+            let a_best = a.0 == best_move;
+            let b_best = b.0 == best_move;
+            b_best.cmp(&a_best).then_with(|| b.1.cmp(&a.1))
+        });
+        scored.truncate(k);
+        scored
+    }
+
     /// Smooth sigmoid mapping centipawns to `[-1.0, +1.0]` expected value.
     #[inline]
     pub fn cp_to_wdl_q(cp: i32) -> f32 {
@@ -585,6 +672,26 @@ impl TacticalSearcher {
         self.probe_tactical_with_priors(pos, depth, max_nodes, stop, &[])
     }
 
+    /// Self-play tactical probe with full game-history repetition detection and soft-node stopping.
+    /// Completes the current depth iteration and exits cleanly once `nodes >= soft_nodes`,
+    /// avoiding wasted mid-iteration aborts at `hard_nodes`.
+    pub fn probe_tactical_with_history(
+        &mut self,
+        pos: &Position,
+        history_hashes: &[u64],
+        depth: u8,
+        soft_nodes: u64,
+        hard_nodes: u64,
+        stop: &AtomicBool,
+    ) -> TacticalProbe {
+        self.root_parent_hash = None;
+        self.root_history_hashes.clear();
+        self.root_history_hashes.extend_from_slice(history_hashes);
+        let res = self.probe_tactical_inner(pos, depth, soft_nodes, hard_nodes, stop, &[], true);
+        self.root_history_hashes.clear();
+        res
+    }
+
     /// GPU-prior-guided tactical probe: boosts root move ordering from neural policy priors
     /// and shields high-prior quiet moves (`prior >= 0.15`) from LMR/LMP pruning.
     pub fn probe_tactical_with_priors(
@@ -595,6 +702,20 @@ impl TacticalSearcher {
         stop: &AtomicBool,
         priors: &[(Move, f32)],
     ) -> TacticalProbe {
+        self.probe_tactical_inner(pos, depth, 0, max_nodes, stop, priors, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_tactical_inner(
+        &mut self,
+        pos: &Position,
+        depth: u8,
+        soft_nodes: u64,
+        max_nodes: u64,
+        stop: &AtomicBool,
+        priors: &[(Move, f32)],
+        track_root_nodes: bool,
+    ) -> TacticalProbe {
         let mut board = *pos;
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
@@ -604,7 +725,9 @@ impl TacticalSearcher {
         self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
         self.laterality = [0; MAX_PLY + 4];
         self.nmp_min_ply = 0;
-        self.decay_history();
+        if max_nodes > 4_000 {
+            self.decay_history();
+        }
 
         self.root_priors.clear();
         self.root_priors.extend_from_slice(priors);
@@ -613,6 +736,9 @@ impl TacticalSearcher {
         self.node_limit = max_nodes.max(1);
         self.aborted = false;
         self.root_best_move = Move::NONE;
+        if track_root_nodes {
+            self.root_move_nodes.fill(0);
+        }
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
@@ -707,6 +833,11 @@ impl TacticalSearcher {
                 if plies <= cur_depth as i32 {
                     break;
                 }
+            }
+
+            // Soft-node budget: exit cleanly at iteration boundary to avoid mid-iteration waste.
+            if soft_nodes > 0 && self.nodes >= soft_nodes {
+                break;
             }
         }
 
@@ -1831,6 +1962,7 @@ impl TacticalSearcher {
 
             let mut move_idx = 0usize;
             while move_idx < len {
+                let mut stage3_score: Option<i32> = None;
                 let mv = match stage {
                     0 | 2 => {
                         let m = list.as_slice()[move_idx];
@@ -1875,6 +2007,7 @@ impl TacticalSearcher {
                     3 => {
                         pick_best_move(&mut list.as_mut_slice()[..len], &mut scores[..len], move_idx);
                         let candidate = list.as_slice()[move_idx];
+                        let sc = scores[move_idx];
                         move_idx += 1;
                         if candidate == excluded
                             || candidate == tried_tt
@@ -1882,6 +2015,7 @@ impl TacticalSearcher {
                         {
                             continue;
                         }
+                        stage3_score = Some(sc);
                         candidate
                     }
                     _ => {
@@ -1915,54 +2049,65 @@ impl TacticalSearcher {
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
 
             let hist_score = if !is_tactical {
-                let main_h =
-                    self.threat_hist[side_i][mv.from().index()][mv.to().index()][f_thr][t_thr]
-                        as i32;
-                let cont_h = if prev_pc12 < 12 {
-                    self.cont_hist[cont_hist_idx(
-                        prev_pc12 as usize,
-                        prev_to,
-                        cur_p6,
-                        mv.to().index(),
-                    )] as i32
+                if let Some(s3) = stage3_score
+                    && oracle_hit.is_none()
+                {
+                    let low_h = if ply < 4 {
+                        (self.low_ply_hist[ply][mv.from().index()][mv.to().index()] as i32) * 2
+                    } else {
+                        0
+                    };
+                    s3 - low_h
                 } else {
-                    0
-                };
-                let cont_h2 = if prev2_pc12 < 12 {
-                    self.cont_hist2[cont_hist_idx(
-                        prev2_pc12 as usize,
-                        prev2_to,
-                        cur_p6,
-                        mv.to().index(),
-                    )] as i32
-                } else {
-                    0
-                };
-                let cont_h4 = if prev4_pc12 < 12 {
-                    self.cont_hist4[cont_hist_idx(
-                        prev4_pc12 as usize,
-                        prev4_to,
-                        cur_p6,
-                        mv.to().index(),
-                    )] as i32
-                } else {
-                    0
-                };
-                let cont_h6 = if prev6_pc12 < 12 {
-                    self.cont_hist6[cont_hist_idx(
-                        prev6_pc12 as usize,
-                        prev6_to,
-                        cur_p6,
-                        mv.to().index(),
-                    )] as i32
-                } else {
-                    0
-                };
-                let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
-                let pawn_h = self
-                    .shared_hist
-                    .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
-                main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
+                    let main_h =
+                        self.threat_hist[side_i][mv.from().index()][mv.to().index()][f_thr][t_thr]
+                            as i32;
+                    let cont_h = if prev_pc12 < 12 {
+                        self.cont_hist[cont_hist_idx(
+                            prev_pc12 as usize,
+                            prev_to,
+                            cur_p6,
+                            mv.to().index(),
+                        )] as i32
+                    } else {
+                        0
+                    };
+                    let cont_h2 = if prev2_pc12 < 12 {
+                        self.cont_hist2[cont_hist_idx(
+                            prev2_pc12 as usize,
+                            prev2_to,
+                            cur_p6,
+                            mv.to().index(),
+                        )] as i32
+                    } else {
+                        0
+                    };
+                    let cont_h4 = if prev4_pc12 < 12 {
+                        self.cont_hist4[cont_hist_idx(
+                            prev4_pc12 as usize,
+                            prev4_to,
+                            cur_p6,
+                            mv.to().index(),
+                        )] as i32
+                    } else {
+                        0
+                    };
+                    let cont_h6 = if prev6_pc12 < 12 {
+                        self.cont_hist6[cont_hist_idx(
+                            prev6_pc12 as usize,
+                            prev6_to,
+                            cur_p6,
+                            mv.to().index(),
+                        )] as i32
+                    } else {
+                        0
+                    };
+                    let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+                    let pawn_h = self
+                        .shared_hist
+                        .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
+                    main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
+                }
             } else {
                 0
             };
