@@ -120,20 +120,20 @@ struct SearchParams {
 impl SearchParams {
     fn from_env() -> Self {
         let mut p = Self {
-            rfp_d: 72,
-            rfp_imp: 52,
-            rfp_ow: 18,
-            razor_d: 220,
-            nmp_div: 200,
-            probcut_m: 200,
-            lmr_hist_div: 10_000,
-            lmr_cut: 1024,
-            lmr_noimp: 768,
-            fp_base: 115,
-            fp_d: 85,
-            hist_prune_m: 2_400,
-            see_quiet_m: 50,
-            see_cap_m: 85,
+            rfp_d: 75,
+            rfp_imp: 48,
+            rfp_ow: 19,
+            razor_d: 216,
+            nmp_div: 194,
+            probcut_m: 188,
+            lmr_hist_div: 9_768,
+            lmr_cut: 976,
+            lmr_noimp: 783,
+            fp_base: 113,
+            fp_d: 91,
+            hist_prune_m: 2_412,
+            see_quiet_m: 45,
+            see_cap_m: 75,
         };
         if let Ok(raw) = std::env::var("FINN_TUNE_PARAMS") {
             for item in raw.split(',') {
