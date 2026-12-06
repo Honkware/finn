@@ -26,7 +26,7 @@ from train.models.looped_smolgen import (
     POLICY_SIZE,
     export_finn_weights,
 )
-from train.muon import MuonAdamW
+from train.muon import MuonAdamW, apply_qk_clip
 
 
 @dataclass(slots=True, frozen=True)
@@ -612,6 +612,10 @@ class _CudaBatchPrefetcher:
         self._resample_pending = False
 
         self._stream = torch.cuda.Stream(device=device)
+        self._num_slots = 3
+        self._slot_cursor = 0
+        self._pin_slots: list[dict[str, torch.Tensor]] = [{} for _ in range(self._num_slots)]
+        self._slot_copy_events: list[torch.cuda.Event | None] = [None] * self._num_slots
         self._queue: queue.Queue[
             tuple[TrainingBatch | BaseException, torch.cuda.Event | None]
         ] = queue.Queue(maxsize=2)
@@ -622,6 +626,24 @@ class _CudaBatchPrefetcher:
         ) = None
         self._thread = threading.Thread(target=self._run, name="finn-cuda-prefetch", daemon=True)
         self._thread.start()
+
+    def _gather_into_pinned(
+        self,
+        slot: dict[str, torch.Tensor],
+        key: str,
+        src: torch.Tensor,
+        idx: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz = int(idx.shape[0])
+        cap = max(self._batch_size, bsz)
+        want_shape = (cap, *src.shape[1:])
+        buf = slot.get(key)
+        if buf is None or buf.dtype != src.dtype or buf.shape[1:] != src.shape[1:] or buf.shape[0] < bsz:
+            buf = torch.empty(want_shape, dtype=src.dtype, pin_memory=True)
+            slot[key] = buf
+        view = buf[:bsz]
+        torch.index_select(src, 0, idx, out=view)
+        return view
 
     def set_sampling(
         self,
@@ -732,21 +754,32 @@ class _CudaBatchPrefetcher:
                 idx = self._perm[self._cursor : end]
                 self._cursor = end
 
+                slot_id = self._slot_cursor
+                self._slot_cursor = (slot_id + 1) % self._num_slots
+                prev_copy_ev = self._slot_copy_events[slot_id]
+                if prev_copy_ev is not None:
+                    prev_copy_ev.synchronize()
+                slot = self._pin_slots[slot_id]
+
                 ds = self._dataset
-                wdl_h = ds.wdl[idx].pin_memory()
-                pol_h = ds.policy[idx].pin_memory()
-                mlh_h = ds.mlh[idx].pin_memory()
-                weight_h = ds.weight[idx].pin_memory()
-                pol_prob_h = ds.policy_prob[idx].pin_memory() if ds.policy_prob is not None else None
+                wdl_h = self._gather_into_pinned(slot, "wdl", ds.wdl, idx)
+                pol_h = self._gather_into_pinned(slot, "policy", ds.policy, idx)
+                mlh_h = self._gather_into_pinned(slot, "mlh", ds.mlh, idx)
+                weight_h = self._gather_into_pinned(slot, "weight", ds.weight, idx)
+                pol_prob_h = (
+                    self._gather_into_pinned(slot, "policy_prob", ds.policy_prob, idx)
+                    if ds.policy_prob is not None
+                    else None
+                )
                 if ds._planes_dense is not None:
-                    dense_h = ds._planes_dense[idx].pin_memory()
+                    dense_h = self._gather_into_pinned(slot, "planes_dense", ds._planes_dense, idx)
                     bits_h = None
                     tail_h = None
                 else:
                     assert ds.planes_bits is not None and ds.planes_tail is not None
                     dense_h = None
-                    bits_h = ds.planes_bits[idx].pin_memory()
-                    tail_h = ds.planes_tail[idx].pin_memory()
+                    bits_h = self._gather_into_pinned(slot, "planes_bits", ds.planes_bits, idx)
+                    tail_h = self._gather_into_pinned(slot, "planes_tail", ds.planes_tail, idx)
 
                 with torch.cuda.stream(self._stream):
                     if dense_h is not None:
@@ -774,6 +807,7 @@ class _CudaBatchPrefetcher:
                     )
                     ev = torch.cuda.Event()
                     ev.record(self._stream)
+                    self._slot_copy_events[slot_id] = ev
 
                 if not self._put_item((batch, ev)):
                     break
@@ -850,8 +884,9 @@ def wsd_lr_multiplier(
     warmup_steps: int,
     decay_frac: float = 0.15,
     min_ratio: float = 0.05,
+    decay_style: str = "cosine",
 ) -> float:
-    """Warmup-Stable-Decay multiplier for continual multi-wave training without cosine restarts."""
+    """Warmup-Stable-Decay multiplier supporting cosine and 1-sqrt(p) cooldown schedules."""
     if total_steps <= 1:
         return 1.0
     if warmup_steps > 0 and step < warmup_steps:
@@ -864,6 +899,8 @@ def wsd_lr_multiplier(
         return 1.0
     progress = (step - decay_start) / max(1, total_steps - decay_start)
     progress = min(1.0, max(0.0, progress))
+    if decay_style == "sqrt":
+        return min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(progress))
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
@@ -881,8 +918,10 @@ def train_stage1(
     warmup_steps: int = 4,
     lr_schedule: str = "cosine",
     decay_frac: float = 0.15,
+    wsd_decay_style: str = "cosine",
     tier2_start_step: int = 0,
     tier2_prob: float = 1.0,
+    split_tier2_frac: float = 1.0,
     decided_keep_prob: float = 1.0,
     decided_q_thresh: float = 0.96,
     cooldown_decided_keep: float | None = None,
@@ -908,6 +947,8 @@ def train_stage1(
     fp8_backend: str = "native",
     fp8_bf16_cooldown: bool = False,
     normuon_beta2: float = 0.0,
+    polar_express: bool = True,
+    qk_clip_max: float = 0.0,
     optimistic_policy_alpha: float = 0.0,
     optimistic_policy_temp: float = 0.25,
     tier2_amortize_weight: float = 0.0,
@@ -922,6 +963,9 @@ def train_stage1(
         raise ValueError("pass either data_path or smoke=True")
     if fp8_backend not in ("native", "torchao"):
         raise ValueError(f"unsupported fp8_backend {fp8_backend!r}; choose 'native' or 'torchao'")
+    if lr_schedule == "wsd_sqrt":
+        lr_schedule = "wsd"
+        wsd_decay_style = "sqrt"
 
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -933,6 +977,8 @@ def train_stage1(
     plane_dtype = torch.bfloat16 if use_bf16 else torch.float32
 
     model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
+    if qk_clip_max > 0.0:
+        model.set_qk_tracking(True)
     if resume_ckpt is not None and resume_ckpt.is_file():
         ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
         if isinstance(ckpt, dict) and "ema_model" in ckpt:
@@ -1031,6 +1077,7 @@ def train_stage1(
         adamw_lr=adamw_lr,
         weight_decay=weight_decay,
         normuon_beta2=normuon_beta2,
+        polar_express=polar_express,
     )
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
@@ -1044,17 +1091,24 @@ def train_stage1(
             return t1, t1
 
     class _DualTierRunner(torch.nn.Module):
-        def __init__(self, net: LoopedSmolgenNet) -> None:
+        def __init__(self, net: LoopedSmolgenNet, split_frac: float = 1.0) -> None:
             super().__init__()
             self.net = net
+            self.split_frac = float(split_frac)
 
         def forward(self, planes: torch.Tensor) -> tuple[ModelOutput, ModelOutput]:
+            if 0.0 < self.split_frac < 1.0:
+                return self.net.forward_tier1_and_tier2(planes, split_tier2_frac=self.split_frac)
             t1, loop_state = self.net.forward_tier1(planes)
             t2 = self.net.forward_tier2(loop_state)
             return t1, t2
 
     def _build_runner(use_t2: bool) -> torch.nn.Module:
-        mod: torch.nn.Module = _DualTierRunner(model) if use_t2 else _Tier1OnlyRunner(model)
+        mod: torch.nn.Module = (
+            _DualTierRunner(model, split_frac=split_tier2_frac)
+            if use_t2
+            else _Tier1OnlyRunner(model)
+        )
         if compile_model and device.type == "cuda":
             return torch.compile(mod, mode=compile_mode)
         return mod
@@ -1320,7 +1374,13 @@ def train_stage1(
                 active_runner = runner_t1
 
             if lr_schedule == "wsd":
-                mult = wsd_lr_multiplier(step, steps, warmup_steps, decay_frac=decay_frac)
+                mult = wsd_lr_multiplier(
+                    step,
+                    steps,
+                    warmup_steps,
+                    decay_frac=decay_frac,
+                    decay_style=wsd_decay_style,
+                )
             else:
                 mult = cosine_lr_multiplier(step, steps, warmup_steps)
             for group, base_lr in zip(optimizer.param_groups, base_lrs, strict=True):
@@ -1417,6 +1477,8 @@ def train_stage1(
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
+            if qk_clip_max > 0.0:
+                apply_qk_clip(model, max_logit=qk_clip_max)
             if symmetric_stm:
                 with torch.no_grad():
                     model.input_proj.weight[:, 108].zero_()
@@ -1560,12 +1622,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-3, help="Muon LR for 2D hidden weights")
     parser.add_argument("--adamw-lr", type=float, default=3e-4, help="AdamW LR for heads/norms/embeds")
     parser.add_argument("--warmup-steps", type=int, default=50)
-    parser.add_argument("--lr-schedule", choices=("cosine", "wsd"), default="cosine")
+    parser.add_argument("--lr-schedule", choices=("cosine", "wsd", "wsd_sqrt"), default="cosine")
     parser.add_argument(
         "--decay-frac",
         type=float,
         default=0.15,
         help="Final fraction of steps used for decay phase under --lr-schedule wsd",
+    )
+    parser.add_argument(
+        "--wsd-decay-style",
+        choices=("cosine", "sqrt"),
+        default="cosine",
+        help="WSD decay curve shape: cosine or 1-sqrt(p) (default=cosine; wsd_sqrt sets sqrt)",
     )
     parser.add_argument(
         "--tier2-start-step",
@@ -1578,6 +1646,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=1.0,
         help="Probability of running full Tier-2 supervision per step once active (1.0=always)",
+    )
+    parser.add_argument(
+        "--split-tier2-frac",
+        type=float,
+        default=1.0,
+        help="Fraction of highest-uncertainty batch items run through Tier-2 loops (e.g. 0.5; 1.0=full batch)",
     )
     parser.add_argument(
         "--decided-keep-prob",
@@ -1675,6 +1749,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional NorMuon row-norm EMA beta2 for MuonAdamW (0=disabled, e.g. 0.95)",
     )
     parser.add_argument(
+        "--polar-express",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use 4-step Polar Express orthogonalization in Muon/NorMuon (default=enabled)",
+    )
+    parser.add_argument(
+        "--qk-clip-max",
+        type=float,
+        default=0.0,
+        help="Max per-head attention logit threshold for QK-Clip (0=disabled, e.g. 100.0)",
+    )
+    parser.add_argument(
         "--optimistic-policy-alpha",
         type=float,
         default=0.0,
@@ -1739,8 +1825,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         warmup_steps=args.warmup_steps,
         lr_schedule=args.lr_schedule,
         decay_frac=args.decay_frac,
+        wsd_decay_style=args.wsd_decay_style,
         tier2_start_step=args.tier2_start_step,
         tier2_prob=args.tier2_prob,
+        split_tier2_frac=args.split_tier2_frac,
         decided_keep_prob=args.decided_keep_prob,
         decided_q_thresh=args.decided_q_thresh,
         cooldown_decided_keep=args.cooldown_decided_keep,
@@ -1765,6 +1853,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         fp8_backend=args.fp8_backend,
         fp8_bf16_cooldown=args.fp8_bf16_cooldown,
         normuon_beta2=args.normuon_beta2,
+        polar_express=args.polar_express,
+        qk_clip_max=args.qk_clip_max,
         optimistic_policy_alpha=args.optimistic_policy_alpha,
         optimistic_policy_temp=args.optimistic_policy_temp,
         tier2_amortize_weight=args.tier2_amortize_weight,

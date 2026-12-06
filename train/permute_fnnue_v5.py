@@ -142,7 +142,12 @@ def save_fnnue_v5(path: Path, state: dict[str, object]) -> None:
     tmp.replace(path)
 
 
-def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
+def _eval_v5_exact_cp_features(
+    state: dict[str, object],
+    stm_feats: Sequence[int] | np.ndarray,
+    ntm_feats: Sequence[int] | np.ndarray,
+    bucket: int | None = None,
+) -> int:
     l1 = int(state["l1"])  # type: ignore[arg-type]
     half = l1 // 2
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
@@ -150,11 +155,15 @@ def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
     fc0_weights: np.ndarray = state["fc0_weights"]  # type: ignore[assignment]
     bucket_tails: list[bytes] = state["bucket_tails"]  # type: ignore[assignment]
 
-    wf, bf, stm = extract_fen_features_v5(fen)
-    sf, nf = (wf, bf) if stm == 0 else (bf, wf)
-    ps_limit = KING_BUCKETS_V5 * 768
-    piece_count = sum(1 for x in wf if x < ps_limit)
-    bucket = min(OUTPUT_BUCKETS - 1, max(0, (piece_count - 2) // 4))
+    sf = np.asarray(stm_feats, dtype=np.int64)
+    nf = np.asarray(ntm_feats, dtype=np.int64)
+    sf = sf[(sf >= 0) & (sf < NUM_FEATURES_V5)]
+    nf = nf[(nf >= 0) & (nf < NUM_FEATURES_V5)]
+
+    if bucket is None:
+        ps_limit = KING_BUCKETS_V5 * 768
+        piece_count = int((sf < ps_limit).sum())
+        bucket = min(OUTPUT_BUCKETS - 1, max(0, (piece_count - 2) // 4))
 
     acc_s = ft_biases.astype(np.int32) + ft_weights[sf].sum(axis=0, dtype=np.int32)
     acc_n = ft_biases.astype(np.int32) + ft_weights[nf].sum(axis=0, dtype=np.int32)
@@ -164,7 +173,7 @@ def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
     n1 = np.clip(acc_n[half:], 0, QA)
     ft_out = np.concatenate(((s0 * s1 + 256) >> 9, (n0 * n1 + 256) >> 9)).astype(np.int32)
 
-    tail = bucket_tails[bucket]
+    tail = bucket_tails[int(bucket)]
     off = 0
     fc0_b = np.frombuffer(tail, dtype="<i4", count=L2_SIZE_V5, offset=off).astype(np.int64)
     off += L2_SIZE_V5 * 4
@@ -185,7 +194,7 @@ def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
         seg = ft_out[c * 4 : (c + 1) * 4]
         if int(seg[0] | seg[1] | seg[2] | seg[3]) == 0:
             continue
-        acc0 += (seg[:, None] * fc0_weights[bucket, c * 4 : (c + 1) * 4, :].astype(np.int64)).sum(axis=0)
+        acc0 += (seg[:, None] * fc0_weights[int(bucket), c * 4 : (c + 1) * 4, :].astype(np.int64)).sum(axis=0)
 
     skip = int(acc0[15])
     h1 = np.zeros(32, dtype=np.int32)
@@ -205,11 +214,167 @@ def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
     return int(-((-scaled + half_d) // denom))
 
 
+def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
+    wf, bf, stm = extract_fen_features_v5(fen)
+    sf, nf = (wf, bf) if stm == 0 else (bf, wf)
+    return _eval_v5_exact_cp_features(state, sf, nf)
+
+
+_DEFAULT_VERIFY_FENS: tuple[str, ...] = (
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "r1bqk2r/pp2bppp/2n1pn2/3p4/3P1B2/2NBPN2/PP3PPP/R2QK2R w KQkq - 0 8",
+    "2r2rk1/1p1qbppp/p2pbn2/4p3/4P3/1NN1BP2/PPPQ2PP/2KR3R w - - 0 13",
+)
+
+
+def _discover_npy_shard_pairs(paths: Sequence[Path]) -> list[tuple[Path, Path, Path | None]]:
+    pairs: list[tuple[Path, Path, Path | None]] = []
+    seen_stm: set[Path] = set()
+    for p in paths:
+        if not p.exists():
+            continue
+        if p.is_dir():
+            candidates = sorted(p.glob("*_stm_idx.npy"))
+        elif p.name.endswith("_stm_idx.npy"):
+            candidates = [p]
+        else:
+            continue
+        for stm_p in candidates:
+            resolved = stm_p.resolve()
+            if resolved in seen_stm:
+                continue
+            prefix = stm_p.name[: -len("_stm_idx.npy")]
+            ntm_p = stm_p.with_name(f"{prefix}_ntm_idx.npy")
+            if not ntm_p.is_file():
+                continue
+            bkt_p = stm_p.with_name(f"{prefix}_bucket.npy")
+            seen_stm.add(resolved)
+            pairs.append((stm_p, ntm_p, bkt_p if bkt_p.is_file() else None))
+    return pairs
+
+
+def _load_padded_from_npy_shards(
+    shard_pairs: Sequence[tuple[Path, Path, Path | None]],
+    max_positions: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    counts: list[int] = []
+    max_cols = 1
+    for stm_p, _, _ in shard_pairs:
+        arr = np.load(stm_p, mmap_mode="r")
+        counts.append(int(arr.shape[0]))
+        if arr.ndim == 2:
+            max_cols = max(max_cols, int(arr.shape[1]))
+    total = sum(counts)
+    if total == 0:
+        empty = np.empty((0, max_cols), dtype=np.int16)
+        return empty, empty, None
+
+    rng = np.random.default_rng(seed)
+    target_n = min(total, max_positions)
+    if target_n < total:
+        # Proportional deterministic sampling across shards without loading full shards into RAM.
+        raw_quota = np.array([c * (target_n / float(total)) for c in counts], dtype=np.float64)
+        quotas = np.floor(raw_quota).astype(np.int64)
+        rem = target_n - int(quotas.sum())
+        if rem > 0:
+            order = np.argsort(-(raw_quota - quotas))
+            for idx in order[:rem]:
+                if quotas[idx] < counts[idx]:
+                    quotas[idx] += 1
+    else:
+        quotas = np.array(counts, dtype=np.int64)
+
+    stm_parts: list[np.ndarray] = []
+    ntm_parts: list[np.ndarray] = []
+    bkt_parts: list[np.ndarray] = []
+    has_buckets = all(bkt_p is not None for _, _, bkt_p in shard_pairs)
+
+    for (stm_p, ntm_p, bkt_p), cnt, take in zip(shard_pairs, counts, quotas, strict=True):
+        if take <= 0 or cnt <= 0:
+            continue
+        s_mm = np.load(stm_p, mmap_mode="r")
+        n_mm = np.load(ntm_p, mmap_mode="r")
+        if take >= cnt:
+            s_arr = np.asarray(s_mm, dtype=np.int16)
+            n_arr = np.asarray(n_mm, dtype=np.int16)
+            b_arr = np.asarray(np.load(bkt_p, mmap_mode="r"), dtype=np.uint8) if (has_buckets and bkt_p) else None
+        else:
+            sel = np.sort(rng.choice(cnt, size=int(take), replace=False))
+            s_arr = np.asarray(s_mm[sel], dtype=np.int16)
+            n_arr = np.asarray(n_mm[sel], dtype=np.int16)
+            b_arr = (
+                np.asarray(np.load(bkt_p, mmap_mode="r")[sel], dtype=np.uint8)
+                if (has_buckets and bkt_p)
+                else None
+            )
+        if s_arr.shape[1] < max_cols:
+            s_arr = np.pad(s_arr, ((0, 0), (0, max_cols - s_arr.shape[1])), constant_values=NUM_FEATURES_V5)
+        if n_arr.shape[1] < max_cols:
+            n_arr = np.pad(n_arr, ((0, 0), (0, max_cols - n_arr.shape[1])), constant_values=NUM_FEATURES_V5)
+        stm_parts.append(s_arr)
+        ntm_parts.append(n_arr)
+        if b_arr is not None:
+            bkt_parts.append(b_arr)
+
+    stm_all = np.concatenate(stm_parts, axis=0)
+    ntm_all = np.concatenate(ntm_parts, axis=0)
+    bkt_all = np.concatenate(bkt_parts, axis=0) if has_buckets and len(bkt_parts) == len(stm_parts) else None
+    return stm_all, ntm_all, bkt_all
+
+
+def _load_padded_from_npz_shards(
+    npz_paths: Sequence[Path],
+    max_positions: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    from train.train_nnue import _load_padded_nnue_shard
+
+    stm_parts: list[np.ndarray] = []
+    ntm_parts: list[np.ndarray] = []
+    max_cols = 1
+    total = 0
+    for p in npz_paths:
+        sp, np_arr, _, _ = _load_padded_nnue_shard(p, float(EVAL_SCALE), KING_BUCKETS_V5)
+        if sp.shape[0] == 0:
+            continue
+        max_cols = max(max_cols, int(sp.shape[1]), int(np_arr.shape[1]))
+        stm_parts.append(sp)
+        ntm_parts.append(np_arr)
+        total += int(sp.shape[0])
+        if total >= max_positions * 2:
+            break
+    if not stm_parts:
+        empty = np.empty((0, 1), dtype=np.int16)
+        return empty, empty
+    padded_s = [
+        np.pad(a, ((0, 0), (0, max_cols - a.shape[1])), constant_values=NUM_FEATURES_V5)
+        if a.shape[1] < max_cols
+        else a
+        for a in stm_parts
+    ]
+    padded_n = [
+        np.pad(a, ((0, 0), (0, max_cols - a.shape[1])), constant_values=NUM_FEATURES_V5)
+        if a.shape[1] < max_cols
+        else a
+        for a in ntm_parts
+    ]
+    stm_all = np.concatenate(padded_s, axis=0)
+    ntm_all = np.concatenate(padded_n, axis=0)
+    if stm_all.shape[0] > max_positions:
+        rng = np.random.default_rng(seed)
+        sel = rng.choice(stm_all.shape[0], size=max_positions, replace=False)
+        stm_all = stm_all[sel]
+        ntm_all = ntm_all[sel]
+    return stm_all, ntm_all
+
+
 def _load_fens(paths: Sequence[Path], max_positions: int, seed: int) -> list[str]:
     seen: set[str] = set()
     fens: list[str] = []
     for p in paths:
-        if not p.exists():
+        if not p.exists() or p.is_dir() or p.suffix.lower() in (".npy", ".npz"):
             continue
         if p.suffix.lower() == ".jsonl":
             with p.open("r", encoding="utf-8", errors="ignore") as fh:
@@ -241,12 +406,7 @@ def _load_fens(paths: Sequence[Path], max_positions: int, seed: int) -> list[str
                     if len(fens) >= max_positions * 3:
                         break
     if not fens:
-        fens = [
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
-            "r1bqk2r/pp2bppp/2n1pn2/3p4/3P1B2/2NBPN2/PP3PPP/R2QK2R w KQkq - 0 8",
-            "2r2rk1/1p1qbppp/p2pbn2/4p3/4P3/1NN1BP2/PPPQ2PP/2KR3R w - - 0 13",
-        ]
+        fens = list(_DEFAULT_VERIFY_FENS)
     if len(fens) > max_positions:
         rng = np.random.default_rng(seed)
         idx = rng.choice(len(fens), size=max_positions, replace=False)
@@ -254,25 +414,92 @@ def _load_fens(paths: Sequence[Path], max_positions: int, seed: int) -> list[str
     return fens
 
 
-def _compute_active_matrix(state: dict[str, object], fens: Sequence[str]) -> np.ndarray:
+def _fens_to_padded_v5(fens: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    s_lists: list[list[int]] = []
+    n_lists: list[list[int]] = []
+    max_cols = 1
+    for fen in fens:
+        wf, bf, stm = extract_fen_features_v5(fen)
+        sf, nf = (wf, bf) if stm == 0 else (bf, wf)
+        s_lists.append(sf)
+        n_lists.append(nf)
+        max_cols = max(max_cols, len(sf), len(nf))
+    n = len(fens)
+    stm_pad = np.full((n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
+    ntm_pad = np.full((n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
+    for i, (sf, nf) in enumerate(zip(s_lists, n_lists, strict=True)):
+        stm_pad[i, : len(sf)] = sf
+        ntm_pad[i, : len(nf)] = nf
+    return stm_pad, ntm_pad
+
+
+def _compute_active_matrix_padded(
+    state: dict[str, object],
+    stm_pad: np.ndarray,
+    ntm_pad: np.ndarray,
+    *,
+    batch_size: int = 8192,
+) -> np.ndarray:
+    """Compute exact FNNUE005 binary pairwise activation matrix (2*N, L1//2) using batched PyTorch."""
     l1 = int(state["l1"])  # type: ignore[arg-type]
     half = l1 // 2
-    ft_biases: np.ndarray = state["ft_biases"].astype(np.int32)  # type: ignore[union-attr]
-    ft_weights: np.ndarray = state["ft_weights"].astype(np.int32)  # type: ignore[union-attr]
+    ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
+    ft_weights: np.ndarray = state["ft_weights"]  # type: ignore[assignment]
+    n = int(stm_pad.shape[0])
+    if n == 0:
+        return np.empty((0, half), dtype=np.uint8)
 
-    n = len(fens)
-    active = np.empty((2 * n, half), dtype=np.uint8)
-    for idx, fen in enumerate(fens):
-        wf, bf, _ = extract_fen_features_v5(fen)
-        acc_w = ft_biases + ft_weights[wf].sum(axis=0, dtype=np.int32)
-        acc_b = ft_biases + ft_weights[bf].sum(axis=0, dtype=np.int32)
-        w0 = np.clip(acc_w[:half], 0, QA)
-        w1 = np.clip(acc_w[half:], 0, QA)
-        b0 = np.clip(acc_b[:half], 0, QA)
-        b1 = np.clip(acc_b[half:], 0, QA)
-        active[2 * idx] = (((w0 * w1 + 256) >> 9) > 0).astype(np.uint8)
-        active[2 * idx + 1] = (((b0 * b1 + 256) >> 9) > 0).astype(np.uint8)
-    return active
+    try:
+        import torch
+        import torch.nn.functional as F
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        w_pad = np.zeros((NUM_FEATURES_V5 + 1, l1), dtype=np.float32)
+        w_pad[:NUM_FEATURES_V5] = ft_weights.astype(np.float32, copy=False)
+        w_t = torch.from_numpy(w_pad).to(device)
+        b_t = torch.from_numpy(ft_biases.astype(np.float32, copy=False)).to(device)
+
+        # Max sum magnitude <= 65 * 32767 = 2.13M < 2^24, so FP32 embedding_bag sum is bit-exact int32.
+        active = np.empty((2 * n, half), dtype=np.uint8)
+        with torch.no_grad():
+            for start in range(0, n, batch_size):
+                stop = min(n, start + batch_size)
+                s_idx = torch.from_numpy(np.ascontiguousarray(stm_pad[start:stop])).to(
+                    device, dtype=torch.int32, non_blocking=True
+                )
+                n_idx = torch.from_numpy(np.ascontiguousarray(ntm_pad[start:stop])).to(
+                    device, dtype=torch.int32, non_blocking=True
+                )
+                acc_s = (F.embedding_bag(s_idx, w_t, mode="sum", padding_idx=NUM_FEATURES_V5) + b_t).round().to(torch.int32)
+                acc_n = (F.embedding_bag(n_idx, w_t, mode="sum", padding_idx=NUM_FEATURES_V5) + b_t).round().to(torch.int32)
+                s0 = acc_s[:, :half].clamp_(0, QA)
+                s1 = acc_s[:, half:].clamp_(0, QA)
+                n0 = acc_n[:, :half].clamp_(0, QA)
+                n1 = acc_n[:, half:].clamp_(0, QA)
+                act_s = (((s0 * s1 + 256) >> 9) > 0).to(torch.uint8).cpu().numpy()
+                act_n = (((n0 * n1 + 256) >> 9) > 0).to(torch.uint8).cpu().numpy()
+                active[2 * start : 2 * stop : 2] = act_s
+                active[2 * start + 1 : 2 * stop : 2] = act_n
+        return active
+    except ImportError:
+        w_pad_i32 = np.zeros((NUM_FEATURES_V5 + 1, l1), dtype=np.int32)
+        w_pad_i32[:NUM_FEATURES_V5] = ft_weights.astype(np.int32, copy=False)
+        b_i32 = ft_biases.astype(np.int32, copy=False)
+        active = np.empty((2 * n, half), dtype=np.uint8)
+        for start in range(0, n, 1024):
+            stop = min(n, start + 1024)
+            acc_s = b_i32[None, :] + w_pad_i32[stm_pad[start:stop].astype(np.int64)].sum(axis=1, dtype=np.int32)
+            acc_n = b_i32[None, :] + w_pad_i32[ntm_pad[start:stop].astype(np.int64)].sum(axis=1, dtype=np.int32)
+            s0, s1 = np.clip(acc_s[:, :half], 0, QA), np.clip(acc_s[:, half:], 0, QA)
+            n0, n1 = np.clip(acc_n[:, :half], 0, QA), np.clip(acc_n[:, half:], 0, QA)
+            active[2 * start : 2 * stop : 2] = (((s0 * s1 + 256) >> 9) > 0).astype(np.uint8)
+            active[2 * start + 1 : 2 * stop : 2] = (((n0 * n1 + 256) >> 9) > 0).astype(np.uint8)
+        return active
+
+
+def _compute_active_matrix(state: dict[str, object], fens: Sequence[str]) -> np.ndarray:
+    stm_pad, ntm_pad = _fens_to_padded_v5(fens)
+    return _compute_active_matrix_padded(state, stm_pad, ntm_pad)
 
 
 def _zero_chunk_rate(active: np.ndarray, order: np.ndarray) -> float:
@@ -293,86 +520,195 @@ def _pack_columns_u64(active: np.ndarray) -> tuple[np.ndarray, int]:
     return bits.reshape(half, n_words), n_rows
 
 
-def _greedy_chunk_order(col_bits: np.ndarray, col_counts: np.ndarray, *, seed_mode: str) -> np.ndarray:
-    half = col_bits.shape[0]
+def _greedy_chunk_order_fast(active: np.ndarray, *, seed_mode: str) -> np.ndarray:
+    """Vectorized greedy 4-lane block-skip grouping using matrix-vector marginal zero-mask costs."""
+    n_rows, half = active.shape
     n_chunks = half // 4
-    unused = np.ones(half, dtype=bool)
-    order: list[int] = []
-    for _ in range(n_chunks):
-        avail = np.flatnonzero(unused)
-        if seed_mode == "rarest":
-            seed_idx = int(avail[int(np.argmin(col_counts[avail]))])
-        elif seed_mode == "freq":
-            seed_idx = int(avail[int(np.argmax(col_counts[avail]))])
-        else:
-            raise ValueError(seed_mode)
-        unused[seed_idx] = False
-        order.append(seed_idx)
-        union_bits = col_bits[seed_idx].copy()
-        for _ in range(3):
-            avail = np.flatnonzero(unused)
-            cand_unions = col_bits[avail] | union_bits[None, :]
-            costs = _bit_popcount_rows(cand_unions)
-            min_cost = int(costs.min())
-            ties = avail[costs == min_cost]
-            best_col = int(ties[int(np.argmin(col_counts[ties]))])
-            unused[best_col] = False
-            order.append(best_col)
-            union_bits |= col_bits[best_col]
-    return np.asarray(order, dtype=np.int64)
+    try:
+        import torch
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        x = torch.from_numpy(np.ascontiguousarray(active.T)).to(device=device, dtype=torch.float32)
+        col_counts = x.sum(dim=1)
+        unused = torch.ones(half, dtype=torch.bool, device=device)
+        order: list[int] = []
+        tie_eps = 1.0 / float(max(1, n_rows) + 1)
+
+        for _ in range(n_chunks):
+            avail = torch.nonzero(unused, as_tuple=False).squeeze(1)
+            if seed_mode == "rarest":
+                seed_idx = int(avail[int(torch.argmin(col_counts[avail]).item())].item())
+            elif seed_mode == "freq":
+                seed_idx = int(avail[int(torch.argmax(col_counts[avail]).item())].item())
+            else:
+                raise ValueError(seed_mode)
+            unused[seed_idx] = False
+            order.append(seed_idx)
+            zero_mask = 1.0 - x[seed_idx]
+            for _ in range(3):
+                avail = torch.nonzero(unused, as_tuple=False).squeeze(1)
+                # Exact marginal active rows added by each candidate, tie-breaking by rarer neuron.
+                add_costs = torch.mv(x[avail], zero_mask)
+                score = add_costs + col_counts[avail] * tie_eps
+                best_col = int(avail[int(torch.argmin(score).item())].item())
+                unused[best_col] = False
+                order.append(best_col)
+                zero_mask = zero_mask * (1.0 - x[best_col])
+        return np.asarray(order, dtype=np.int64)
+    except ImportError:
+        col_bits, _ = _pack_columns_u64(active)
+        col_counts_np = _bit_popcount_rows(col_bits)
+        unused_np = np.ones(half, dtype=bool)
+        order_np: list[int] = []
+        for _ in range(n_chunks):
+            avail = np.flatnonzero(unused_np)
+            seed_idx = (
+                int(avail[int(np.argmin(col_counts_np[avail]))])
+                if seed_mode == "rarest"
+                else int(avail[int(np.argmax(col_counts_np[avail]))])
+            )
+            unused_np[seed_idx] = False
+            order_np.append(seed_idx)
+            union_bits = col_bits[seed_idx].copy()
+            for _ in range(3):
+                avail = np.flatnonzero(unused_np)
+                costs = _bit_popcount_rows(col_bits[avail] | union_bits[None, :])
+                min_cost = int(costs.min())
+                ties = avail[costs == min_cost]
+                best_col = int(ties[int(np.argmin(col_counts_np[ties]))])
+                unused_np[best_col] = False
+                order_np.append(best_col)
+                union_bits |= col_bits[best_col]
+        return np.asarray(order_np, dtype=np.int64)
 
 
-def _refine_swap(
-    col_bits: np.ndarray,
-    n_rows: int,
+def _refine_swap_vectorized(
+    active: np.ndarray,
     order: np.ndarray,
     *,
-    max_rounds: int = 4,
+    max_rounds: int = 16,
+    row_chunk: int = 8192,
 ) -> np.ndarray:
-    chunks = order.reshape(-1, 4).copy()
-    n_chunks = len(chunks)
+    """Exact vectorized LOO 4-lane swap optimizer evaluating all H*(H-1)/2 swaps per round via GEMM."""
+    n_rows, half = active.shape
+    n_chunks = half // 4
+    chunks = order.reshape(n_chunks, 4).copy()
+    if n_chunks <= 1 or n_rows == 0:
+        return chunks.reshape(-1)
 
-    def chunk_cost(c_ids: np.ndarray) -> int:
-        u = col_bits[c_ids[0]] | col_bits[c_ids[1]] | col_bits[c_ids[2]] | col_bits[c_ids[3]]
-        return int(_bit_popcount_rows(u[None, :])[0])
+    try:
+        import torch
 
-    costs = np.array([chunk_cost(chunks[g]) for g in range(n_chunks)], dtype=np.int64)
-    for _ in range(max_rounds):
-        improved = False
-        # Focus swaps between active-tail and mid-activity chunks where gains exist.
-        ranked = np.argsort(-costs)
-        for idx_a in ranked:
-            if costs[idx_a] == 0 or costs[idx_a] >= n_rows:
-                continue
-            for idx_b in range(n_chunks):
-                if idx_b <= idx_a:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if device.type == "cuda" else False
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            x_u8 = torch.from_numpy(np.ascontiguousarray(active.T))
+            x_on_dev = x_u8.to(device) if device.type == "cuda" else x_u8
+            ar_g = torch.arange(n_chunks, device=device)
+            tri_r, tri_c = torch.triu_indices(n_chunks, n_chunks, offset=1, device=device)
+
+            with torch.no_grad():
+                for _ in range(max_rounds):
+                    chunks_t = torch.from_numpy(chunks).to(device=device, dtype=torch.long)
+                    flat_order = chunks_t.reshape(-1)
+                    add_cost = torch.zeros((half, half), dtype=torch.float32, device=device)
+
+                    for r0 in range(0, n_rows, row_chunk):
+                        r1 = min(n_rows, r0 + row_chunk)
+                        xb = x_on_dev[:, r0:r1].to(dtype=torch.float32)
+                        c_blk = xb[chunks_t]  # (G, 4, B)
+                        s_blk = c_blk.sum(dim=1, keepdim=True)
+                        # Leave-one-out zero mask: 1 iff all 3 other lanes in the 4-lane chunk are 0.
+                        loo_zero = ((s_blk - c_blk) == 0).to(dtype=torch.float32).reshape(half, r1 - r0)
+                        add_cost.addmm_(loo_zero, xb.T)
+
+                    # Reorder columns into current slot order so A[i, j] = marginal cost of neuron j in slot i.
+                    a_mat = add_cost[:, flat_order]
+                    cur_diag = a_mat.diagonal()
+                    delta = cur_diag[:, None] - a_mat
+                    gain = delta + delta.T  # Exact gain for swapping slot i <-> slot j.
+                    gain_4d = gain.view(n_chunks, 4, n_chunks, 4)
+                    gain_4d[ar_g, :, ar_g, :] = 0.0
+
+                    # Best (p, q) swap per unordered chunk pair (ga < gb).
+                    pair_16 = gain_4d.permute(0, 2, 1, 3).reshape(n_chunks, n_chunks, 16)
+                    best_val, best_pq = pair_16.max(dim=-1)
+                    upper_vals = best_val[tri_r, tri_c]
+                    pos_mask = upper_vals > 0.5
+                    if not bool(pos_mask.any().item()):
+                        break
+
+                    pos_vals = upper_vals[pos_mask]
+                    pos_ra = tri_r[pos_mask]
+                    pos_rb = tri_c[pos_mask]
+                    pos_pq = best_pq[pos_ra, pos_rb]
+                    sort_idx = torch.argsort(pos_vals, descending=True)
+
+                    ga_list = pos_ra[sort_idx].cpu().tolist()
+                    gb_list = pos_rb[sort_idx].cpu().tolist()
+                    pq_list = pos_pq[sort_idx].cpu().tolist()
+
+                    used = np.zeros(n_chunks, dtype=bool)
+                    swaps = 0
+                    for ga, gb, pq in zip(ga_list, gb_list, pq_list, strict=True):
+                        if used[ga] or used[gb]:
+                            continue
+                        p, q = divmod(int(pq), 4)
+                        chunks[ga, p], chunks[gb, q] = chunks[gb, q], chunks[ga, p]
+                        used[ga] = True
+                        used[gb] = True
+                        swaps += 1
+                    if swaps == 0:
+                        break
+        finally:
+            if device.type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+        return chunks.reshape(-1)
+    except ImportError:
+        # Pure-NumPy fallback using the same exact vectorized LOO GEMM formulation.
+        x_np = np.ascontiguousarray(active.T, dtype=np.float32)
+        tri_r, tri_c = np.triu_indices(n_chunks, k=1)
+        for _ in range(max_rounds):
+            flat_order = chunks.reshape(-1)
+            add_cost = np.zeros((half, half), dtype=np.float32)
+            for r0 in range(0, n_rows, row_chunk):
+                r1 = min(n_rows, r0 + row_chunk)
+                xb = x_np[:, r0:r1]
+                c_blk = xb[chunks]
+                s_blk = c_blk.sum(axis=1, keepdims=True)
+                loo_zero = ((s_blk - c_blk) == 0).astype(np.float32).reshape(half, r1 - r0)
+                add_cost += loo_zero @ xb.T
+            a_mat = add_cost[:, flat_order]
+            cur_diag = np.diag(a_mat)
+            delta = cur_diag[:, None] - a_mat
+            gain = delta + delta.T
+            gain_4d = gain.reshape(n_chunks, 4, n_chunks, 4)
+            for g in range(n_chunks):
+                gain_4d[g, :, g, :] = 0.0
+            pair_16 = gain_4d.transpose(0, 2, 1, 3).reshape(n_chunks, n_chunks, 16)
+            best_pq = np.argmax(pair_16, axis=-1)
+            best_val = np.take_along_axis(pair_16, best_pq[..., None], axis=-1)[..., 0]
+            upper_vals = best_val[tri_r, tri_c]
+            pos = np.flatnonzero(upper_vals > 0.5)
+            if pos.size == 0:
+                break
+            pos = pos[np.argsort(-upper_vals[pos])]
+            used = np.zeros(n_chunks, dtype=bool)
+            swaps = 0
+            for idx in pos:
+                ga, gb = int(tri_r[idx]), int(tri_c[idx])
+                if used[ga] or used[gb]:
                     continue
-                cur_pair = int(costs[idx_a] + costs[idx_b])
-                best_gain = 0
-                best_pair: tuple[int, int, int, int] | None = None
-                for p in range(4):
-                    rem_a = np.delete(chunks[idx_a], p)
-                    u_a = col_bits[rem_a[0]] | col_bits[rem_a[1]] | col_bits[rem_a[2]]
-                    col_p = chunks[idx_a, p]
-                    for q in range(4):
-                        col_q = chunks[idx_b, q]
-                        rem_b = np.delete(chunks[idx_b], q)
-                        u_b = col_bits[rem_b[0]] | col_bits[rem_b[1]] | col_bits[rem_b[2]]
-                        c_a_new = int(_bit_popcount_rows((u_a | col_bits[col_q])[None, :])[0])
-                        c_b_new = int(_bit_popcount_rows((u_b | col_bits[col_p])[None, :])[0])
-                        gain = cur_pair - (c_a_new + c_b_new)
-                        if gain > best_gain:
-                            best_gain = gain
-                            best_pair = (p, q, c_a_new, c_b_new)
-                if best_pair is not None:
-                    p, q, ca_n, cb_n = best_pair
-                    chunks[idx_a, p], chunks[idx_b, q] = chunks[idx_b, q], chunks[idx_a, p]
-                    costs[idx_a] = ca_n
-                    costs[idx_b] = cb_n
-                    improved = True
-        if not improved:
-            break
-    return chunks.reshape(-1)
+                p, q = divmod(int(best_pq[ga, gb]), 4)
+                chunks[ga, p], chunks[gb, q] = chunks[gb, q], chunks[ga, p]
+                used[ga] = True
+                used[gb] = True
+                swaps += 1
+            if swaps == 0:
+                break
+        return chunks.reshape(-1)
 
 
 def permute_fnnue_v5_file(
@@ -380,7 +716,8 @@ def permute_fnnue_v5_file(
     output_path: Path,
     *,
     position_paths: Sequence[Path] = (),
-    max_positions: int = 8192,
+    npy_dir: Path | None = None,
+    max_positions: int = 65536,
     verify_fens: int = 64,
     seed: int = 42,
 ) -> dict[str, float | int]:
@@ -389,18 +726,39 @@ def permute_fnnue_v5_file(
     l1 = int(state["l1"])  # type: ignore[arg-type]
     half = l1 // 2
 
-    fens = _load_fens(position_paths, max_positions=max_positions, seed=seed)
-    active = _compute_active_matrix(state, fens)
+    all_inputs = list(position_paths)
+    if npy_dir is not None:
+        all_inputs.insert(0, npy_dir)
+
+    npy_pairs = _discover_npy_shard_pairs(all_inputs)
+    npz_paths = [p for p in all_inputs if p.is_file() and p.suffix.lower() == ".npz"]
+    verify_buckets: np.ndarray | None = None
+
+    if npy_pairs:
+        stm_pad, ntm_pad, verify_buckets = _load_padded_from_npy_shards(
+            npy_pairs, max_positions=max_positions, seed=seed
+        )
+        n_positions = int(stm_pad.shape[0])
+        active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
+    elif npz_paths:
+        stm_pad, ntm_pad = _load_padded_from_npz_shards(
+            npz_paths, max_positions=max_positions, seed=seed
+        )
+        n_positions = int(stm_pad.shape[0])
+        active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
+    else:
+        fens = _load_fens(all_inputs, max_positions=max_positions, seed=seed)
+        stm_pad, ntm_pad = _fens_to_padded_v5(fens)
+        n_positions = len(fens)
+        active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
+
     identity = np.arange(half, dtype=np.int64)
     rate_before = _zero_chunk_rate(active, identity)
 
-    col_bits, n_rows = _pack_columns_u64(active)
-    col_counts = _bit_popcount_rows(col_bits)
-
     cand_orders = [identity]
     for mode in ("rarest", "freq"):
-        greedy = _greedy_chunk_order(col_bits, col_counts, seed_mode=mode)
-        refined = _refine_swap(col_bits, n_rows, greedy, max_rounds=4)
+        greedy = _greedy_chunk_order_fast(active, seed_mode=mode)
+        refined = _refine_swap_vectorized(active, greedy, max_rounds=16)
         cand_orders.extend((greedy, refined))
 
     best_order = max(cand_orders, key=lambda ord_arr: _zero_chunk_rate(active, ord_arr))
@@ -416,11 +774,16 @@ def permute_fnnue_v5_file(
     }
 
     max_diff = 0
-    check_fens = fens[: min(len(fens), verify_fens)]
-    for fen in check_fens:
-        ref_cp = _eval_v5_exact_cp(state, fen)
-        new_cp = _eval_v5_exact_cp(new_state, fen)
+    n_check = min(int(stm_pad.shape[0]), verify_fens)
+    for idx in range(n_check):
+        bkt = int(verify_buckets[idx]) if verify_buckets is not None else None
+        ref_cp = _eval_v5_exact_cp_features(state, stm_pad[idx], ntm_pad[idx], bucket=bkt)
+        new_cp = _eval_v5_exact_cp_features(new_state, stm_pad[idx], ntm_pad[idx], bucket=bkt)
         diff = abs(new_cp - ref_cp)
+        if diff > max_diff:
+            max_diff = diff
+    for fen in _DEFAULT_VERIFY_FENS:
+        diff = abs(_eval_v5_exact_cp(new_state, fen) - _eval_v5_exact_cp(state, fen))
         if diff > max_diff:
             max_diff = diff
     if max_diff != 0:
@@ -429,13 +792,19 @@ def permute_fnnue_v5_file(
     save_fnnue_v5(output_path, new_state)
     # Reload output binary to confirm CRC and roundtrip integrity.
     reloaded = load_fnnue_v5(output_path)
-    for fen in check_fens[:16]:
+    for idx in range(min(16, n_check)):
+        bkt = int(verify_buckets[idx]) if verify_buckets is not None else None
+        if _eval_v5_exact_cp_features(reloaded, stm_pad[idx], ntm_pad[idx], bucket=bkt) != _eval_v5_exact_cp_features(
+            state, stm_pad[idx], ntm_pad[idx], bucket=bkt
+        ):
+            raise RuntimeError(f"reloaded CRC parity mismatch on sample {idx}")
+    for fen in _DEFAULT_VERIFY_FENS:
         if _eval_v5_exact_cp(reloaded, fen) != _eval_v5_exact_cp(state, fen):
             raise RuntimeError(f"reloaded CRC parity mismatch on {fen}")
 
     return {
         "l1": l1,
-        "positions": len(fens),
+        "positions": n_positions,
         "zero_chunk_rate_before": rate_before,
         "zero_chunk_rate_after": rate_after,
         "max_verify_diff": max_diff,
@@ -446,8 +815,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Losslessly permute FNNUE005 FT neurons for sparse SIMD skipping.")
     ap.add_argument("--input", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
-    ap.add_argument("--positions", type=Path, nargs="*", default=())
-    ap.add_argument("--max-positions", type=int, default=8192)
+    ap.add_argument(
+        "--npy-dir",
+        type=Path,
+        default=None,
+        help="Directory of finn-datagen shard_*_stm_idx.npy / _ntm_idx.npy files",
+    )
+    ap.add_argument(
+        "--positions",
+        type=Path,
+        nargs="*",
+        default=(),
+        help="Input .npy shard dir/files, .npz shards, .jsonl, or FEN text files",
+    )
+    ap.add_argument("--max-positions", type=int, default=65536)
     ap.add_argument("--verify-fens", type=int, default=64)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
@@ -455,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.input,
         args.output,
         position_paths=args.positions,
+        npy_dir=args.npy_dir,
         max_positions=args.max_positions,
         verify_fens=args.verify_fens,
         seed=args.seed,

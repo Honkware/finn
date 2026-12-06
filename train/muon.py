@@ -12,12 +12,43 @@ from torch.optim import Optimizer
 _NS_A = 3.4445
 _NS_B = -4.7750
 _NS_C = 2.0315
+# Polar Express BF16-safe minimax quintic schedules (Amsel et al. 2025, safety=1.02).
+_POLAR_EXPRESS_SAFETY = 1.02
+_POLAR_EXPRESS_4: tuple[tuple[float, float, float], ...] = (
+    (3.9767473040687644, -10.807628976384445, 7.811273829178425),
+    (4.0562822501501365, -11.469142330770982, 8.624277483334456),
+    (3.6081399749522980, -8.247927371345753, 5.758009050478160),
+    (2.5768374410434770, -3.0340742680597046, 1.487863940782558),
+)
+_POLAR_EXPRESS_5: tuple[tuple[float, float, float], ...] = (
+    (4.0163286302693320, -11.114639501901138, 8.078703028494552),
+    (4.0966552028747160, -11.794944356533497, 8.919540928514534),
+    (4.0966552028747160, -11.794944356533497, 8.919540928514534),
+    (3.7101320899240835, -8.919430109300870, 6.346240953734786),
+    (2.7626907872601510, -3.6078025190603045, 1.896804630313606),
+)
 _ADAMW_NAME_TOKENS = ("embed", "norm", "bias", "head", "input_proj", "smolgen_weight_gen")
 _COMPILED_BATCHED_NS5: Any = None
+_COMPILED_BATCHED_PE: Any = None
 
 
-def newton_schulz_5(grad: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """Approximate the nearest semi-orthogonal matrix to grad via 5 quintic Newton-Schulz steps."""
+def _polar_express_schedule(steps: int) -> tuple[tuple[float, float, float], ...]:
+    if steps <= 4:
+        return _POLAR_EXPRESS_4[: max(1, steps)]
+    if steps == 5:
+        return _POLAR_EXPRESS_5
+    # Repeat final contraction step if >5 steps are explicitly requested.
+    return _POLAR_EXPRESS_5 + (_POLAR_EXPRESS_5[-1],) * (steps - 5)
+
+
+def newton_schulz_5(
+    grad: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    *,
+    polar_express: bool = False,
+) -> torch.Tensor:
+    """Approximate the nearest semi-orthogonal matrix via quintic Newton-Schulz or Polar Express."""
     if grad.ndim != 2:
         raise ValueError(f"newton_schulz_5 expects a 2D tensor, got shape {tuple(grad.shape)}")
 
@@ -27,19 +58,38 @@ def newton_schulz_5(grad: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> to
     if transposed:
         x = x.mT
 
-    x = x / (x.norm() + eps)
-    for _ in range(steps):
-        gram = x @ x.mT
-        poly = _NS_B * gram + _NS_C * (gram @ gram)
-        x = _NS_A * x + poly @ x
+    if polar_express:
+        norm = x.float().norm().clamp_min(eps) * _POLAR_EXPRESS_SAFETY
+        x = x / norm.to(dtype=work_dtype)
+        for a, b, c in _polar_express_schedule(steps):
+            gram = x @ x.mT
+            poly = b * gram + c * (gram @ gram)
+            x = a * x + poly @ x
+    else:
+        x = x / (x.norm() + eps)
+        for _ in range(steps):
+            gram = x @ x.mT
+            poly = _NS_B * gram + _NS_C * (gram @ gram)
+            x = _NS_A * x + poly @ x
 
     if transposed:
         x = x.mT
     return x.to(dtype=grad.dtype)
 
 
-def newton_schulz_5_batched(grads: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """Batched 5-step quintic Newton-Schulz orthogonalization over [N, R, C] matrices."""
+def polar_express_4(grad: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """4-step Polar Express orthogonalization cutting NS FLOPs by 20% with tighter spectral bounds."""
+    return newton_schulz_5(grad, steps=4, eps=eps, polar_express=True)
+
+
+def newton_schulz_5_batched(
+    grads: torch.Tensor,
+    steps: int = 5,
+    eps: float = 1e-7,
+    *,
+    polar_express: bool = False,
+) -> torch.Tensor:
+    """Batched quintic Newton-Schulz or Polar Express orthogonalization over [N, R, C] matrices."""
     if grads.ndim != 3:
         raise ValueError(f"newton_schulz_5_batched expects a 3D tensor, got shape {tuple(grads.shape)}")
 
@@ -49,16 +99,34 @@ def newton_schulz_5_batched(grads: torch.Tensor, steps: int = 5, eps: float = 1e
     if transposed:
         x = x.transpose(1, 2).contiguous()
 
-    inv_norm = (x.float().flatten(1).norm(dim=1) + eps).reciprocal().to(dtype=work_dtype).view(-1, 1, 1)
-    x = x * inv_norm
-    for _ in range(steps):
-        gram = torch.bmm(x, x.transpose(1, 2))
-        poly = _NS_B * gram + _NS_C * torch.bmm(gram, gram)
-        x = _NS_A * x + torch.bmm(poly, x)
+    if polar_express:
+        inv_norm = (
+            (x.float().flatten(1).norm(dim=1).clamp_min(eps) * _POLAR_EXPRESS_SAFETY)
+            .reciprocal()
+            .to(dtype=work_dtype)
+            .view(-1, 1, 1)
+        )
+        x = x * inv_norm
+        for a, b, c in _polar_express_schedule(steps):
+            gram = torch.bmm(x, x.transpose(1, 2))
+            poly = b * gram + c * torch.bmm(gram, gram)
+            x = a * x + torch.bmm(poly, x)
+    else:
+        inv_norm = (x.float().flatten(1).norm(dim=1) + eps).reciprocal().to(dtype=work_dtype).view(-1, 1, 1)
+        x = x * inv_norm
+        for _ in range(steps):
+            gram = torch.bmm(x, x.transpose(1, 2))
+            poly = _NS_B * gram + _NS_C * torch.bmm(gram, gram)
+            x = _NS_A * x + torch.bmm(poly, x)
 
     if transposed:
         x = x.transpose(1, 2)
     return x.to(dtype=grads.dtype)
+
+
+def polar_express_4_batched(grads: torch.Tensor, eps: float = 1e-7) -> torch.Tensor:
+    """Batched 4-step Polar Express orthogonalization over [N, R, C] matrices."""
+    return newton_schulz_5_batched(grads, steps=4, eps=eps, polar_express=True)
 
 
 def _ns5_bmm_canonical(x: torch.Tensor, ns_steps: int, eps: float) -> torch.Tensor:
@@ -68,6 +136,20 @@ def _ns5_bmm_canonical(x: torch.Tensor, ns_steps: int, eps: float) -> torch.Tens
         a = torch.bmm(x, x.transpose(1, 2))
         b = torch.baddbmm(a, a, a, beta=_NS_B, alpha=_NS_C)
         x = torch.baddbmm(x, b, x, beta=_NS_A, alpha=1.0)
+    return x
+
+
+def _polar_express_bmm_canonical(x: torch.Tensor, ns_steps: int, eps: float) -> torch.Tensor:
+    norms = (
+        (x.float().flatten(1).norm(dim=1).clamp_min(eps) * _POLAR_EXPRESS_SAFETY)
+        .view(-1, 1, 1)
+        .to(dtype=x.dtype)
+    )
+    x = x / norms
+    for ca, cb, cc in _polar_express_schedule(ns_steps):
+        a = torch.bmm(x, x.transpose(1, 2))
+        b = torch.baddbmm(a, a, a, beta=cb, alpha=cc)
+        x = torch.baddbmm(x, b, x, beta=ca, alpha=1.0)
     return x
 
 
@@ -81,15 +163,24 @@ def _batched_muon_bucket_core(
     eps: float,
     reduce_dim: int,
     compile_ns: bool = True,
+    polar_express: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Batched quintic Newton-Schulz and optional NorMuon second-moment normalization on (B, r, c)."""
-    global _COMPILED_BATCHED_NS5
-    if compile_ns and x.is_cuda and hasattr(torch, "compile"):
-        if _COMPILED_BATCHED_NS5 is None:
-            _COMPILED_BATCHED_NS5 = torch.compile(_ns5_bmm_canonical, dynamic=True)
-        orth_raw = _COMPILED_BATCHED_NS5(x, ns_steps, eps)
+    """Batched Polar Express / Newton-Schulz and optional NorMuon second-moment normalization."""
+    global _COMPILED_BATCHED_NS5, _COMPILED_BATCHED_PE
+    if polar_express:
+        if compile_ns and x.is_cuda and hasattr(torch, "compile"):
+            if _COMPILED_BATCHED_PE is None:
+                _COMPILED_BATCHED_PE = torch.compile(_polar_express_bmm_canonical, dynamic=True)
+            orth_raw = _COMPILED_BATCHED_PE(x, ns_steps, eps)
+        else:
+            orth_raw = _polar_express_bmm_canonical(x, ns_steps, eps)
     else:
-        orth_raw = _ns5_bmm_canonical(x, ns_steps, eps)
+        if compile_ns and x.is_cuda and hasattr(torch, "compile"):
+            if _COMPILED_BATCHED_NS5 is None:
+                _COMPILED_BATCHED_NS5 = torch.compile(_ns5_bmm_canonical, dynamic=True)
+            orth_raw = _COMPILED_BATCHED_NS5(x, ns_steps, eps)
+        else:
+            orth_raw = _ns5_bmm_canonical(x, ns_steps, eps)
 
     if normuon_beta2 <= 0.0:
         return orth_raw, v_stack
@@ -105,6 +196,75 @@ def _batched_muon_bucket_core(
     return orth, v_new
 
 
+@torch.no_grad()
+def apply_qk_clip(
+    model: nn.Module,
+    max_logit: float = 100.0,
+    *,
+    alpha: float = 0.5,
+) -> int:
+    """Apply Kimi-K2 QK-Clip to attention Q/K head weights to prevent FP8/BF16 logit explosion.
+
+    Uses per-head max attention logits recorded on attention modules (``last_qk_max``) when
+    available, falling back to a batched spectral-norm upper bound on ``(W_Q^h, W_K^h)``.
+    Returns the total number of attention heads clipped.
+    """
+    if max_logit <= 0.0:
+        return 0
+    clipped_heads = 0
+    alpha_f = min(1.0, max(0.0, float(alpha)))
+    beta_f = 1.0 - alpha_f
+
+    for mod in model.modules():
+        qkv = getattr(mod, "qkv", None)
+        n_heads = getattr(mod, "n_heads", None)
+        d_head = getattr(mod, "d_head", None)
+        if not isinstance(qkv, nn.Linear) or n_heads is None or d_head is None:
+            continue
+        w = qkv.weight
+        d_model = int(n_heads) * int(d_head)
+        if w.shape[0] != 3 * d_model:
+            continue
+
+        obs_max = getattr(mod, "last_qk_max", None)
+        if isinstance(obs_max, torch.Tensor) and obs_max.numel() == n_heads:
+            head_max = obs_max.detach().to(device=w.device, dtype=torch.float32).reshape(n_heads)
+            mod.last_qk_max = None
+        else:
+            # Estimate per-head spectral norm upper bound ||W_Q^h||_2 * ||W_K^h||_2 * d_model / sqrt(d_head).
+            wq = w[:d_model].detach().float().view(n_heads, d_head, -1)
+            wk = w[d_model : 2 * d_model].detach().float().view(n_heads, d_head, -1)
+            uq = torch.ones((n_heads, d_head, 1), device=w.device, dtype=torch.float32)
+            uk = torch.ones((n_heads, d_head, 1), device=w.device, dtype=torch.float32)
+            for _ in range(3):
+                vq = torch.bmm(wq.transpose(1, 2), uq)
+                vq = vq / vq.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                uq = torch.bmm(wq, vq)
+                uq = uq / uq.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                vk = torch.bmm(wk.transpose(1, 2), uk)
+                vk = vk / vk.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                uk = torch.bmm(wk, vk)
+                uk = uk / uk.norm(dim=1, keepdim=True).clamp_min(1e-8)
+            sq = torch.bmm(uq.transpose(1, 2), torch.bmm(wq, vq)).squeeze(-1).squeeze(-1).abs()
+            sk = torch.bmm(uk.transpose(1, 2), torch.bmm(wk, vk)).squeeze(-1).squeeze(-1).abs()
+            head_max = sq * sk * (float(w.shape[1]) / (float(d_head) ** 0.5))
+
+        over = head_max > float(max_logit)
+        if not bool(over.any().item()):
+            continue
+        eta = (float(max_logit) / head_max.clamp_min(float(max_logit))).clamp(max=1.0)
+        q_scale = torch.where(over, eta.pow(alpha_f), torch.ones_like(eta)).to(dtype=w.dtype)
+        k_scale = torch.where(over, eta.pow(beta_f), torch.ones_like(eta)).to(dtype=w.dtype)
+
+        w_q_view = w[:d_model].view(n_heads, d_head, -1)
+        w_k_view = w[d_model : 2 * d_model].view(n_heads, d_head, -1)
+        w_q_view.mul_(q_scale.view(n_heads, 1, 1))
+        w_k_view.mul_(k_scale.view(n_heads, 1, 1))
+        clipped_heads += int(over.sum().item())
+
+    return clipped_heads
+
+
 class MuonAdamW(Optimizer):
     """Hybrid optimizer: Muon/NorMuon on 2D hidden matrices (min dim >= 32), AdamW everywhere else."""
 
@@ -116,7 +276,8 @@ class MuonAdamW(Optimizer):
         momentum: float = 0.95,
         normuon_beta2: float = 0.0,
         nesterov: bool = True,
-        ns_steps: int = 5,
+        ns_steps: int | None = None,
+        polar_express: bool = True,
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
@@ -130,13 +291,15 @@ class MuonAdamW(Optimizer):
         if not 0.0 <= normuon_beta2 < 1.0:
             raise ValueError(f"normuon_beta2 must be in [0, 1), got {normuon_beta2}")
 
+        resolved_ns_steps = (4 if polar_express else 5) if ns_steps is None else int(ns_steps)
         defaults = {
             "lr": lr,
             "adamw_lr": adamw_lr,
             "momentum": momentum,
             "normuon_beta2": normuon_beta2,
             "nesterov": nesterov,
-            "ns_steps": ns_steps,
+            "ns_steps": resolved_ns_steps,
+            "polar_express": polar_express,
             "betas": betas,
             "eps": eps,
             "weight_decay": weight_decay,
@@ -175,7 +338,8 @@ class MuonAdamW(Optimizer):
         momentum: float = 0.95,
         normuon_beta2: float = 0.0,
         nesterov: bool = True,
-        ns_steps: int = 5,
+        ns_steps: int | None = None,
+        polar_express: bool = True,
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
@@ -220,6 +384,7 @@ class MuonAdamW(Optimizer):
             normuon_beta2=normuon_beta2,
             nesterov=nesterov,
             ns_steps=ns_steps,
+            polar_express=polar_express,
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
@@ -241,6 +406,7 @@ class MuonAdamW(Optimizer):
             normuon_beta2: float = float(group.get("normuon_beta2", 0.0))
             nesterov: bool = bool(group["nesterov"])
             ns_steps: int = int(group["ns_steps"])
+            polar_express: bool = bool(group.get("polar_express", True))
             beta1, beta2 = group["betas"]
             eps: float = float(group["eps"])
             min_dim: int = int(group["min_muon_dim"])
@@ -339,6 +505,7 @@ class MuonAdamW(Optimizer):
                     eps=eps,
                     reduce_dim=reduce_dim,
                     compile_ns=compile_ns,
+                    polar_express=polar_express,
                 )
 
                 orth_typed = orth_stack.to(dtype=dtype)

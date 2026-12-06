@@ -196,7 +196,8 @@ class RMSNorm(nn.Module):
         orig_dtype = x.dtype
         x_f32 = x.float()
         rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f32 * rms).to(orig_dtype) * self.weight
+        weight = self.weight if self.weight.dtype == orig_dtype else self.weight.to(dtype=orig_dtype)
+        return (x_f32 * rms).to(orig_dtype) * weight
 
 
 class QatLinear(nn.Linear):
@@ -218,6 +219,19 @@ class QatLinear(nn.Linear):
             scale = weight.detach().abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127.0
             quantized = torch.clamp(torch.round(weight / scale), -127.0, 127.0) * scale
             weight = weight + (quantized - weight).detach()
+        autocast_active = (
+            (x.is_cuda and torch.is_autocast_enabled("cuda"))
+            or (not x.is_cuda and torch.is_autocast_enabled("cpu"))
+        )
+        if not autocast_active:
+            if weight.dtype != x.dtype:
+                weight = weight.to(dtype=x.dtype)
+            bias = (
+                None
+                if self.bias is None
+                else (self.bias if self.bias.dtype == x.dtype else self.bias.to(dtype=x.dtype))
+            )
+            return F.linear(x, weight, bias)
         return F.linear(x, weight, self.bias)
 
 
@@ -246,6 +260,8 @@ class SmolgenAttention(nn.Module):
         self.smolgen_gen_sz = cfg.smolgen_gen_sz
         self.dropout = cfg.dropout
         self.use_fp8_linear = False
+        self.track_qk_max = False
+        self.last_qk_max: torch.Tensor | None = None
 
         self.qkv = QatLinear(cfg.d_model, 3 * cfg.d_model, bias=False, qat_enabled=qat_enabled)
         self.out_proj = QatLinear(cfg.d_model, cfg.d_model, bias=False, qat_enabled=qat_enabled)
@@ -272,7 +288,12 @@ class SmolgenAttention(nn.Module):
         comp = self.smolgen_compress(x).reshape(bsz, BOARD_SQUARES * SMOLGEN_COMPRESS_DIM)
         mid = F.silu(self.smolgen_norm(self.smolgen_fc1(comp)))
         head_gen = F.silu(self.smolgen_fc2(mid)).view(bsz, self.n_heads, self.smolgen_gen_sz)
-        bias = torch.matmul(head_gen, smolgen_weight_gen).view(
+        swg = (
+            smolgen_weight_gen
+            if smolgen_weight_gen.dtype == head_gen.dtype
+            else smolgen_weight_gen.to(dtype=head_gen.dtype)
+        )
+        bias = torch.matmul(head_gen, swg).view(
             bsz, self.n_heads, BOARD_SQUARES, BOARD_SQUARES
         )
 
@@ -287,6 +308,12 @@ class SmolgenAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
+        if self.track_qk_max and self.training:
+            with torch.no_grad():
+                q_max = q.detach().float().norm(dim=-1).amax(dim=(0, 2))
+                k_max = k.detach().float().norm(dim=-1).amax(dim=(0, 2))
+                self.last_qk_max = q_max * k_max * (float(self.d_head) ** -0.5)
+
         attn_out = F.scaled_dot_product_attention(
             q,
             k,
@@ -300,8 +327,26 @@ class SmolgenAttention(nn.Module):
         return self.out_proj(merged)
 
 
+def _fuse_legacy_gate_up_hook(
+    state_dict: dict[str, torch.Tensor],
+    prefix: str,
+    _local_metadata: dict[str, object],
+    _strict: bool,
+    _missing_keys: list[str],
+    _unexpected_keys: list[str],
+    _error_msgs: list[str],
+) -> None:
+    gate_key = f"{prefix}w_gate.weight"
+    up_key = f"{prefix}w_up.weight"
+    fused_key = f"{prefix}w_gate_up.weight"
+    if fused_key not in state_dict and gate_key in state_dict and up_key in state_dict:
+        w_gate = state_dict.pop(gate_key)
+        w_up = state_dict.pop(up_key)
+        state_dict[fused_key] = torch.cat((w_gate, w_up), dim=0)
+
+
 class TransformerBlock(nn.Module):
-    """Pre-RMSNorm Smolgen attention block paired with a Pre-RMSNorm SwiGLU FFN."""
+    """Pre-RMSNorm Smolgen attention block paired with a fused Pre-RMSNorm SwiGLU FFN."""
 
     def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
         super().__init__()
@@ -310,21 +355,22 @@ class TransformerBlock(nn.Module):
         self.norm_attn = RMSNorm(cfg.d_model)
         self.attn = SmolgenAttention(cfg, qat_enabled=qat_enabled)
         self.norm_ffn = RMSNorm(cfg.d_model)
-        self.w_gate = QatLinear(cfg.d_model, cfg.d_ff, bias=False, qat_enabled=qat_enabled)
-        self.w_up = QatLinear(cfg.d_model, cfg.d_ff, bias=False, qat_enabled=qat_enabled)
+        self.w_gate_up = QatLinear(cfg.d_model, 2 * cfg.d_ff, bias=False, qat_enabled=qat_enabled)
         self.w_down = QatLinear(cfg.d_ff, cfg.d_model, bias=False, qat_enabled=qat_enabled)
         self.resid_drop = nn.Dropout(cfg.dropout) if cfg.dropout > 0.0 else nn.Identity()
+        self._register_load_state_dict_pre_hook(_fuse_legacy_gate_up_hook)
 
     def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
         x = x + self.resid_drop(self.attn(self.norm_attn(x), smolgen_weight_gen))
         h = self.norm_ffn(x)
-        if not self.qat_enabled:
-            w_gu = torch.cat((self.w_gate.weight, self.w_up.weight), dim=0)
-            gu = _linear_op(h, w_gu, None, self.use_fp8_linear)
+        if self.use_fp8_linear and not self.qat_enabled:
+            gu = _linear_op(h, self.w_gate_up.weight, None, True)
             gate, up = gu.chunk(2, dim=-1)
-            ffn = _linear_op(F.silu(gate) * up, self.w_down.weight, None, self.use_fp8_linear)
+            ffn = _linear_op(F.silu(gate) * up, self.w_down.weight, None, True)
         else:
-            ffn = self.w_down(F.silu(self.w_gate(h)) * self.w_up(h))
+            gu = self.w_gate_up(h)
+            gate, up = gu.chunk(2, dim=-1)
+            ffn = self.w_down(F.silu(gate) * up)
         return x + self.resid_drop(ffn)
 
 
@@ -421,9 +467,24 @@ class LoopedSmolgenNet(nn.Module):
             if isinstance(mod, (QatLinear, TransformerBlock)):
                 mod.qat_enabled = enabled
 
+    def set_qk_tracking(self, enabled: bool) -> int:
+        flag = bool(enabled)
+        count = 0
+        for mod in self.modules():
+            if isinstance(mod, SmolgenAttention):
+                mod.track_qk_max = flag
+                if not flag:
+                    mod.last_qk_max = None
+                count += 1
+        return count
+
     def _run_prelude(self, planes: torch.Tensor) -> torch.Tensor:
-        tokens = planes.transpose(1, 2).to(dtype=self.input_proj.weight.dtype)
-        x = self.input_proj(tokens) + self.pos_embed
+        tokens = planes.transpose(1, 2)
+        if not tokens.is_floating_point():
+            tokens = tokens.to(dtype=self.input_proj.weight.dtype)
+        x = self.input_proj(tokens)
+        pos = self.pos_embed if self.pos_embed.dtype == x.dtype else self.pos_embed.to(dtype=x.dtype)
+        x = x + pos
         for block in self.prelude:
             x = block(x, self.smolgen_weight_gen)
         return x
@@ -431,7 +492,10 @@ class LoopedSmolgenNet(nn.Module):
     def _run_loops(self, state: torch.Tensor, start_k: int, end_k: int) -> torch.Tensor:
         x = state
         for step_idx in range(start_k, end_k):
-            x = x + self.loop_step_embed[step_idx]
+            step_emb = self.loop_step_embed[step_idx]
+            if step_emb.dtype != x.dtype:
+                step_emb = step_emb.to(dtype=x.dtype)
+            x = x + step_emb
             for block in self.loop_blocks:
                 x = block(x, self.smolgen_weight_gen)
         return x
@@ -456,10 +520,58 @@ class LoopedSmolgenNet(nn.Module):
         loop_state = self._run_loops(x, 0, self.cfg.k_tier1)
         return self._run_coda_and_heads(loop_state), loop_state
 
-    def forward_tier2(self, loop_state: torch.Tensor) -> ModelOutput:
-        """Resume from cached Tier-1 loop_state for loops k_tier1..k_tier2, then coda + heads."""
+    def forward_tier2(
+        self,
+        loop_state: torch.Tensor,
+        *,
+        tier1_out: ModelOutput | None = None,
+        split_tier2_frac: float = 1.0,
+    ) -> ModelOutput:
+        """Resume from cached Tier-1 loop_state for loops k_tier1..k_tier2, then coda + heads.
+
+        When ``0 < split_tier2_frac < 1`` and ``tier1_out`` is supplied, only the top
+        ``ceil(B * split_tier2_frac)`` highest-uncertainty samples execute the extra Tier-2 loops
+        and coda, scattering their refined predictions over ``tier1_out``.
+        """
+        bsz = int(loop_state.shape[0])
+        if 0.0 < split_tier2_frac < 1.0 and tier1_out is not None and bsz > 1:
+            k_sel = max(1, min(bsz, int(math.ceil(bsz * float(split_tier2_frac)))))
+            _, top_idx = torch.topk(
+                tier1_out.uncertainty_logvar.detach(),
+                k=k_sel,
+                dim=0,
+                largest=True,
+                sorted=False,
+            )
+            sub_refined = self._run_loops(loop_state[top_idx], self.cfg.k_tier1, self.cfg.k_tier2)
+            sub_out = self._run_coda_and_heads(sub_refined)
+            return ModelOutput(
+                wdl_logits=tier1_out.wdl_logits.index_copy(
+                    0, top_idx, sub_out.wdl_logits.to(dtype=tier1_out.wdl_logits.dtype)
+                ),
+                uncertainty_logvar=tier1_out.uncertainty_logvar.index_copy(
+                    0,
+                    top_idx,
+                    sub_out.uncertainty_logvar.to(dtype=tier1_out.uncertainty_logvar.dtype),
+                ),
+                mlh=tier1_out.mlh.index_copy(0, top_idx, sub_out.mlh.to(dtype=tier1_out.mlh.dtype)),
+                policy_logits=tier1_out.policy_logits.index_copy(
+                    0, top_idx, sub_out.policy_logits.to(dtype=tier1_out.policy_logits.dtype)
+                ),
+            )
         refined = self._run_loops(loop_state, self.cfg.k_tier1, self.cfg.k_tier2)
         return self._run_coda_and_heads(refined)
+
+    def forward_tier1_and_tier2(
+        self,
+        planes: torch.Tensor,
+        *,
+        split_tier2_frac: float = 1.0,
+    ) -> tuple[ModelOutput, ModelOutput]:
+        """Run Tier-1 and (full or split-batch) Tier-2 in a single entry point."""
+        t1, loop_state = self.forward_tier1(planes)
+        t2 = self.forward_tier2(loop_state, tier1_out=t1, split_tier2_frac=split_tier2_frac)
+        return t1, t2
 
     def forward_full(self, planes: torch.Tensor, k_loops: int | None = None) -> ModelOutput:
         """Single-call forward running prelude, k_loops (default k_tier2), coda, and heads."""
@@ -514,7 +626,16 @@ def export_finn_weights(
     quantized_count = 0
 
     with torch.no_grad():
-        state = model.state_dict()
+        raw_state = model.state_dict()
+        state: dict[str, torch.Tensor] = {}
+        for raw_name, raw_tensor in raw_state.items():
+            if raw_name.endswith(".w_gate_up.weight"):
+                w_gate, w_up = raw_tensor.chunk(2, dim=0)
+                prefix = raw_name[: -len("w_gate_up.weight")]
+                state[f"{prefix}w_gate.weight"] = w_gate
+                state[f"{prefix}w_up.weight"] = w_up
+            else:
+                state[raw_name] = raw_tensor
         for raw_name in sorted(state):
             tensor = state[raw_name].detach().to(device="cpu", dtype=torch.float32).contiguous()
             shape = tuple(int(d) for d in tensor.shape)
