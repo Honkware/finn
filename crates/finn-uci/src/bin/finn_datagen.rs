@@ -85,6 +85,7 @@ struct Config {
     save_fast: bool,
     policy_prob_pct: u32,
     pin_threads: bool,
+    small_thresh: i32,
     random_plies: usize,
     dfrc_pct: u32,
     max_open_cp: i32,
@@ -106,15 +107,16 @@ impl Default for Config {
             syzygy_path: None,
             threads: thread::available_parallelism().map_or(8, |n| n.get().clamp(1, 64)),
             target_positions: 1_000_000,
-            fast_nodes: 2_400,
-            soft_fast_nodes: 1_200,
-            deep_nodes: 12_000,
-            soft_deep_nodes: 4_500,
-            full_prob_pct: 12,
-            surprise_cp: 160,
+            fast_nodes: 1_800,
+            soft_fast_nodes: 1_000,
+            deep_nodes: 7_500,
+            soft_deep_nodes: 3_500,
+            full_prob_pct: 8,
+            surprise_cp: 170,
             save_fast: true,
             policy_prob_pct: 100,
             pin_threads: true,
+            small_thresh: 310,
             random_plies: 8,
             dfrc_pct: 40,
             max_open_cp: 240,
@@ -588,6 +590,13 @@ fn parse_args() -> Result<Config, String> {
                 cfg.pin_threads = false;
                 i += 1;
             }
+            "--small-thresh" => {
+                cfg.small_thresh = next(i)?
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(0, 2_000);
+                i += 2;
+            }
             "--random-plies" => {
                 cfg.random_plies = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.min(20);
                 i += 2;
@@ -624,10 +633,10 @@ fn parse_args() -> Result<Config, String> {
                 println!(
                     "finn-datagen [--npy-dir <dir>] [--out <file.finndat>] [--policy-out <file.jsonl>] \
                      [--reanalyze-fens <prior_policy.jsonl>] \
-                     [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] \
+                     [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] [--small-thresh 310] \
                      [--weights <path.finn>] [--syzygy <dir>] [--threads N] [--positions N] \
-                     [--fast-nodes 2400] [--soft-fast-nodes 1200] [--deep-nodes 12000] [--soft-deep-nodes 4500] \
-                     [--full-prob-pct 12] [--surprise-cp 160] [--save-fast|--no-save-fast] [--policy-prob-pct 100] \
+                     [--fast-nodes 1800] [--soft-fast-nodes 1000] [--deep-nodes 7500] [--soft-deep-nodes 3500] \
+                     [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] [--policy-prob-pct 100] \
                      [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
                      [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
@@ -1063,6 +1072,7 @@ fn run_reanalyze_mode(
             searcher.set_thread_idx(tid);
             if let Some(ref sw) = small_weights {
                 searcher.set_small_nnue(Some(Arc::clone(sw)));
+                searcher.set_small_net_threshold(cfg.small_thresh);
             }
             if let Some(ref o) = oracle {
                 searcher.set_oracle(Some(Arc::clone(o)));
@@ -1360,6 +1370,7 @@ fn main() -> Result<(), String> {
             searcher.set_thread_idx(tid);
             if let Some(ref sw) = small_weights {
                 searcher.set_small_nnue(Some(Arc::clone(sw)));
+                searcher.set_small_net_threshold(cfg.small_thresh);
             }
             if let Some(ref o) = oracle {
                 searcher.set_oracle(Some(Arc::clone(o)));
@@ -1596,7 +1607,7 @@ fn main() -> Result<(), String> {
                         -probe.score_cp
                     };
                     let piece_count = pos.occupancy().count_ones();
-                    if white_cp.abs() >= 900 || probe.score_cp.abs() >= MATE_THRESHOLD {
+                    if white_cp.abs() >= 750 || probe.score_cp.abs() >= MATE_THRESHOLD {
                         let sgn = if white_cp > 0 { 1 } else { -1 };
                         if sgn == win_sign {
                             win_streak += 1;
@@ -1605,14 +1616,15 @@ fn main() -> Result<(), String> {
                             win_streak = 1;
                         }
                         draw_streak = 0;
-                        if win_streak >= 5 {
+                        let decisive = white_cp.abs() >= 1_400 || probe.score_cp.abs() >= MATE_THRESHOLD;
+                        if win_streak >= 4 || (decisive && win_streak >= 2) {
                             white_result = win_sign;
                             break;
                         }
-                    } else if (piece_count <= 24 || ply >= 80) && white_cp.abs() <= 12 {
+                    } else if (piece_count <= 24 || ply >= 60) && white_cp.abs() <= 15 {
                         draw_streak += 1;
                         win_streak = 0;
-                        if draw_streak >= 8 {
+                        if draw_streak >= 6 {
                             white_result = 0;
                             break;
                         }

@@ -268,6 +268,7 @@ pub struct TacticalSearcher {
     nmp_min_ply: usize,
     root_move_nodes: Box<[u64; 4096]>,
     root_node_frac_sink: Option<Arc<AtomicU16>>,
+    small_net_threshold: i32,
     params: SearchParams,
 }
 
@@ -370,12 +371,17 @@ impl TacticalSearcher {
                 .try_into()
                 .expect("root_move_nodes size"),
             root_node_frac_sink: None,
+            small_net_threshold: 310,
             params: SearchParams::from_env(),
         }
     }
 
     pub fn set_root_node_frac_sink(&mut self, sink: Option<Arc<AtomicU16>>) {
         self.root_node_frac_sink = sink;
+    }
+
+    pub fn set_small_net_threshold(&mut self, thresh: i32) {
+        self.small_net_threshold = thresh.clamp(0, 2_000);
     }
 
     pub fn with_shared_history(mut self, shared_hist: Arc<SharedHistory>) -> Self {
@@ -455,7 +461,7 @@ impl TacticalSearcher {
     fn evaluate_ply(&mut self, pos: &Position, ply: usize) -> i32 {
         let pc = pos.occupancy().count_ones();
         if let (Some(sw), Some(s_finny)) = (&self.small_weights, &mut self.small_finny)
-            && simple_material_eval(pos).abs() >= 310
+            && simple_material_eval(pos).abs() >= self.small_net_threshold
         {
             if !self.small_acc_valid[ply] {
                 let mut k = ply;
@@ -904,9 +910,13 @@ impl TacticalSearcher {
             }
 
             if !escalated {
+                let quiet_best =
+                    !in_check && !best_move.is_capture() && !best_move.is_promotion();
+                let tactical_soft = (base_soft_nodes / 2).max(300);
+                if !quiet_best && cur_depth >= 5 && self.nodes >= tactical_soft {
+                    break;
+                }
                 if base_soft_nodes > 0 && self.nodes >= base_soft_nodes {
-                    let quiet_best =
-                        !in_check && !best_move.is_capture() && !best_move.is_promotion();
                     if quiet_best
                         && best_score.abs() < 1_800
                         && (best_score - root_static_cp).abs() >= surprise_cp
