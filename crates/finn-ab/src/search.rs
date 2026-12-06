@@ -234,6 +234,7 @@ pub struct TacticalSearcher {
     major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
+    cont_corr2: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     cutoff_cnt: [u8; MAX_PLY + 4],
@@ -289,6 +290,10 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("cont_corr piece count");
+        let cont_corr2: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
+            .into_boxed_slice()
+            .try_into()
+            .expect("cont_corr2 piece count");
         let capture_hist: Box<[[[[i16; 6]; 2]; 64]; 12]> =
             vec![[[[0i16; 6]; 2]; 64]; 12]
                 .into_boxed_slice()
@@ -327,6 +332,7 @@ impl TacticalSearcher {
             major_corr,
             minor_corr,
             cont_corr,
+            cont_corr2,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             cutoff_cnt: [0; MAX_PLY + 4],
@@ -1293,12 +1299,20 @@ impl TacticalSearcher {
             } else {
                 0
             };
+            let cont_c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                (self.cont_corr2[self.move_piece12[ply - 1] as usize]
+                    [self.move_to[ply - 1] as usize] as i32)
+                    / 448
+            } else {
+                0
+            };
             let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
                 + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
                 + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
                 + (self.major_corr[side_i][major_idx] as i32) / 384
                 + (self.minor_corr[side_i][minor_idx] as i32) / 384
-                + cont_c;
+                + cont_c
+                + cont_c2;
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
@@ -1409,7 +1423,7 @@ impl TacticalSearcher {
                 + if tt_pv { 25 } else { 0 })
             .max(40);
             if corrected_eval - rfp_margin >= beta {
-                return corrected_eval;
+                return (corrected_eval + beta) / 2;
             }
         }
 
@@ -1512,7 +1526,7 @@ impl TacticalSearcher {
             if !tt_blocks_pc {
                 let see_threshold = (pc_beta - corrected_eval).max(0);
                 let mut pc_moves = MoveList::new();
-                pos.generate_tactical_moves(&mut pc_moves);
+                pos.generate_noisy_moves(&mut pc_moves);
                 let pc_len = pc_moves.len();
                 let mut pc_scores = [0i32; 256];
                 if pc_len > 0 {
@@ -2445,6 +2459,14 @@ impl TacticalSearcher {
                         &mut self.cont_corr[prev_pc12 as usize][prev_to],
                         residual,
                         c_weight,
+                    );
+                }
+                if prev2_pc12 < 12 {
+                    let c2_weight = (weight * 3 / 8).max(1);
+                    update_corr_entry(
+                        &mut self.cont_corr2[prev2_pc12 as usize][prev2_to],
+                        residual,
+                        c2_weight,
                     );
                 }
             }
