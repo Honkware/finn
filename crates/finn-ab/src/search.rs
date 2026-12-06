@@ -25,12 +25,18 @@ const EVAL_NONE: i32 = 32_001;
 const NO_PREV_PIECE: u8 = 255;
 const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
 
-/// Lock-free atomic pawn history & pawn correction tables shared across Lazy SMP threads
-/// (Pawnocchio c8b8e60f: +7.45 Elo at 32T).
+/// Lock-free atomic pawn history & full correction history tables shared across Lazy SMP threads
+/// (Pawnocchio c8b8e60f + PlentyChess 7 SMP shared corrhist).
 pub struct SharedHistory {
     pawn_hist: Box<[AtomicI16]>,
     pawn_corr: Box<[AtomicI16]>,
+    non_pawn_corr: Box<[AtomicI16]>,
+    major_corr: Box<[AtomicI16]>,
+    minor_corr: Box<[AtomicI16]>,
 }
+
+const NON_PAWN_CORR_LEN: usize = 2 * 2 * PAWN_CORR_SIZE;
+const SIDE_CORR_LEN: usize = 2 * PAWN_CORR_SIZE;
 
 impl Default for SharedHistory {
     fn default() -> Self {
@@ -40,20 +46,29 @@ impl Default for SharedHistory {
 
 impl SharedHistory {
     pub fn new() -> Self {
-        let pawn_hist: Vec<AtomicI16> = (0..PAWN_HIST_LEN).map(|_| AtomicI16::new(0)).collect();
-        let pawn_corr: Vec<AtomicI16> = (0..PAWN_CORR_LEN).map(|_| AtomicI16::new(0)).collect();
+        let alloc = |n: usize| -> Box<[AtomicI16]> {
+            (0..n).map(|_| AtomicI16::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        };
         Self {
-            pawn_hist: pawn_hist.into_boxed_slice(),
-            pawn_corr: pawn_corr.into_boxed_slice(),
+            pawn_hist: alloc(PAWN_HIST_LEN),
+            pawn_corr: alloc(PAWN_CORR_LEN),
+            non_pawn_corr: alloc(NON_PAWN_CORR_LEN),
+            major_corr: alloc(SIDE_CORR_LEN),
+            minor_corr: alloc(SIDE_CORR_LEN),
         }
     }
 
     pub fn clear(&self) {
-        for v in self.pawn_hist.iter() {
-            v.store(0, Ordering::Relaxed);
-        }
-        for v in self.pawn_corr.iter() {
-            v.store(0, Ordering::Relaxed);
+        for tbl in [
+            &self.pawn_hist,
+            &self.pawn_corr,
+            &self.non_pawn_corr,
+            &self.major_corr,
+            &self.minor_corr,
+        ] {
+            for v in tbl.iter() {
+                v.store(0, Ordering::Relaxed);
+            }
         }
     }
 
@@ -69,6 +84,15 @@ impl SharedHistory {
         let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
             .clamp(-HIST_MAX, HIST_MAX) as i16;
         self.pawn_hist[idx].store(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn update_atomic_corr(slot: &AtomicI16, residual: i32, weight: i32) {
+        let cur = slot.load(Ordering::Relaxed) as i32;
+        let target = residual * 256;
+        let next = ((cur * (256 - weight) + target * weight) / 256)
+            .clamp(-16_384, 16_384) as i16;
+        slot.store(next, Ordering::Relaxed);
     }
 
     #[inline]
@@ -91,12 +115,53 @@ impl SharedHistory {
         residual: i32,
         weight: i32,
     ) {
-        let idx = Self::pawn_corr_idx(side, has_queens, pawn_idx);
-        let cur = self.pawn_corr[idx].load(Ordering::Relaxed) as i32;
-        let target = residual * 256;
-        let next = ((cur * (256 - weight) + target * weight) / 256)
-            .clamp(-16_384, 16_384) as i16;
-        self.pawn_corr[idx].store(next, Ordering::Relaxed);
+        Self::update_atomic_corr(
+            &self.pawn_corr[Self::pawn_corr_idx(side, has_queens, pawn_idx)],
+            residual,
+            weight,
+        );
+    }
+
+    #[inline]
+    pub fn load_non_pawn_corr(&self, side: usize, piece_color: usize, idx: usize) -> i32 {
+        self.non_pawn_corr[((side * 2 + piece_color) * PAWN_CORR_SIZE) + idx]
+            .load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_non_pawn_corr(
+        &self,
+        side: usize,
+        piece_color: usize,
+        idx: usize,
+        residual: i32,
+        weight: i32,
+    ) {
+        Self::update_atomic_corr(
+            &self.non_pawn_corr[((side * 2 + piece_color) * PAWN_CORR_SIZE) + idx],
+            residual,
+            weight,
+        );
+    }
+
+    #[inline]
+    pub fn load_major_corr(&self, side: usize, idx: usize) -> i32 {
+        self.major_corr[side * PAWN_CORR_SIZE + idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_major_corr(&self, side: usize, idx: usize, residual: i32, weight: i32) {
+        Self::update_atomic_corr(&self.major_corr[side * PAWN_CORR_SIZE + idx], residual, weight);
+    }
+
+    #[inline]
+    pub fn load_minor_corr(&self, side: usize, idx: usize) -> i32 {
+        self.minor_corr[side * PAWN_CORR_SIZE + idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_minor_corr(&self, side: usize, idx: usize, residual: i32, weight: i32) {
+        Self::update_atomic_corr(&self.minor_corr[side * PAWN_CORR_SIZE + idx], residual, weight);
     }
 }
 
@@ -230,9 +295,6 @@ pub struct TacticalSearcher {
     cont_hist4: Box<[i16]>,
     cont_hist6: Box<[i16]>,
     low_ply_hist: Box<[[[i16; 64]; 64]; 4]>,
-    non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
-    major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
-    minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
@@ -272,19 +334,6 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("low_ply_hist ply count");
-        let non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
-            vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
-                .into_boxed_slice()
-                .try_into()
-                .expect("non_pawn_corr side count");
-        let major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("major_corr side count");
-        let minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("minor_corr side count");
         let cont_corr: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
             .into_boxed_slice()
             .try_into()
@@ -323,9 +372,6 @@ impl TacticalSearcher {
             cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist6: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             low_ply_hist,
-            non_pawn_corr,
-            major_corr,
-            minor_corr,
             cont_corr,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
@@ -1294,10 +1340,10 @@ impl TacticalSearcher {
                 0
             };
             let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
-                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
-                + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384
+                + self.shared_hist.load_non_pawn_corr(side_i, 0, np_w_idx) / 320
+                + self.shared_hist.load_non_pawn_corr(side_i, 1, np_b_idx) / 320
+                + self.shared_hist.load_major_corr(side_i, major_idx) / 384
+                + self.shared_hist.load_minor_corr(side_i, minor_idx) / 384
                 + cont_c;
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
@@ -2435,10 +2481,14 @@ impl TacticalSearcher {
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, residual, weight);
                 let np_weight = (weight * 3 / 4).max(1);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
-                update_corr_entry(&mut self.major_corr[side_i][major_idx], residual, np_weight);
-                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], residual, np_weight);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 0, np_w_idx, residual, np_weight);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 1, np_b_idx, residual, np_weight);
+                self.shared_hist
+                    .update_major_corr(side_i, major_idx, residual, np_weight);
+                self.shared_hist
+                    .update_minor_corr(side_i, minor_idx, residual, np_weight);
                 if prev_pc12 < 12 {
                     let c_weight = (weight / 2).max(1);
                     update_corr_entry(
