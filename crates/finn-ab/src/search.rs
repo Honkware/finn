@@ -16,7 +16,7 @@ pub const MAX_PLY: usize = 96;
 const MAX_QS_PLY: u8 = 12;
 const TACTICAL_SPIKE_CP: i32 = 150;
 const PAWN_CORR_SIZE: usize = 16_384;
-const CONT_CORR_2PLY_SIDE: usize = 384 * 384;
+const CONT_CORR_2PLY_SIDE: usize = 8_192;
 const CONT_HIST_LEN: usize = 12 * 64 * 6 * 64;
 const HIST_MAX: i32 = 16_384;
 const EVAL_NONE: i32 = 32_001;
@@ -334,9 +334,11 @@ impl TacticalSearcher {
         }
         let i2 = ((p2 as usize) % 6) * 64 + (self.move_to[ply - 1] as usize);
         let i1 = ((p1 as usize) % 6) * 64 + (self.move_to[ply] as usize);
-        Some(side_i * CONT_CORR_2PLY_SIDE + i2 * 384 + i1)
+        let idx = (i2.wrapping_mul(397) ^ i1) & (CONT_CORR_2PLY_SIDE - 1);
+        Some(side_i * CONT_CORR_2PLY_SIDE + idx)
     }
 
+    #[cfg(test)]
     #[inline]
     fn eval_correction(&self, pos: &Position, ply: usize) -> i32 {
         let side_i = pos.side.index();
@@ -2148,10 +2150,7 @@ impl TacticalSearcher {
             } else {
                 self.evaluate_ply(pos, ply)
             };
-            let scaled_sp =
-                (raw_stand_pat * (200 - (pos.halfmove as i32).min(100))) / 200;
-            stand_pat = (scaled_sp + self.eval_correction(pos, ply))
-                .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            stand_pat = raw_stand_pat;
             if let Some(entry) = tt_hit {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
@@ -2191,31 +2190,12 @@ impl TacticalSearcher {
         }
 
         let len = list.len();
-        let side_i = pos.side.index();
         let mut scores = [0i32; 256];
         for (i, &mv) in list.as_slice().iter().enumerate() {
             scores[i] = if mv == tt_move {
                 2_000_000
             } else {
-                let base = score_tactical_move(pos, mv);
-                if mv.is_capture() {
-                    let mover_p6 = pos
-                        .piece_on(mv.from())
-                        .map(|(_, p)| p.index())
-                        .unwrap_or(Piece::Pawn.index());
-                    let victim_p6 = if mv.kind() == MoveKind::EnPassant {
-                        Piece::Pawn.index()
-                    } else {
-                        pos.piece_on(mv.to())
-                            .map(|(_, p)| p.index())
-                            .unwrap_or(Piece::Pawn.index())
-                    };
-                    let cap_h =
-                        self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
-                    base + cap_h / 2
-                } else {
-                    base
-                }
+                score_tactical_move(pos, mv)
             };
         }
 
@@ -2244,10 +2224,6 @@ impl TacticalSearcher {
                 }
             }
 
-            let cur_pc12 = pos
-                .piece_on(mv.from())
-                .map(|(c, p)| c.index() * 6 + p.index())
-                .unwrap_or(NO_PREV_PIECE as usize);
             let undo = pos.make_move(mv);
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
@@ -2256,8 +2232,6 @@ impl TacticalSearcher {
             } else {
                 self.path_floor[ply]
             };
-            self.move_piece12[ply + 1] = cur_pc12 as u8;
-            self.move_to[ply + 1] = mv.to().index() as u8;
 
             let score = -self.qsearch(pos, ply + 1, qs_ply + 1, -beta, -alpha, stop);
             pos.unmake_move(mv, undo);
