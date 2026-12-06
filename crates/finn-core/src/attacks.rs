@@ -42,6 +42,7 @@ const BISHOP_MAGICS: [u64; 64] = [
 ];
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct MagicEntry {
     mask: u64,
     magic: u64,
@@ -49,10 +50,86 @@ struct MagicEntry {
     shift: u32,
 }
 
+const fn init_knights() -> [u64; 64] {
+    let mut t = [0u64; 64];
+    let deltas: [(i32, i32); 8] = [
+        (-2, -1), (-2, 1), (-1, -2), (-1, 2),
+        (1, -2), (1, 2), (2, -1), (2, 1),
+    ];
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f = (sq & 7) as i32;
+        let r = (sq >> 3) as i32;
+        let mut i = 0usize;
+        while i < 8 {
+            let nf = f + deltas[i].0;
+            let nr = r + deltas[i].1;
+            if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
+                t[sq] |= 1u64 << ((nr * 8 + nf) as usize);
+            }
+            i += 1;
+        }
+        sq += 1;
+    }
+    t
+}
+
+const fn init_kings() -> [u64; 64] {
+    let mut t = [0u64; 64];
+    let deltas: [(i32, i32); 8] = [
+        (-1, -1), (-1, 0), (-1, 1), (0, -1),
+        (0, 1), (1, -1), (1, 0), (1, 1),
+    ];
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f = (sq & 7) as i32;
+        let r = (sq >> 3) as i32;
+        let mut i = 0usize;
+        while i < 8 {
+            let nf = f + deltas[i].0;
+            let nr = r + deltas[i].1;
+            if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
+                t[sq] |= 1u64 << ((nr * 8 + nf) as usize);
+            }
+            i += 1;
+        }
+        sq += 1;
+    }
+    t
+}
+
+const fn init_pawns() -> [[u64; 64]; 2] {
+    let mut t = [[0u64; 64]; 2];
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f = (sq & 7) as i32;
+        let r = (sq >> 3) as i32;
+        if r < 7 {
+            if f > 0 {
+                t[0][sq] |= 1u64 << (((r + 1) * 8 + (f - 1)) as usize);
+            }
+            if f < 7 {
+                t[0][sq] |= 1u64 << (((r + 1) * 8 + (f + 1)) as usize);
+            }
+        }
+        if r > 0 {
+            if f > 0 {
+                t[1][sq] |= 1u64 << (((r - 1) * 8 + (f - 1)) as usize);
+            }
+            if f < 7 {
+                t[1][sq] |= 1u64 << (((r - 1) * 8 + (f + 1)) as usize);
+            }
+        }
+        sq += 1;
+    }
+    t
+}
+
+static KNIGHT_ATTACKS: [u64; 64] = init_knights();
+static KING_ATTACKS: [u64; 64] = init_kings();
+static PAWN_ATTACKS: [[u64; 64]; 2] = init_pawns();
+
 struct AttackTables {
-    knights: [u64; 64],
-    kings: [u64; 64],
-    pawns: [[u64; 64]; 2],
     rook_entries: [MagicEntry; 64],
     bishop_entries: [MagicEntry; 64],
     slider_table: Box<[u64]>,
@@ -61,6 +138,19 @@ struct AttackTables {
 }
 
 static TABLES: OnceLock<AttackTables> = OnceLock::new();
+
+#[inline(always)]
+fn slider_idx(e: MagicEntry, occ: u64) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: `target_feature = "bmi2"` is enabled at compile time.
+        e.offset + unsafe { std::arch::x86_64::_pext_u64(occ, e.mask) } as usize
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        e.offset + (((occ & e.mask).wrapping_mul(e.magic)) >> e.shift) as usize
+    }
+}
 
 fn slider_ray_attacks(sq: usize, occ: u64, dirs: &[(i32, i32)]) -> u64 {
     let f0 = (sq & 7) as i32;
@@ -83,55 +173,7 @@ fn slider_ray_attacks(sq: usize, occ: u64, dirs: &[(i32, i32)]) -> u64 {
 }
 
 fn init_tables() -> AttackTables {
-    let mut knights = [0u64; 64];
-    let mut kings = [0u64; 64];
-    let mut pawns = [[0u64; 64]; 2];
-
-    let knight_deltas = [
-        (-2, -1), (-2, 1), (-1, -2), (-1, 2),
-        (1, -2), (1, 2), (2, -1), (2, 1),
-    ];
-    let king_deltas = [
-        (-1, -1), (-1, 0), (-1, 1), (0, -1),
-        (0, 1), (1, -1), (1, 0), (1, 1),
-    ];
-
-    for sq in 0..64 {
-        let f = (sq & 7) as i32;
-        let r = (sq >> 3) as i32;
-        for &(df, dr) in &knight_deltas {
-            let nf = f + df;
-            let nr = r + dr;
-            if (0..8).contains(&nf) && (0..8).contains(&nr) {
-                knights[sq] |= 1u64 << ((nr * 8 + nf) as usize);
-            }
-        }
-        for &(df, dr) in &king_deltas {
-            let nf = f + df;
-            let nr = r + dr;
-            if (0..8).contains(&nf) && (0..8).contains(&nr) {
-                kings[sq] |= 1u64 << ((nr * 8 + nf) as usize);
-            }
-        }
-        if r < 7 {
-            if f > 0 {
-                pawns[Color::White.index()][sq] |= 1u64 << (((r + 1) * 8 + (f - 1)) as usize);
-            }
-            if f < 7 {
-                pawns[Color::White.index()][sq] |= 1u64 << (((r + 1) * 8 + (f + 1)) as usize);
-            }
-        }
-        if r > 0 {
-            if f > 0 {
-                pawns[Color::Black.index()][sq] |= 1u64 << (((r - 1) * 8 + (f - 1)) as usize);
-            }
-            if f < 7 {
-                pawns[Color::Black.index()][sq] |= 1u64 << (((r - 1) * 8 + (f + 1)) as usize);
-            }
-        }
-    }
-
-    // Fancy magic table packs 102,400 rook + 5,248 bishop entries into one 861 KB allocation.
+    // Fancy magic / PEXT table packs 102,400 rook + 5,248 bishop entries into one 861 KB allocation.
     let mut slider_table = vec![0u64; 107_648].into_boxed_slice();
     let empty_entry = MagicEntry {
         mask: 0,
@@ -165,15 +207,16 @@ fn init_tables() -> AttackTables {
         let bits = mask.count_ones();
         let shift = 64 - bits;
         let magic = ROOK_MAGICS[sq];
-        rook_entries[sq] = MagicEntry {
+        let entry = MagicEntry {
             mask,
             magic,
             offset,
             shift,
         };
+        rook_entries[sq] = entry;
         let mut sub = 0u64;
         loop {
-            let idx = offset + ((sub.wrapping_mul(magic)) >> shift) as usize;
+            let idx = slider_idx(entry, sub);
             slider_table[idx] = slider_ray_attacks(sq, sub, &rook_dirs);
             sub = sub.wrapping_sub(mask) & mask;
             if sub == 0 {
@@ -199,15 +242,16 @@ fn init_tables() -> AttackTables {
         let bits = mask.count_ones();
         let shift = 64 - bits;
         let magic = BISHOP_MAGICS[sq];
-        bishop_entries[sq] = MagicEntry {
+        let entry = MagicEntry {
             mask,
             magic,
             offset,
             shift,
         };
+        bishop_entries[sq] = entry;
         let mut sub = 0u64;
         loop {
-            let idx = offset + ((sub.wrapping_mul(magic)) >> shift) as usize;
+            let idx = slider_idx(entry, sub);
             slider_table[idx] = slider_ray_attacks(sq, sub, &bishop_dirs);
             sub = sub.wrapping_sub(mask) & mask;
             if sub == 0 {
@@ -244,9 +288,6 @@ fn init_tables() -> AttackTables {
     }
 
     AttackTables {
-        knights,
-        kings,
-        pawns,
         rook_entries,
         bishop_entries,
         slider_table,
@@ -255,55 +296,57 @@ fn init_tables() -> AttackTables {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn tables() -> &'static AttackTables {
     TABLES.get_or_init(init_tables)
 }
 
-#[inline]
+#[inline(always)]
 pub fn bishop_attacks(sq: Square, occ: u64) -> u64 {
     let t = tables();
-    let e = t.bishop_entries[sq.index()];
-    let idx = e.offset + (((occ & e.mask).wrapping_mul(e.magic)) >> e.shift) as usize;
-    t.slider_table[idx]
+    let e = t.bishop_entries[sq.index() & 63];
+    let idx = slider_idx(e, occ);
+    // SAFETY: `slider_idx` maps any occupancy into `e.offset .. e.offset + (1 << bits) <= 107_648`.
+    unsafe { *t.slider_table.get_unchecked(idx) }
 }
 
-#[inline]
+#[inline(always)]
 pub fn rook_attacks(sq: Square, occ: u64) -> u64 {
     let t = tables();
-    let e = t.rook_entries[sq.index()];
-    let idx = e.offset + (((occ & e.mask).wrapping_mul(e.magic)) >> e.shift) as usize;
-    t.slider_table[idx]
+    let e = t.rook_entries[sq.index() & 63];
+    let idx = slider_idx(e, occ);
+    // SAFETY: `slider_idx` maps any occupancy into `e.offset .. e.offset + (1 << bits) <= 107_648`.
+    unsafe { *t.slider_table.get_unchecked(idx) }
 }
 
-#[inline]
+#[inline(always)]
 pub fn queen_attacks(sq: Square, occ: u64) -> u64 {
     bishop_attacks(sq, occ) | rook_attacks(sq, occ)
 }
 
-#[inline]
+#[inline(always)]
 pub fn knight_attacks(sq: Square) -> u64 {
-    tables().knights[sq.index()]
+    KNIGHT_ATTACKS[sq.index() & 63]
 }
 
-#[inline]
+#[inline(always)]
 pub fn king_attacks(sq: Square) -> u64 {
-    tables().kings[sq.index()]
+    KING_ATTACKS[sq.index() & 63]
 }
 
-#[inline]
+#[inline(always)]
 pub fn pawn_attacks(color: Color, sq: Square) -> u64 {
-    tables().pawns[color.index()][sq.index()]
+    PAWN_ATTACKS[color.index() & 1][sq.index() & 63]
 }
 
 /// Squares strictly between `a` and `b` on a shared rank, file, or diagonal.
-#[inline]
+#[inline(always)]
 pub fn between_bb(a: Square, b: Square) -> u64 {
-    tables().between[a.index()][b.index()]
+    tables().between[a.index() & 63][b.index() & 63]
 }
 
 /// Full rank, file, or diagonal passing through `a` and `b` (including both endpoints).
-#[inline]
+#[inline(always)]
 pub fn line_bb(a: Square, b: Square) -> u64 {
-    tables().line[a.index()][b.index()]
+    tables().line[a.index() & 63][b.index() & 63]
 }
