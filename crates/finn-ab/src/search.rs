@@ -83,6 +83,7 @@ pub struct TacticalSearcher {
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     cutoff_cnt: [u8; MAX_PLY + 4],
+    last_reduction: [u8; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
     path_floor: [usize; MAX_PLY + 8],
     move_piece12: [u8; MAX_PLY + 4],
@@ -174,6 +175,7 @@ impl TacticalSearcher {
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             cutoff_cnt: [0; MAX_PLY + 4],
+            last_reduction: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
             path_floor: [0; MAX_PLY + 8],
             move_piece12: [NO_PREV_PIECE; MAX_PLY + 4],
@@ -555,6 +557,7 @@ impl TacticalSearcher {
         self.static_evals = [EVAL_NONE; MAX_PLY + 4];
         self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
         self.move_to = [0; MAX_PLY + 4];
+        self.last_reduction = [0; MAX_PLY + 4];
         self.decay_history();
 
         self.root_priors.clear();
@@ -594,6 +597,7 @@ impl TacticalSearcher {
         let min_d = start_depth.max(1);
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
         let mut best_score = 0i32;
+        let mut avg_score = 0i32;
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
 
@@ -604,9 +608,9 @@ impl TacticalSearcher {
             0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7,
         ];
         let base_window = if self.smp_thread_idx == 0 {
-            14i32
+            10i32
         } else {
-            12 + ((self.smp_thread_idx as i32 * 5) % 15)
+            10 + ((self.smp_thread_idx as i32 * 5) % 13)
         };
 
         for cur_depth in min_d..=target_depth {
@@ -622,17 +626,19 @@ impl TacticalSearcher {
             }
             self.root_best_move = Move::NONE;
 
+            let clamped_avg = avg_score.clamp(-1500, 1500);
+            let init_window = base_window + (clamped_avg * clamped_avg) / 13_000;
             let (mut alpha, mut beta) =
                 if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
                     (
-                        (best_score - base_window).max(-MATE_SCORE),
-                        (best_score + base_window).min(MATE_SCORE),
+                        (best_score - init_window).max(-MATE_SCORE),
+                        (best_score + init_window).min(MATE_SCORE),
                     )
                 } else {
                     (-MATE_SCORE, MATE_SCORE)
                 };
 
-            let mut window = base_window;
+            let mut window = init_window;
             let mut iter_score;
             loop {
                 iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
@@ -663,6 +669,11 @@ impl TacticalSearcher {
                 break;
             }
 
+            avg_score = if completed_depth == 0 {
+                iter_score
+            } else {
+                (avg_score + iter_score) / 2
+            };
             best_score = iter_score;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
@@ -851,42 +862,18 @@ impl TacticalSearcher {
                 for to in from.iter_mut() {
                     for ft in to.iter_mut() {
                         for entry in ft.iter_mut() {
-                            *entry >>= 2;
+                            *entry >>= 1;
                         }
                     }
                 }
             }
         }
-        for pc in self.capture_hist.iter_mut() {
-            for to in pc.iter_mut() {
-                for att in to.iter_mut() {
-                    for entry in att.iter_mut() {
-                        *entry >>= 2;
-                    }
-                }
-            }
-        }
-        for entry in self.cont_hist.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist2.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist4.iter_mut() {
-            *entry >>= 2;
-        }
-        for entry in self.cont_hist6.iter_mut() {
-            *entry >>= 2;
-        }
         for ply_t in self.low_ply_hist.iter_mut() {
             for from_t in ply_t.iter_mut() {
                 for entry in from_t.iter_mut() {
-                    *entry >>= 2;
+                    *entry >>= 1;
                 }
             }
-        }
-        for entry in self.pawn_hist.iter_mut() {
-            *entry >>= 2;
         }
     }
 
@@ -1107,7 +1094,24 @@ impl TacticalSearcher {
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
-        self.static_evals[ply] = corrected_eval;
+        let static_eval_here = corrected_eval;
+        self.static_evals[ply] = static_eval_here;
+
+        // Alexandria bae80795 Hindsight Extension: if parent move was heavily LMR-reduced
+        // yet static eval reveals the mover improved their position, restore +1 depth.
+        if !is_pv
+            && !in_check
+            && excluded == Move::NONE
+            && ply >= 1
+            && depth >= 2
+            && depth < (MAX_PLY - 4) as u8
+            && self.last_reduction[ply] >= 3
+            && self.static_evals[ply - 1] != EVAL_NONE
+            && static_eval_here != EVAL_NONE
+            && static_eval_here + self.static_evals[ply - 1] < 0
+        {
+            depth = depth.saturating_add(1);
+        }
 
         if !in_check
             && let Some(entry) = tt_hit
@@ -1128,15 +1132,15 @@ impl TacticalSearcher {
         let improving = !in_check
             && ((ply >= 2
                 && self.static_evals[ply - 2] != EVAL_NONE
-                && corrected_eval > self.static_evals[ply - 2])
+                && static_eval_here > self.static_evals[ply - 2])
                 || (ply >= 4
                     && self.static_evals[ply - 2] == EVAL_NONE
                     && self.static_evals[ply - 4] != EVAL_NONE
-                    && corrected_eval > self.static_evals[ply - 4]));
+                    && static_eval_here > self.static_evals[ply - 4]));
         let opponent_worsening = !in_check
             && ply >= 1
             && self.static_evals[ply - 1] != EVAL_NONE
-            && corrected_eval + self.static_evals[ply - 1] > 1;
+            && static_eval_here + self.static_evals[ply - 1] > 1;
 
         // Reverse futility pruning (static null move) on non-PV nodes up to depth 8.
         if !is_pv
@@ -1189,6 +1193,7 @@ impl TacticalSearcher {
             self.path_floor[ply + 1] = ply + 1;
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
             self.move_to[ply + 1] = 0;
+            self.last_reduction[ply + 1] = 0;
             let score = -self.pvs(
                 pos,
                 ply + 1,
@@ -1703,7 +1708,9 @@ impl TacticalSearcher {
                 } else if !mv.is_promotion() {
                     let cap_h =
                         self.capture_hist[cur_pc12][mv.to().index()][t_thr][victim_p6] as i32;
+                    let victim_adj = 152 - (SEE_VALUES[victim_p6] * 96 / 100);
                     (base_r_1024 / 2)
+                        + victim_adj
                         - if tt_pv { 768 } else { 0 }
                         + if cut_node { 768 } else { 0 }
                         - (cap_h * 1024 / 10_000).clamp(-1536, 1536)
@@ -1775,6 +1782,7 @@ impl TacticalSearcher {
 
             let mut score;
             if moves_searched == 0 {
+                self.last_reduction[ply + 1] = 0;
                 score = -self.pvs(
                     pos,
                     ply + 1,
@@ -1786,6 +1794,7 @@ impl TacticalSearcher {
                     stop,
                 );
             } else {
+                self.last_reduction[ply + 1] = reduction;
                 score = -self.pvs(
                     pos,
                     ply + 1,
@@ -1797,6 +1806,7 @@ impl TacticalSearcher {
                     stop,
                 );
                 if reduction > 0 && score > alpha && !self.aborted {
+                    self.last_reduction[ply + 1] = 0;
                     let deeper = score > best_score + 50 + 2 * (new_depth as i32);
                     let shallower = score < best_score + (new_depth as i32);
                     let research_depth = (new_depth as i32 + i32::from(deeper)
@@ -1814,6 +1824,7 @@ impl TacticalSearcher {
                     );
                 }
                 if score > alpha && score < beta && !self.aborted {
+                    self.last_reduction[ply + 1] = 0;
                     score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, false, stop);
                 }
             }
@@ -2179,16 +2190,33 @@ impl TacticalSearcher {
 
         let len = list.len();
         let mut scores = [0i32; 256];
+        let side_i = pos.side.index();
+        let opp_threats = pos.threats[1 - side_i];
         for (i, &mv) in list.as_slice().iter().enumerate() {
             scores[i] = if mv == tt_move {
                 2_000_000
             } else {
-                score_tactical_move(pos, mv)
+                let mut sc = score_tactical_move(pos, mv);
+                if mv.is_capture()
+                    && !mv.is_promotion()
+                    && let Some((_, mover)) = pos.piece_on(mv.from())
+                {
+                    let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                        Piece::Pawn.index()
+                    } else {
+                        pos.piece_on(mv.to()).map_or(0, |(_, p)| p.index())
+                    };
+                    let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
+                    let pc12 = side_i * 6 + mover.index();
+                    sc += (self.capture_hist[pc12][mv.to().index()][t_thr][victim_p6] as i32) / 2;
+                }
+                sc
             };
         }
 
         let mut best_score = stand_pat;
         let mut best_move = Move::NONE;
+        let mut seen_moves = 0u8;
         for move_idx in 0..len {
             pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
             let mv = list.as_slice()[move_idx];
@@ -2228,6 +2256,8 @@ impl TacticalSearcher {
                 return 0;
             }
 
+            seen_moves = seen_moves.saturating_add(1);
+
             if score > best_score {
                 best_score = score;
                 best_move = mv;
@@ -2241,6 +2271,11 @@ impl TacticalSearcher {
                     }
                 }
             }
+
+            // Obsidian e0c2b3a8 QSearch LMP: cap searched noisy moves per quiet-entry QS node.
+            if !in_check && best_score > -MATE_THRESHOLD && seen_moves >= 3 {
+                break;
+            }
         }
 
         if ply > 0 {
@@ -2252,6 +2287,7 @@ impl TacticalSearcher {
                 ProbeBound::Upper
             };
             let eval_to_store = if in_check { EVAL_NONE } else { raw_stand_pat };
+            let qs_tt_pv = is_pv || tt_hit.is_some_and(|e| e.was_pv);
             self.tt.store(
                 pos.hash,
                 best_move,
@@ -2259,7 +2295,7 @@ impl TacticalSearcher {
                 0,
                 bound,
                 eval_to_store,
-                is_pv,
+                qs_tt_pv,
             );
         }
 
