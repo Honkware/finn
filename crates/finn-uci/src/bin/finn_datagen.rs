@@ -70,7 +70,7 @@ impl Default for Config {
             surprise_cp: 85,
             random_plies: 8,
             max_open_cp: 240,
-            hash_mb_per_thread: 16,
+            hash_mb_per_thread: 2,
             seed: 20_261_206,
         }
     }
@@ -106,8 +106,10 @@ struct PendingSample {
     stm: u8,
     flags: u8,
     score_cp: i16,
-    w_feats: Vec<u16>,
-    b_feats: Vec<u16>,
+    w_off: u32,
+    w_len: u8,
+    b_off: u32,
+    b_len: u8,
     fen: Option<String>,
     best_move_uci: Option<String>,
 }
@@ -226,6 +228,7 @@ fn parse_args() -> Result<Config, String> {
 
 fn encode_game_records(
     samples: &[PendingSample],
+    feat_arena: &[u16],
     white_result: i8,
     buf: &mut Vec<u8>,
     policy_lines: &mut String,
@@ -239,8 +242,8 @@ fn encode_game_records(
             -i16::from(white_result) * 10_000
         };
         let weight_q: u16 = if (s.flags & FLAG_SURPRISE) != 0 { 1600 } else { 1000 };
-        let w_len = s.w_feats.len().min(255) as u8;
-        let b_len = s.b_feats.len().min(255) as u8;
+        let w_len = s.w_len;
+        let b_len = s.b_len;
         buf.push(s.stm);
         buf.push(w_len);
         buf.push(b_len);
@@ -248,10 +251,12 @@ fn encode_game_records(
         buf.extend_from_slice(&s.score_cp.to_le_bytes());
         buf.extend_from_slice(&stm_res.to_le_bytes());
         buf.extend_from_slice(&weight_q.to_le_bytes());
-        for &f in &s.w_feats[..w_len as usize] {
+        let w0 = s.w_off as usize;
+        for &f in &feat_arena[w0..w0 + w_len as usize] {
             buf.extend_from_slice(&f.to_le_bytes());
         }
-        for &f in &s.b_feats[..b_len as usize] {
+        let b0 = s.b_off as usize;
+        for &f in &feat_arena[b0..b0 + b_len as usize] {
             buf.extend_from_slice(&f.to_le_bytes());
         }
         if let (Some(fen), Some(mv)) = (&s.fen, &s.best_move_uci) {
@@ -505,7 +510,10 @@ fn main() -> Result<(), String> {
             }
 
             let mut rng = Rng::new(cfg.seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-            let mut samples: Vec<PendingSample> = Vec::with_capacity(128);
+            let mut samples: Vec<PendingSample> = Vec::with_capacity(160);
+            let mut feat_arena: Vec<u16> = Vec::with_capacity(16_384);
+            let mut tmp_w: Vec<u16> = Vec::with_capacity(64);
+            let mut tmp_b: Vec<u16> = Vec::with_capacity(64);
             let mut enc_buf: Vec<u8> = Vec::with_capacity(16_384);
             let mut pol_buf = String::with_capacity(8_192);
             let mut legal = MoveList::new();
@@ -514,7 +522,7 @@ fn main() -> Result<(), String> {
             while !stop.load(Ordering::Relaxed)
                 && saved_positions.load(Ordering::Relaxed) < cfg.target_positions
             {
-                tt.clear();
+                tt.new_search();
                 let Some((mut pos, mut hashes)) = generate_opening(
                     &mut searcher,
                     &mut rng,
@@ -525,6 +533,7 @@ fn main() -> Result<(), String> {
                     continue;
                 };
                 samples.clear();
+                feat_arena.clear();
 
                 let mut win_streak = 0u8;
                 let mut win_sign = 0i8;
@@ -571,11 +580,26 @@ fn main() -> Result<(), String> {
 
                     let in_check = pos.in_check();
                     let static_cp = if !in_check { searcher.eval_cp(&pos) } else { 0 };
+                    // Active Cross-Species Disagreement & Epistemic Uncertainty trigger when GPU oracle is live.
+                    let oracle_surprise = if !in_check
+                        && let Some(ref o) = oracle
+                        && let Some(hit) = o.probe(pos.hash)
+                    {
+                        (static_cp - i32::from(hit.v_cp)).abs() >= cfg.surprise_cp
+                            || hit.sigma >= 0.32
+                    } else {
+                        false
+                    };
                     let is_full = (rng.next_u64() % 100) < u64::from(cfg.full_prob_pct);
+                    let mut is_surprise = oracle_surprise;
                     let mut probe = searcher.probe_tactical(
                         &pos,
                         24,
-                        if is_full { cfg.deep_nodes } else { cfg.fast_nodes },
+                        if is_full || oracle_surprise {
+                            cfg.deep_nodes
+                        } else {
+                            cfg.fast_nodes
+                        },
                         &stop,
                     );
                     total_nodes.fetch_add(probe.nodes, Ordering::Relaxed);
@@ -585,11 +609,11 @@ fn main() -> Result<(), String> {
                         mv = legal.as_slice()[0];
                     }
                     let mut is_quiet = !in_check && !mv.is_capture() && !mv.is_promotion();
-                    let mut is_surprise = false;
 
-                    // Novel tactical-surprise escalation: when fast search contradicts static NNUE,
-                    // re-search deeply to capture clean tactical refutation labels!
+                    // Tactical-surprise escalation: when fast search contradicts static NNUE,
+                    // re-search deeply to capture clean tactical refutation labels.
                     if !is_full
+                        && !oracle_surprise
                         && is_quiet
                         && !probe.is_mate
                         && probe.score_cp.abs() < 1_800
@@ -609,20 +633,73 @@ fn main() -> Result<(), String> {
                         && !probe.is_mate
                         && probe.score_cp.abs() < 2_500
                     {
-                        let mut w_feats = Vec::with_capacity(48);
-                        let mut b_feats = Vec::with_capacity(48);
-                        extract_v5_features(&pos, Color::White, &mut w_feats);
-                        extract_v5_features(&pos, Color::Black, &mut b_feats);
+                        let push_pos = |p: &Position,
+                                        score_cp: i32,
+                                        flags: u8,
+                                        bm: Option<Move>,
+                                        arena: &mut Vec<u16>,
+                                        tw: &mut Vec<u16>,
+                                        tb_f: &mut Vec<u16>,
+                                        out_s: &mut Vec<PendingSample>| {
+                            extract_v5_features(p, Color::White, tw);
+                            extract_v5_features(p, Color::Black, tb_f);
+                            let w_off = arena.len() as u32;
+                            let w_len = tw.len().min(255) as u8;
+                            arena.extend_from_slice(&tw[..w_len as usize]);
+                            let b_off = arena.len() as u32;
+                            let b_len = tb_f.len().min(255) as u8;
+                            arena.extend_from_slice(&tb_f[..b_len as usize]);
+                            out_s.push(PendingSample {
+                                stm: p.side.index() as u8,
+                                flags,
+                                score_cp: score_cp.clamp(-30_000, 30_000) as i16,
+                                w_off,
+                                w_len,
+                                b_off,
+                                b_len,
+                                fen: if emit_policy && bm.is_some() {
+                                    Some(p.to_fen())
+                                } else {
+                                    None
+                                },
+                                best_move_uci: if emit_policy {
+                                    bm.map(Move::to_uci)
+                                } else {
+                                    None
+                                },
+                            });
+                        };
+
                         let flags = if is_surprise { FLAG_SURPRISE } else { 0 };
-                        samples.push(PendingSample {
-                            stm: pos.side.index() as u8,
+                        push_pos(
+                            &pos,
+                            probe.score_cp,
                             flags,
-                            score_cp: probe.score_cp.clamp(-30_000, 30_000) as i16,
-                            w_feats,
-                            b_feats,
-                            fen: if emit_policy { Some(pos.to_fen()) } else { None },
-                            best_move_uci: if emit_policy { Some(mv.to_uci()) } else { None },
-                        });
+                            Some(mv),
+                            &mut feat_arena,
+                            &mut tmp_w,
+                            &mut tmp_b,
+                            &mut samples,
+                        );
+
+                        // Surprise-child PV harvest: capture the verified post-refutation quiet board
+                        // at zero extra search nodes!
+                        if is_surprise {
+                            let mut child = pos;
+                            child.make_move(mv);
+                            if !child.in_check() {
+                                push_pos(
+                                    &child,
+                                    -probe.score_cp,
+                                    FLAG_SURPRISE,
+                                    None,
+                                    &mut feat_arena,
+                                    &mut tmp_w,
+                                    &mut tmp_b,
+                                    &mut samples,
+                                );
+                            }
+                        }
                     }
 
                     // Win/draw adjudication.
@@ -666,7 +743,13 @@ fn main() -> Result<(), String> {
                         .iter()
                         .filter(|s| (s.flags & FLAG_SURPRISE) != 0)
                         .count() as u64;
-                    encode_game_records(&samples, white_result, &mut enc_buf, &mut pol_buf);
+                    encode_game_records(
+                        &samples,
+                        &feat_arena,
+                        white_result,
+                        &mut enc_buf,
+                        &mut pol_buf,
+                    );
                     if let Ok(mut w) = writer.lock() {
                         let _ = w.write_all(&enc_buf);
                     }
@@ -744,24 +827,31 @@ mod tests {
     #[test]
     fn fnsp_record_roundtrip_and_v5_features() {
         let pos = Position::startpos();
+        let mut arena = Vec::new();
         let mut wf = Vec::new();
         let mut bf = Vec::new();
         extract_v5_features(&pos, Color::White, &mut wf);
         extract_v5_features(&pos, Color::Black, &mut bf);
         assert_eq!(wf.len(), 32);
         assert_eq!(bf.len(), 32);
+        let w_off = arena.len() as u32;
+        arena.extend_from_slice(&wf);
+        let b_off = arena.len() as u32;
+        arena.extend_from_slice(&bf);
         let sample = PendingSample {
             stm: 0,
             flags: FLAG_SURPRISE,
             score_cp: 42,
-            w_feats: wf,
-            b_feats: bf,
+            w_off,
+            w_len: 32,
+            b_off,
+            b_len: 32,
             fen: Some(pos.to_fen()),
             best_move_uci: Some("e2e4".to_string()),
         };
         let mut buf = Vec::new();
         let mut pol = String::new();
-        encode_game_records(&[sample], 1, &mut buf, &mut pol);
+        encode_game_records(&[sample], &arena, 1, &mut buf, &mut pol);
         assert_eq!(buf.len(), 10 + 32 * 2 + 32 * 2);
         assert_eq!(buf[0], 0);
         assert_eq!(buf[1], 32);
