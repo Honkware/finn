@@ -1178,18 +1178,19 @@ impl TacticalSearcher {
             }
         }
 
+        let se_here = self.static_evals[ply];
         let improving = !in_check
             && ((ply >= 2
                 && self.static_evals[ply - 2] != EVAL_NONE
-                && corrected_eval > self.static_evals[ply - 2])
+                && se_here > self.static_evals[ply - 2])
                 || (ply >= 4
                     && self.static_evals[ply - 2] == EVAL_NONE
                     && self.static_evals[ply - 4] != EVAL_NONE
-                    && corrected_eval > self.static_evals[ply - 4]));
+                    && se_here > self.static_evals[ply - 4]));
         let opponent_worsening = !in_check
             && ply >= 1
             && self.static_evals[ply - 1] != EVAL_NONE
-            && corrected_eval + self.static_evals[ply - 1] > 1;
+            && se_here + self.static_evals[ply - 1] > 1;
 
         // Reverse futility pruning (static null move) on non-PV nodes up to depth 8.
         if !is_pv
@@ -2245,11 +2246,34 @@ impl TacticalSearcher {
 
         let len = list.len();
         let mut scores = [0i32; 256];
+        let side_i = pos.side.index();
+        let opp_threats = pos.threats[pos.side.flip().index()];
         for (i, &mv) in list.as_slice().iter().enumerate() {
             scores[i] = if mv == tt_move {
                 2_000_000
+            } else if mv.is_capture() || mv.is_promotion() {
+                let mover_p6 = pos
+                    .piece_on(mv.from())
+                    .map(|(_, p)| p.index())
+                    .unwrap_or(Piece::Pawn.index());
+                let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                    Piece::Pawn.index()
+                } else if mv.is_capture() {
+                    pos.piece_on(mv.to())
+                        .map(|(_, p)| p.index())
+                        .unwrap_or(Piece::Pawn.index())
+                } else {
+                    Piece::Pawn.index()
+                };
+                let cap_h =
+                    self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][victim_p6] as i32;
+                score_tactical_move(pos, mv) + cap_h / 2 + 50_000
+            } else if in_check {
+                let ft = usize::from((opp_threats & mv.from().bit()) != 0);
+                let tt = usize::from((opp_threats & mv.to().bit()) != 0);
+                self.threat_hist[side_i][mv.from().index()][mv.to().index()][ft][tt] as i32
             } else {
-                score_tactical_move(pos, mv)
+                0
             };
         }
 
