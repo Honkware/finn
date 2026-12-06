@@ -69,6 +69,7 @@ fn flip_position_colors(pos: &Position) -> Position {
     let mut flipped = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
     flipped.color_bb = [0; 2];
     flipped.piece_bb = [0; 6];
+    flipped.board = [12; 64];
     for c in [Color::White, Color::Black] {
         let ci = c.index();
         let fi = c.flip().index();
@@ -79,6 +80,7 @@ fn flip_position_colors(pos: &Position) -> Position {
                 let fsq = sq ^ 56;
                 flipped.color_bb[fi] |= 1u64 << fsq;
                 flipped.piece_bb[p] |= 1u64 << fsq;
+                flipped.board[fsq as usize] = (fi * 6 + p) as u8;
                 bb &= bb - 1;
             }
         }

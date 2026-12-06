@@ -86,7 +86,9 @@ pub struct UndoInfo {
     pub threats: [u64; 2],
 }
 
-/// Cache-line-aligned board state with maintained per-side attack maps (`threats`).
+pub const EMPTY_SQ: u8 = 12;
+
+/// Cache-line-aligned board state with maintained per-side attack maps (`threats`) and O(1) mailbox.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
@@ -102,6 +104,7 @@ pub struct Position {
     pub ep_sq: u8,
     pub halfmove: u8,
     pub fullmove: u16,
+    pub board: [u8; 64],
 }
 
 impl Position {
@@ -131,6 +134,7 @@ impl Position {
             ep_sq: NO_EP,
             halfmove: 0,
             fullmove: 1,
+            board: [EMPTY_SQ; 64],
         };
 
         let ranks: Vec<&str> = parts[0].split('/').collect();
@@ -157,9 +161,11 @@ impl Position {
                     } else {
                         Color::Black
                     };
-                    let bit = Square::new(file, rank).bit();
+                    let sq = Square::new(file, rank);
+                    let bit = sq.bit();
                     pos.color_bb[color.index()] |= bit;
                     pos.piece_bb[piece.index()] |= bit;
+                    pos.board[sq.index()] = (color.index() * 6 + piece.index()) as u8;
                     file += 1;
                 }
             }
@@ -298,20 +304,13 @@ impl Position {
 
     #[inline]
     pub fn piece_on(&self, sq: Square) -> Option<(Color, Piece)> {
-        let bit = sq.bit();
-        let color = if (self.color_bb[0] & bit) != 0 {
-            Color::White
-        } else if (self.color_bb[1] & bit) != 0 {
-            Color::Black
-        } else {
+        let code = self.board[sq.index()];
+        if code >= EMPTY_SQ {
             return None;
-        };
-        for p in Piece::ALL {
-            if (self.piece_bb[p.index()] & bit) != 0 {
-                return Some((color, p));
-            }
         }
-        None
+        let color = if code < 6 { Color::White } else { Color::Black };
+        let piece_idx = if code < 6 { code } else { code - 6 } as usize;
+        Some((color, Piece::ALL[piece_idx]))
     }
 
     pub fn is_fifty_move_draw(&self) -> bool {
@@ -505,6 +504,7 @@ impl Position {
         // Remove mover from origin square.
         self.color_bb[us_i] ^= from_bit;
         self.piece_bb[mover.index()] ^= from_bit;
+        self.board[from.index()] = EMPTY_SQ;
         self.hash ^= z.piece[us_i][mover.index()][from.index()];
         if mover == Piece::Pawn {
             self.pawn_hash ^= z.piece[us_i][Piece::Pawn.index()][from.index()];
@@ -524,6 +524,7 @@ impl Position {
             let cap_bit = cap_sq.bit();
             self.color_bb[them_i] ^= cap_bit;
             self.piece_bb[cap_piece.index()] ^= cap_bit;
+            self.board[cap_sq.index()] = EMPTY_SQ;
             self.hash ^= z.piece[them_i][cap_piece.index()][cap_sq.index()];
             if cap_piece == Piece::Pawn {
                 self.pawn_hash ^= z.piece[them_i][Piece::Pawn.index()][cap_sq.index()];
@@ -534,6 +535,7 @@ impl Position {
         let placed = mv.promotion_piece().unwrap_or(mover);
         self.color_bb[us_i] |= to_bit;
         self.piece_bb[placed.index()] |= to_bit;
+        self.board[to.index()] = (us_i * 6 + placed.index()) as u8;
         self.hash ^= z.piece[us_i][placed.index()][to.index()];
         if placed == Piece::Pawn {
             self.pawn_hash ^= z.piece[us_i][Piece::Pawn.index()][to.index()];
@@ -554,6 +556,8 @@ impl Position {
                 let r_mask = (1u64 << r_from) | (1u64 << r_to);
                 self.color_bb[us_i] ^= r_mask;
                 self.piece_bb[Piece::Rook.index()] ^= r_mask;
+                self.board[r_from] = EMPTY_SQ;
+                self.board[r_to] = (us_i * 6 + Piece::Rook.index()) as u8;
                 self.hash ^= z.piece[us_i][Piece::Rook.index()][r_from];
                 self.hash ^= z.piece[us_i][Piece::Rook.index()][r_to];
             }
@@ -608,8 +612,10 @@ impl Position {
 
         self.color_bb[us_i] ^= to_bit;
         self.piece_bb[placed.index()] ^= to_bit;
+        self.board[to.index()] = EMPTY_SQ;
         self.color_bb[us_i] |= from_bit;
         self.piece_bb[mover.index()] |= from_bit;
+        self.board[from.index()] = (us_i * 6 + mover.index()) as u8;
 
         if let Some(cap_piece) = undo.captured {
             let cap_sq = if kind == MoveKind::EnPassant {
@@ -624,6 +630,7 @@ impl Position {
             let cap_bit = cap_sq.bit();
             self.color_bb[them_i] |= cap_bit;
             self.piece_bb[cap_piece.index()] |= cap_bit;
+            self.board[cap_sq.index()] = (them_i * 6 + cap_piece.index()) as u8;
         }
 
         if matches!(kind, MoveKind::CastleKing | MoveKind::CastleQueen) {
@@ -636,6 +643,8 @@ impl Position {
             let r_mask = (1u64 << r_from) | (1u64 << r_to);
             self.color_bb[us_i] ^= r_mask;
             self.piece_bb[Piece::Rook.index()] ^= r_mask;
+            self.board[r_to] = EMPTY_SQ;
+            self.board[r_from] = (us_i * 6 + Piece::Rook.index()) as u8;
         }
 
         self.castling = undo.castling;

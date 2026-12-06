@@ -93,6 +93,7 @@ pub struct TacticalSearcher {
     root_history_hashes: Vec<u64>,
     nodes: u64,
     node_limit: u64,
+    root_node_limit: u64,
     aborted: bool,
     root_best_move: Move,
     qs_best_move: Move,
@@ -183,6 +184,7 @@ impl TacticalSearcher {
             root_history_hashes: Vec::new(),
             nodes: 0,
             node_limit: u64::MAX,
+            root_node_limit: u64::MAX,
             aborted: false,
             root_best_move: Move::NONE,
             qs_best_move: Move::NONE,
@@ -202,6 +204,10 @@ impl TacticalSearcher {
 
     pub fn set_neural_lmr_bias(&mut self, offset_1024: i32) {
         self.neural_lmr_bias_1024 = offset_1024.clamp(-384, 384);
+    }
+
+    pub fn set_root_node_limit(&mut self, limit: Option<u64>) {
+        self.root_node_limit = limit.map_or(u64::MAX, |n| n.max(1));
     }
 
     /// Attaches an optional fast Small NNUE for SF17-style Dual-Net lazy evaluation.
@@ -662,6 +668,9 @@ impl TacticalSearcher {
                 best_move = self.root_best_move;
             }
             completed_depth = cur_depth;
+            if completed_depth >= 1 {
+                self.node_limit = self.root_node_limit;
+            }
 
             let is_mate = best_score.abs() >= MATE_THRESHOLD;
             let mate_plies = if is_mate {
@@ -952,10 +961,17 @@ impl TacticalSearcher {
         let excluded = self.excluded_moves[ply];
 
         if ply > 0 && excluded == Move::NONE {
-            if pos.is_fifty_move_draw()
-                || pos.is_insufficient_material()
-                || self.is_repetition(pos.hash, ply)
-            {
+            if pos.is_fifty_move_draw() {
+                if pos.in_check() {
+                    let mut evasions = MoveList::new();
+                    pos.generate_legal_moves(&mut evasions);
+                    if evasions.is_empty() {
+                        return -MATE_SCORE + ply as i32;
+                    }
+                }
+                return 0;
+            }
+            if pos.is_insufficient_material() || self.is_repetition(pos.hash, ply) {
                 return 0;
             }
 
@@ -2063,12 +2079,20 @@ impl TacticalSearcher {
         if self.check_abort(stop) {
             return 0;
         }
-        if ply > 0
-            && (pos.is_fifty_move_draw()
-                || pos.is_insufficient_material()
-                || self.is_repetition(pos.hash, ply))
-        {
-            return 0;
+        if ply > 0 {
+            if pos.is_fifty_move_draw() {
+                if pos.in_check() {
+                    let mut evasions = MoveList::new();
+                    pos.generate_legal_moves(&mut evasions);
+                    if evasions.is_empty() {
+                        return -MATE_SCORE + ply as i32;
+                    }
+                }
+                return 0;
+            }
+            if pos.is_insufficient_material() || self.is_repetition(pos.hash, ply) {
+                return 0;
+            }
         }
         self.path_hashes[ply] = pos.hash;
         self.nodes += 1;

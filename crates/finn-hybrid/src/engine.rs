@@ -1577,6 +1577,9 @@ impl HybridEngine {
                 let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
                 searcher.set_small_nnue(small_nnue);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
+                searcher.set_root_node_limit(
+                    limits.max_nodes.map(|n| (n / (threads as u64).max(1)).max(1)),
+                );
                 let mut prev_nodes = 0u64;
                 let worker_stop = AtomicBool::new(false);
                 let start_d = if tid == 0 {
