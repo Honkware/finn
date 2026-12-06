@@ -1611,7 +1611,7 @@ def _reconstruct_v6_from_padded(pad_mat: np.ndarray, is_native_v5: bool = False)
     atk_1 = pawn_atk_1 | kn_atk[1] | kg_atk[1] | b_atk[1] | r_atk[1] | q_atk[1]
 
     threat_base = KING_BUCKETS_V6 * HALF_PS_FEATURES
-    t_mat = np.full((n, 96), NUM_FEATURES_V6, dtype=np.int16)
+    t_mat = np.full((n, 224), NUM_FEATURES_V6, dtype=np.int16)
     t_col = np.zeros(n, dtype=np.int32)
     rel_all = (
         bb[:, 0] | bb[:, 1] | bb[:, 2] | bb[:, 3] | bb[:, 4] | bb[:, 5],
