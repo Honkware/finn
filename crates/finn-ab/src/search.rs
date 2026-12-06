@@ -24,12 +24,18 @@ const EVAL_NONE: i32 = 32_001;
 const NO_PREV_PIECE: u8 = 255;
 const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
 
-/// Lock-free atomic pawn history & pawn correction tables shared across Lazy SMP threads
-/// (Pawnocchio c8b8e60f: +7.45 Elo at 32T).
+/// Lock-free atomic pawn history & full correction history tables shared across Lazy SMP threads
+/// (Pawnocchio c8b8e60f + PlentyChess 7 SMP shared corrhist).
 pub struct SharedHistory {
     pawn_hist: Box<[AtomicI16]>,
     pawn_corr: Box<[AtomicI16]>,
+    non_pawn_corr: Box<[AtomicI16]>,
+    major_corr: Box<[AtomicI16]>,
+    minor_corr: Box<[AtomicI16]>,
 }
+
+const NON_PAWN_CORR_LEN: usize = 2 * 2 * PAWN_CORR_SIZE;
+const SIDE_CORR_LEN: usize = 2 * PAWN_CORR_SIZE;
 
 impl Default for SharedHistory {
     fn default() -> Self {
@@ -39,20 +45,29 @@ impl Default for SharedHistory {
 
 impl SharedHistory {
     pub fn new() -> Self {
-        let pawn_hist: Vec<AtomicI16> = (0..PAWN_HIST_LEN).map(|_| AtomicI16::new(0)).collect();
-        let pawn_corr: Vec<AtomicI16> = (0..PAWN_CORR_LEN).map(|_| AtomicI16::new(0)).collect();
+        let alloc = |n: usize| -> Box<[AtomicI16]> {
+            (0..n).map(|_| AtomicI16::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        };
         Self {
-            pawn_hist: pawn_hist.into_boxed_slice(),
-            pawn_corr: pawn_corr.into_boxed_slice(),
+            pawn_hist: alloc(PAWN_HIST_LEN),
+            pawn_corr: alloc(PAWN_CORR_LEN),
+            non_pawn_corr: alloc(NON_PAWN_CORR_LEN),
+            major_corr: alloc(SIDE_CORR_LEN),
+            minor_corr: alloc(SIDE_CORR_LEN),
         }
     }
 
     pub fn clear(&self) {
-        for v in self.pawn_hist.iter() {
-            v.store(0, Ordering::Relaxed);
-        }
-        for v in self.pawn_corr.iter() {
-            v.store(0, Ordering::Relaxed);
+        for tbl in [
+            &self.pawn_hist,
+            &self.pawn_corr,
+            &self.non_pawn_corr,
+            &self.major_corr,
+            &self.minor_corr,
+        ] {
+            for v in tbl.iter() {
+                v.store(0, Ordering::Relaxed);
+            }
         }
     }
 
@@ -68,6 +83,15 @@ impl SharedHistory {
         let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
             .clamp(-HIST_MAX, HIST_MAX) as i16;
         self.pawn_hist[idx].store(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn update_atomic_corr(slot: &AtomicI16, residual: i32, weight: i32) {
+        let cur = slot.load(Ordering::Relaxed) as i32;
+        let target = residual * 256;
+        let next = ((cur * (256 - weight) + target * weight) / 256)
+            .clamp(-16_384, 16_384) as i16;
+        slot.store(next, Ordering::Relaxed);
     }
 
     #[inline]
@@ -90,12 +114,53 @@ impl SharedHistory {
         residual: i32,
         weight: i32,
     ) {
-        let idx = Self::pawn_corr_idx(side, has_queens, pawn_idx);
-        let cur = self.pawn_corr[idx].load(Ordering::Relaxed) as i32;
-        let target = residual * 256;
-        let next = ((cur * (256 - weight) + target * weight) / 256)
-            .clamp(-16_384, 16_384) as i16;
-        self.pawn_corr[idx].store(next, Ordering::Relaxed);
+        Self::update_atomic_corr(
+            &self.pawn_corr[Self::pawn_corr_idx(side, has_queens, pawn_idx)],
+            residual,
+            weight,
+        );
+    }
+
+    #[inline]
+    pub fn load_non_pawn_corr(&self, side: usize, piece_color: usize, idx: usize) -> i32 {
+        self.non_pawn_corr[((side * 2 + piece_color) * PAWN_CORR_SIZE) + idx]
+            .load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_non_pawn_corr(
+        &self,
+        side: usize,
+        piece_color: usize,
+        idx: usize,
+        residual: i32,
+        weight: i32,
+    ) {
+        Self::update_atomic_corr(
+            &self.non_pawn_corr[((side * 2 + piece_color) * PAWN_CORR_SIZE) + idx],
+            residual,
+            weight,
+        );
+    }
+
+    #[inline]
+    pub fn load_major_corr(&self, side: usize, idx: usize) -> i32 {
+        self.major_corr[side * PAWN_CORR_SIZE + idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_major_corr(&self, side: usize, idx: usize, residual: i32, weight: i32) {
+        Self::update_atomic_corr(&self.major_corr[side * PAWN_CORR_SIZE + idx], residual, weight);
+    }
+
+    #[inline]
+    pub fn load_minor_corr(&self, side: usize, idx: usize) -> i32 {
+        self.minor_corr[side * PAWN_CORR_SIZE + idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_minor_corr(&self, side: usize, idx: usize, residual: i32, weight: i32) {
+        Self::update_atomic_corr(&self.minor_corr[side * PAWN_CORR_SIZE + idx], residual, weight);
     }
 }
 
@@ -227,9 +292,6 @@ pub struct TacticalSearcher {
     cont_hist4: Box<[i16]>,
     cont_hist6: Box<[i16]>,
     low_ply_hist: Box<[[[i16; 64]; 64]; 4]>,
-    non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
-    major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
-    minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
     cont_corr: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
@@ -253,6 +315,8 @@ pub struct TacticalSearcher {
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
     nmp_min_ply: usize,
+    root_side: Color,
+    optimism_cp: i32,
     params: SearchParams,
 }
 
@@ -267,19 +331,6 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("low_ply_hist ply count");
-        let non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
-            vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
-                .into_boxed_slice()
-                .try_into()
-                .expect("non_pawn_corr side count");
-        let major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("major_corr side count");
-        let minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("minor_corr side count");
         let cont_corr: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
             .into_boxed_slice()
             .try_into()
@@ -316,9 +367,6 @@ impl TacticalSearcher {
             cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist6: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             low_ply_hist,
-            non_pawn_corr,
-            major_corr,
-            minor_corr,
             cont_corr,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
@@ -342,6 +390,8 @@ impl TacticalSearcher {
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
             nmp_min_ply: 0,
+            root_side: Color::White,
+            optimism_cp: 0,
             params: SearchParams::from_env(),
         }
     }
@@ -757,6 +807,8 @@ impl TacticalSearcher {
         self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
         self.small_acc_valid[0] = false;
+        self.root_side = board.side;
+        self.optimism_cp = 0;
 
         let min_d = start_depth.max(1);
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
@@ -842,6 +894,9 @@ impl TacticalSearcher {
             } else {
                 (avg_score + iter_score) / 2
             };
+            if avg_score.abs() < MATE_THRESHOLD {
+                self.optimism_cp = ((128 * avg_score) / (avg_score.abs() + 200)).clamp(-72, 72);
+            }
             best_score = iter_score;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
@@ -1249,8 +1304,15 @@ impl TacticalSearcher {
         let scaled_static = if in_check {
             EVAL_NONE
         } else {
-            let mat_scaled = (raw_static_eval * (224 + material_units(pos))) / 280;
-            (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200
+            let mat = material_units(pos);
+            let mat_scaled = (raw_static_eval * (224 + mat)) / 280;
+            let opt_term = (self.optimism_cp * mat) / 78;
+            let opt_signed = if pos.side == self.root_side {
+                opt_term
+            } else {
+                -opt_term
+            };
+            ((mat_scaled + opt_signed) * (200 - (pos.halfmove as i32).min(100))) / 200
         };
         let mut corr_abs = 0i32;
         let mut corrected_eval = if in_check {
@@ -1263,10 +1325,10 @@ impl TacticalSearcher {
                 0
             };
             let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
-                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
-                + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384
+                + self.shared_hist.load_non_pawn_corr(side_i, 0, np_w_idx) / 320
+                + self.shared_hist.load_non_pawn_corr(side_i, 1, np_b_idx) / 320
+                + self.shared_hist.load_major_corr(side_i, major_idx) / 384
+                + self.shared_hist.load_minor_corr(side_i, minor_idx) / 384
                 + cont_c;
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
@@ -1323,11 +1385,11 @@ impl TacticalSearcher {
             && self.static_evals[ply - 1] != EVAL_NONE
             && static_eval_here + self.static_evals[ply - 1] > 1;
 
-        // Reverse futility pruning (static null move) on non-PV nodes up to depth 8.
+        // Reverse futility pruning (static null move) on non-PV nodes up to depth 9.
         if !is_pv
             && !in_check
             && excluded == Move::NONE
-            && depth <= 8
+            && depth <= 9
             && beta.abs() < MATE_THRESHOLD
         {
             let rfp_margin = (self.params.rfp_d * (depth as i32)
@@ -1367,7 +1429,7 @@ impl TacticalSearcher {
             && corrected_eval >= beta
             && has_non_pawn_material(pos, pos.side)
         {
-            let r = 3
+            let r = 4
                 + depth / 3
                 + ((corrected_eval - beta) / self.params.nmp_div).clamp(0, 3) as u8;
             let undo = pos.make_null_move();
@@ -1503,13 +1565,15 @@ impl TacticalSearcher {
         }
 
         // Internal iterative reductions on interior PV/cut nodes with missing or shallow TT guidance.
-        if ply > 0
-            && excluded == Move::NONE
-            && (is_pv || cut_node)
-            && ((depth >= 4 && tt_move == Move::NONE)
-                || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(3) < depth)))
-        {
-            depth -= 1;
+        if ply > 0 && excluded == Move::NONE {
+            if cut_node && depth >= 8 && tt_move == Move::NONE {
+                depth -= 2;
+            } else if ((is_pv && depth >= 4) || (cut_node && depth >= 3))
+                && (tt_move == Move::NONE
+                    || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(3) < depth)))
+            {
+                depth -= 1;
+            }
         }
 
         self.cutoff_cnt[ply + 1] = 0;
@@ -1905,7 +1969,11 @@ impl TacticalSearcher {
                         } else {
                             0
                         }
-                        + if cut_node { self.params.lmr_cut } else { 0 }
+                        + if cut_node {
+                            self.params.lmr_cut + if !tt_pv { 768 } else { 0 }
+                        } else {
+                            0
+                        }
                         + if !improving && ply >= 2 {
                             self.params.lmr_noimp
                         } else {
@@ -1969,7 +2037,7 @@ impl TacticalSearcher {
                         pos.unmake_move(mv, undo);
                         continue;
                     }
-                    if lmr_depth <= 7
+                    if lmr_depth <= 8
                         && alpha.abs() < MATE_THRESHOLD
                         && corrected_eval
                             + self.params.fp_base
@@ -2281,10 +2349,14 @@ impl TacticalSearcher {
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, residual, weight);
                 let np_weight = (weight * 3 / 4).max(1);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
-                update_corr_entry(&mut self.major_corr[side_i][major_idx], residual, np_weight);
-                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], residual, np_weight);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 0, np_w_idx, residual, np_weight);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 1, np_b_idx, residual, np_weight);
+                self.shared_hist
+                    .update_major_corr(side_i, major_idx, residual, np_weight);
+                self.shared_hist
+                    .update_minor_corr(side_i, minor_idx, residual, np_weight);
                 if prev_pc12 < 12 {
                     let c_weight = (weight / 2).max(1);
                     update_corr_entry(
