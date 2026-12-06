@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1321,15 +1321,59 @@ impl HybridEngine {
             mate_plies: i16,
         }
 
-        #[derive(Clone, Copy, Default)]
+        #[derive(Clone, Copy)]
         struct Tid0Tracker {
             depth: u8,
             prev_move: Move,
+            cur_score: i32,
             prev_score: i32,
-            stable_depths: u8,
-            move_changed_depth: u8,
-            last_drop_cp: i32,
-            max_recent_swing: i32,
+            avg_score: f32,
+            best_node_frac: f32,
+            best_move_changes: f32,
+        }
+
+        impl Default for Tid0Tracker {
+            fn default() -> Self {
+                Self {
+                    depth: 0,
+                    prev_move: Move::NONE,
+                    cur_score: 0,
+                    prev_score: 0,
+                    avg_score: 0.0,
+                    best_node_frac: 0.50,
+                    best_move_changes: 0.0,
+                }
+            }
+        }
+
+        fn compute_effective_soft_ms(
+            base_soft: u64,
+            hard_cap: Option<u64>,
+            tr: &Tid0Tracker,
+        ) -> u64 {
+            let node_tm = if tr.depth >= 7 {
+                ((1.52 - tr.best_node_frac) * 1.35).clamp(0.52, 1.78)
+            } else {
+                1.0
+            };
+            let fall = if tr.depth >= 5
+                && tr.cur_score.abs() < MATE_THRESHOLD
+                && tr.prev_score.abs() < MATE_THRESHOLD
+            {
+                let drop_prev = (tr.prev_score - tr.cur_score) as f32;
+                let drop_avg = tr.avg_score - (tr.cur_score as f32);
+                ((310.0 + 11.0 * drop_prev + 5.5 * drop_avg) / 310.0).clamp(0.80, 1.65)
+            } else {
+                1.0
+            };
+            let instab = if tr.depth >= 5 {
+                (0.86 + 0.50 * tr.best_move_changes).clamp(0.86, 1.75)
+            } else {
+                1.0
+            };
+            let mult = (node_tm * fall * instab).clamp(0.45, 2.25);
+            let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
+            hard_cap.map_or(dyn_ms, |h| dyn_ms.min(h))
         }
 
         fn select_voted_best(
@@ -1541,6 +1585,12 @@ impl HybridEngine {
                 .collect(),
         );
         let tid0_tracker = Arc::new(Mutex::new(Tid0Tracker::default()));
+        let tid0_node_frac_pm = Arc::new(AtomicU16::new(500));
+        let scaled_soft_ms = limits
+            .soft_time_ms
+            .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
+        let is_timed_game =
+            scaled_soft_ms.is_some_and(|s| limits.max_time_ms.is_none_or(|h| s < h));
 
         let build_info =
             |st: ThreadBest, nodes: u64, t1: u64, t2: u64, ch: u64| -> SearchInfo {
@@ -1595,6 +1645,7 @@ impl HybridEngine {
             let priors_ref = Arc::clone(&shared_priors);
             let slots_ref = Arc::clone(&worker_slots);
             let tracker_ref = Arc::clone(&tid0_tracker);
+            let node_frac_ref = Arc::clone(&tid0_node_frac_pm);
             let local_stop_ref = Arc::clone(&local_stop);
             let ext_stop = Arc::clone(&stop);
 
@@ -1612,6 +1663,11 @@ impl HybridEngine {
                 searcher.set_thread_idx(tid);
                 searcher.set_small_nnue(small_nnue);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
+                if tid == 0 {
+                    searcher.set_root_node_frac_sink(Some(Arc::clone(&node_frac_ref)));
+                } else {
+                    searcher.set_root_node_frac_sink(None);
+                }
                 searcher.set_root_node_limit(
                     limits.max_nodes.map(|n| (n / (threads as u64).max(1)).max(1)),
                 );
@@ -1638,6 +1694,7 @@ impl HybridEngine {
                     &priors_ref,
                     |probe| {
                         slots_ref[tid].nodes.store(probe.nodes, Ordering::Relaxed);
+                        let mut iter_soft_stop = false;
                         if probe.best_move != Move::NONE {
                             if probe.depth >= local_best.depth
                                 || (probe.is_mate && !local_best.is_mate)
@@ -1655,33 +1712,45 @@ impl HybridEngine {
                             }
 
                             if tid == 0 {
-                                let mut tr = tracker_ref
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if probe.depth > tr.depth {
-                                    if tr.depth > 0 {
-                                        if probe.best_move == tr.prev_move {
-                                            tr.stable_depths = tr.stable_depths.saturating_add(1);
+                                let frac = (node_frac_ref.load(Ordering::Relaxed) as f32) / 1000.0;
+                                let tr_snap = {
+                                    let mut tr = tracker_ref
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    if probe.depth > tr.depth {
+                                        if tr.depth > 0 {
+                                            tr.best_move_changes *= 0.50;
+                                            if probe.best_move != tr.prev_move {
+                                                tr.best_move_changes += 1.0;
+                                            }
+                                            tr.prev_score = tr.cur_score;
+                                            if !probe.is_mate {
+                                                tr.avg_score =
+                                                    0.65 * tr.avg_score + 0.35 * (probe.score_cp as f32);
+                                            }
                                         } else {
-                                            tr.stable_depths = 0;
-                                            tr.move_changed_depth = probe.depth;
+                                            tr.prev_score = probe.score_cp;
+                                            tr.avg_score = probe.score_cp as f32;
                                         }
-                                        if !probe.is_mate && tr.prev_score.abs() < MATE_THRESHOLD {
-                                            let drop_cp = (tr.prev_score - probe.score_cp).max(0);
-                                            tr.last_drop_cp = drop_cp;
-                                            let swing = (probe.score_cp - tr.prev_score).abs();
-                                            tr.max_recent_swing = if tr.stable_depths <= 1 {
-                                                swing
-                                            } else {
-                                                tr.max_recent_swing.max(swing)
-                                            };
-                                        } else {
-                                            tr.last_drop_cp = 0;
-                                        }
+                                        tr.depth = probe.depth;
+                                        tr.prev_move = probe.best_move;
+                                        tr.cur_score = probe.score_cp;
+                                        tr.best_node_frac = frac.clamp(0.0, 1.0);
                                     }
-                                    tr.depth = probe.depth;
-                                    tr.prev_move = probe.best_move;
-                                    tr.prev_score = probe.score_cp;
+                                    *tr
+                                };
+                                if is_timed_game
+                                    && let Some(base_soft) = scaled_soft_ms
+                                {
+                                    let eff_soft = compute_effective_soft_ms(
+                                        base_soft,
+                                        limits.max_time_ms,
+                                        &tr_snap,
+                                    );
+                                    let boundary_ms = (eff_soft.saturating_mul(72) / 100).max(1);
+                                    if start.elapsed().as_millis() as u64 >= boundary_ms {
+                                        iter_soft_stop = true;
+                                    }
                                 }
                             }
                         }
@@ -1693,7 +1762,8 @@ impl HybridEngine {
                         } else {
                             0
                         };
-                        if ext_stop.load(Ordering::Relaxed)
+                        if iter_soft_stop
+                            || ext_stop.load(Ordering::Relaxed)
                             || limits.max_nodes.is_some_and(|n| cur_total >= n)
                             || (probe.is_mate
                                 && probe.depth >= 2
@@ -1715,9 +1785,6 @@ impl HybridEngine {
 
         let mut last_depth = 0u8;
         let mut last_info_at = Instant::now();
-        let scaled_soft_ms = limits
-            .soft_time_ms
-            .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
         let mut snap_buf = vec![
             ThreadBest {
                 best_move: Move::NONE,
@@ -1746,21 +1813,15 @@ impl HybridEngine {
                 last_info_at = Instant::now();
             }
 
-            let eff_soft_ms = if let Some(base_soft) = scaled_soft_ms {
+            let mid_iter_soft_ms = if is_timed_game
+                && let Some(base_soft) = scaled_soft_ms
+            {
                 let tr = *tid0_tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut mult = 1.0f32;
-                if tr.move_changed_depth >= 6 && tr.stable_depths <= 1 {
-                    mult *= 1.35;
-                }
-                if tr.last_drop_cp >= 35 {
-                    mult *= 1.30;
-                } else if tr.depth >= 12 && tr.stable_depths >= 6 && tr.max_recent_swing <= 12 {
-                    mult *= 0.80;
-                }
-                let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
-                Some(limits.max_time_ms.map_or(dyn_ms, |h| dyn_ms.min(h)))
+                let eff_soft = compute_effective_soft_ms(base_soft, limits.max_time_ms, &tr);
+                let cap = eff_soft.saturating_mul(135) / 100;
+                Some(limits.max_time_ms.map_or(cap.max(1), |h| cap.max(1).min(h)))
             } else {
                 limits.max_time_ms
             };
@@ -1768,7 +1829,7 @@ impl HybridEngine {
             let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
             let local_hit = local_stop.load(Ordering::Acquire);
             let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-            let soft_hit = eff_soft_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let soft_hit = mid_iter_soft_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
             let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
             let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
