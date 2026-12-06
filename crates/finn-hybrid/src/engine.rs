@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use finn_ab::{
-    MATE_THRESHOLD, NnueWeights, ProbeBound, TacticalProbe, TacticalSearcher, TranspositionTable,
+    MATE_THRESHOLD, NnueWeights, ProbeBound, RootTmState, TacticalProbe, TacticalSearcher,
+    TranspositionTable,
 };
 use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
@@ -422,15 +423,22 @@ fn acquire_searcher(
     tb: &Arc<SyzygyTablebase>,
     thread_idx: usize,
 ) -> TacticalSearcher {
-    let mut searcher = pool
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop()
-        .unwrap_or_else(|| {
-            TacticalSearcher::new(Arc::clone(nnue), Arc::clone(tt)).with_syzygy(Arc::clone(tb))
-        });
+    let mut searcher = {
+        let mut guard = pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .iter()
+            .position(|s| s.thread_idx() == thread_idx)
+            .map(|i| guard.swap_remove(i))
+            .or_else(|| guard.pop())
+    }
+    .unwrap_or_else(|| {
+        TacticalSearcher::new(Arc::clone(nnue), Arc::clone(tt)).with_syzygy(Arc::clone(tb))
+    });
     searcher.set_thread_idx(thread_idx);
     searcher.set_neural_lmr_bias(0);
+    searcher.set_root_tm_state(None);
     searcher
 }
 
@@ -1516,6 +1524,7 @@ impl HybridEngine {
             threads
         ]));
         let tid0_tracker = Arc::new(Mutex::new(Tid0Tracker::default()));
+        let root_tm_state = Arc::new(RootTmState::new());
 
         let build_info =
             |st: ThreadBest, nodes: u64, t1: u64, t2: u64, ch: u64| -> SearchInfo {
@@ -1569,6 +1578,11 @@ impl HybridEngine {
             let priors_ref = Arc::clone(&shared_priors);
             let bests_ref = Arc::clone(&thread_bests);
             let tracker_ref = Arc::clone(&tid0_tracker);
+            let tm_ref = if tid == 0 {
+                Some(Arc::clone(&root_tm_state))
+            } else {
+                None
+            };
             let nodes_ref = Arc::clone(&total_nodes);
             let local_stop_ref = Arc::clone(&local_stop);
             let ext_stop = Arc::clone(&stop);
@@ -1577,6 +1591,7 @@ impl HybridEngine {
                 let mut searcher = acquire_searcher(&ab_pool, &nnue, &tt, &tb, tid);
                 searcher.set_small_nnue(small_nnue);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
+                searcher.set_root_tm_state(tm_ref);
                 let mut prev_nodes = 0u64;
                 let worker_stop = AtomicBool::new(false);
                 let start_d = if tid == 0 {
@@ -1657,6 +1672,7 @@ impl HybridEngine {
                 if tid == 0 && !worker_stop.load(Ordering::Relaxed) {
                     local_stop_ref.store(true, Ordering::Release);
                 }
+                searcher.set_root_tm_state(None);
                 release_searcher(&ab_pool, searcher);
             });
         }
@@ -1689,15 +1705,25 @@ impl HybridEngine {
                 let tr = *tid0_tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let mut mult = 1.0f32;
+                let best_frac =
+                    (root_tm_state.best_node_frac_permille.load(Ordering::Relaxed) as f32) / 1000.0;
+                let is_failing_low = root_tm_state.failing_low.load(Ordering::Relaxed);
+                let node_mult = if tr.depth >= 6 && best_frac > 0.0 {
+                    (1.48 - best_frac * 0.92).clamp(0.58, 1.45)
+                } else {
+                    1.0
+                };
+                let fail_low_mult = if is_failing_low { 1.65 } else { 1.0 };
+                let mut instab_mult = 1.0f32;
                 if tr.move_changed_depth >= 6 && tr.stable_depths <= 1 {
-                    mult *= 1.35;
+                    instab_mult *= 1.35;
                 }
                 if tr.last_drop_cp >= 35 {
-                    mult *= 1.30;
+                    instab_mult *= 1.30;
                 } else if tr.depth >= 12 && tr.stable_depths >= 6 && tr.max_recent_swing <= 12 {
-                    mult *= 0.80;
+                    instab_mult *= 0.85;
                 }
+                let mult = (node_mult * instab_mult * fail_low_mult).clamp(0.55, 2.25);
                 let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
                 Some(limits.max_time_ms.map_or(dyn_ms, |h| dyn_ms.min(h)))
             } else {

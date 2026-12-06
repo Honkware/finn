@@ -1,5 +1,5 @@
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use finn_core::{
     Color, Move, MoveKind, MoveList, Piece, Position, Square, SyzygyTablebase, TbOutcome,
@@ -28,6 +28,32 @@ const TT_MOVE_SCORE: i32 = 4_000_000;
 const TACTICAL_UNCHECKED_BASE: i32 = 2_000_000;
 const TACTICAL_UNCHECKED_THRESHOLD: i32 = 1_500_000;
 const BAD_CAPTURE_BASE: i32 = -500_000;
+
+#[derive(Debug)]
+pub struct RootTmState {
+    pub failing_low: AtomicBool,
+    pub best_node_frac_permille: AtomicU32,
+}
+
+impl Default for RootTmState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RootTmState {
+    pub fn new() -> Self {
+        Self {
+            failing_low: AtomicBool::new(false),
+            best_node_frac_permille: AtomicU32::new(0),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.failing_low.store(false, Ordering::Release);
+        self.best_node_frac_permille.store(0, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct TacticalProbe {
@@ -98,6 +124,9 @@ pub struct TacticalSearcher {
     qs_best_move: Move,
     smp_thread_idx: usize,
     neural_lmr_bias_1024: i32,
+    root_tm_state: Option<Arc<RootTmState>>,
+    root_move_nodes: [(Move, u64); 128],
+    root_move_nodes_len: usize,
 }
 
 impl TacticalSearcher {
@@ -186,6 +215,9 @@ impl TacticalSearcher {
             qs_best_move: Move::NONE,
             smp_thread_idx: 0,
             neural_lmr_bias_1024: 0,
+            root_tm_state: None,
+            root_move_nodes: [(Move::NONE, 0u64); 128],
+            root_move_nodes_len: 0,
         }
     }
 
@@ -194,8 +226,16 @@ impl TacticalSearcher {
         self
     }
 
+    pub fn thread_idx(&self) -> usize {
+        self.smp_thread_idx
+    }
+
     pub fn set_thread_idx(&mut self, idx: usize) {
         self.smp_thread_idx = idx;
+    }
+
+    pub fn set_root_tm_state(&mut self, state: Option<Arc<RootTmState>>) {
+        self.root_tm_state = state;
     }
 
     pub fn set_neural_lmr_bias(&mut self, offset_1024: i32) {
@@ -559,6 +599,7 @@ impl TacticalSearcher {
         self.node_limit = u64::MAX;
         self.aborted = false;
         self.root_best_move = Move::NONE;
+        self.root_move_nodes_len = 0;
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
@@ -626,12 +667,21 @@ impl TacticalSearcher {
 
             let mut window = base_window;
             let mut iter_score;
+            if let Some(tm) = &self.root_tm_state {
+                tm.failing_low.store(false, Ordering::Release);
+            }
             loop {
                 iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
                 if self.aborted {
+                    if let Some(tm) = &self.root_tm_state {
+                        tm.failing_low.store(false, Ordering::Release);
+                    }
                     break;
                 }
                 if iter_score <= alpha {
+                    if let Some(tm) = &self.root_tm_state {
+                        tm.failing_low.store(true, Ordering::Release);
+                    }
                     beta = (alpha + beta) / 2;
                     alpha = if window >= 800 {
                         -MATE_SCORE
@@ -640,6 +690,9 @@ impl TacticalSearcher {
                     };
                     window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
+                    if let Some(tm) = &self.root_tm_state {
+                        tm.failing_low.store(false, Ordering::Release);
+                    }
                     beta = if window >= 800 {
                         MATE_SCORE
                     } else {
@@ -647,6 +700,9 @@ impl TacticalSearcher {
                     };
                     window = window.saturating_add(window / 3 + 2);
                 } else {
+                    if let Some(tm) = &self.root_tm_state {
+                        tm.failing_low.store(false, Ordering::Release);
+                    }
                     break;
                 }
             }
@@ -660,6 +716,18 @@ impl TacticalSearcher {
                 best_move = self.root_best_move;
             }
             completed_depth = cur_depth;
+
+            if let Some(tm) = &self.root_tm_state {
+                let best_mv_nodes = self.root_move_nodes[..self.root_move_nodes_len]
+                    .iter()
+                    .find(|&&(m, _)| m == best_move)
+                    .map(|&(_, n)| n)
+                    .unwrap_or(0);
+                let frac_permille =
+                    ((best_mv_nodes.saturating_mul(1000)) / self.nodes.max(1)).min(1000) as u32;
+                tm.best_node_frac_permille
+                    .store(frac_permille, Ordering::Release);
+            }
 
             let is_mate = best_score.abs() >= MATE_THRESHOLD;
             let mate_plies = if is_mate {
@@ -1751,6 +1819,12 @@ impl TacticalSearcher {
             self.move_piece12[ply + 1] = cur_pc12 as u8;
             self.move_to[ply + 1] = mv.to().index() as u8;
 
+            let root_nodes_before = if ply == 0 && self.root_tm_state.is_some() {
+                self.nodes
+            } else {
+                0
+            };
+
             let mut score;
             if moves_searched == 0 {
                 score = -self.pvs(
@@ -1797,6 +1871,19 @@ impl TacticalSearcher {
             }
 
             pos.unmake_move(mv, undo);
+
+            if ply == 0 && self.root_tm_state.is_some() {
+                let delta = self.nodes.saturating_sub(root_nodes_before);
+                if let Some(entry) = self.root_move_nodes[..self.root_move_nodes_len]
+                    .iter_mut()
+                    .find(|(m, _)| *m == mv)
+                {
+                    entry.1 = entry.1.saturating_add(delta);
+                } else if self.root_move_nodes_len < self.root_move_nodes.len() {
+                    self.root_move_nodes[self.root_move_nodes_len] = (mv, delta);
+                    self.root_move_nodes_len += 1;
+                }
+            }
 
             if self.aborted {
                 return 0;
@@ -2908,6 +2995,30 @@ mod smp_tests {
         assert_eq!(entry.score, 123);
         tt.clear_parallel(4);
         assert!(tt.probe(h).is_none(), "parallel clear must wipe entries");
+    }
+
+    #[test]
+    fn root_tm_state_reports_valid_fraction_and_clears_fail_low() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let tt = Arc::new(TranspositionTable::new(1));
+        let tm_state = Arc::new(RootTmState::new());
+        tm_state.failing_low.store(true, Ordering::Relaxed);
+        let stop = AtomicBool::new(false);
+        let pos = Position::startpos();
+
+        let mut searcher = TacticalSearcher::new(weights, tt).with_thread_idx(0);
+        searcher.set_root_tm_state(Some(Arc::clone(&tm_state)));
+        let res = searcher.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |_| {});
+        assert!(res.depth == 6);
+        let frac = tm_state.best_node_frac_permille.load(Ordering::Relaxed);
+        assert!(
+            (1..=1000).contains(&frac),
+            "expected best_node_frac_permille in 1..=1000, got {frac}"
+        );
+        assert!(
+            !tm_state.failing_low.load(Ordering::Relaxed),
+            "failing_low must be cleared after completing iterative deepening"
+        );
     }
 }
 
