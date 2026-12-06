@@ -97,13 +97,18 @@ pub fn allocate_time_with_overhead(
     }
     let usable = remaining - overhead_ms;
 
+    let phase_horizon = if fullmove <= 12 {
+        34.0 - 0.80 * f64::from(fullmove)
+    } else {
+        (24.4 - 0.30 * f64::from(fullmove.saturating_sub(12).min(18))).max(19.0)
+    };
     let horizon = if let Some(mtg) = clock.movestogo {
         f64::from(mtg.max(1))
-    } else if let Some(mlh) = mlh_estimate {
-        f64::from((mlh * 0.40).clamp(11.0, 26.0))
+    } else if let Some(mlh) = mlh_estimate.filter(|v| v.is_finite() && *v > 0.0) {
+        let mlh_scale = f64::from((mlh / 32.0).clamp(0.85, 1.22));
+        (phase_horizon * mlh_scale).clamp(16.0, 38.0)
     } else {
-        let phase_moves = 27.0 - f64::from(fullmove.min(18)) * 0.65;
-        phase_moves.clamp(13.0, 25.0)
+        phase_horizon.clamp(18.0, 34.0)
     };
 
     let u_term = uncertainty
@@ -114,16 +119,16 @@ pub fn allocate_time_with_overhead(
         .map_or(0.0, |e| ((e - 1.80) * 0.12).clamp(-0.04, 0.06));
     let complexity = f64::from((1.0 + u_term + e_term).clamp(0.92, 1.12));
 
-    let base = (usable as f64 / horizon) + (inc as f64 * 0.90);
-    let max_hard = (usable as f64 * 0.45).max(1.0);
-    let max_soft = (max_hard * 0.80).max(1.0);
+    let base = (usable as f64 / horizon) + (inc as f64 * 0.85);
+    let max_hard = (usable as f64 * 0.32).max(1.0);
+    let max_soft = (usable as f64 * 0.16).min(max_hard).max(1.0);
     let inc_floor = if inc > 0 && usable > inc.saturating_mul(4) {
-        (inc as f64 * 0.92).min(max_soft)
+        (inc as f64 * 0.90).min(max_soft)
     } else {
         1.0
     };
     let soft = (base * complexity).clamp(inc_floor.max(1.0), max_soft) as u64;
-    let hard = (base * 2.5 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
+    let hard = (base * 2.4 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
 
     Some(TimeBudget {
         soft_ms: soft.max(1),
@@ -227,5 +232,22 @@ mod tests {
             assert!(b.soft_ms >= 1);
             assert!(b.hard_ms >= b.soft_ms);
         }
+    }
+
+    #[test]
+    fn opening_mlh_does_not_frontload_clock() {
+        let clock = GoClock {
+            btime_ms: Some(10_000),
+            binc_ms: 100,
+            ..Default::default()
+        };
+        let b = allocate_time_with_overhead(clock, false, 6, Some(30.0), Some(0.25), Some(1.8), 50)
+            .expect("budget");
+        assert!(
+            b.soft_ms <= 500,
+            "move-6 MLH=30 soft budget should stay <=500ms, got {}ms",
+            b.soft_ms
+        );
+        assert!(b.hard_ms <= 1_500);
     }
 }
