@@ -713,7 +713,18 @@ impl TacticalSearcher {
             }
             let mut child = *pos;
             child.make_move(cand);
-            if child.is_fifty_move_draw()
+            let is_fifty_draw = if child.is_fifty_move_draw() {
+                if child.in_check() {
+                    let mut evasions = MoveList::new();
+                    child.generate_legal_moves(&mut evasions);
+                    !evasions.is_empty()
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if is_fifty_draw
                 || child.is_insufficient_material()
                 || history_hashes.iter().filter(|&&h| h == child.hash).count() >= 2
             {
@@ -1173,6 +1184,7 @@ impl TacticalSearcher {
 
         let target_depth = depth.max(1);
         let mut best_score = 0i32;
+        let mut avg_score = 0i32;
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
         let mut bound = ProbeBound::Exact;
@@ -1180,14 +1192,19 @@ impl TacticalSearcher {
         for cur_depth in 1..=target_depth {
             self.root_best_move = Move::NONE;
 
-            let (mut alpha, mut beta) = if cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
-                let w = 40;
-                ((best_score - w).max(-MATE_SCORE), (best_score + w).min(MATE_SCORE))
-            } else {
-                (-MATE_SCORE, MATE_SCORE)
-            };
+            let clamped_avg = avg_score.clamp(-1500, 1500);
+            let init_window = 16 + (clamped_avg * clamped_avg) / 13_000;
+            let (mut alpha, mut beta) =
+                if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
+                    (
+                        (best_score - init_window).max(-MATE_SCORE),
+                        (best_score + init_window).min(MATE_SCORE),
+                    )
+                } else {
+                    (-MATE_SCORE, MATE_SCORE)
+                };
 
-            let mut window = 40i32;
+            let mut window = init_window;
             let mut iter_score;
             loop {
                 iter_score = self.pvs(&mut board, 0, cur_depth, alpha, beta, true, false, stop);
@@ -1195,19 +1212,20 @@ impl TacticalSearcher {
                     break;
                 }
                 if iter_score <= alpha {
+                    beta = (alpha + beta) / 2;
                     alpha = if window >= 800 {
                         -MATE_SCORE
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
                     beta = if window >= 800 {
                         MATE_SCORE
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
-                    window = window.saturating_mul(2);
+                    window = window.saturating_add(window / 3 + 2);
                 } else {
                     break;
                 }
@@ -1228,6 +1246,11 @@ impl TacticalSearcher {
                 break;
             }
 
+            avg_score = if completed_depth == 0 {
+                iter_score
+            } else {
+                (avg_score + iter_score) / 2
+            };
             best_score = iter_score;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
@@ -2980,23 +3003,26 @@ impl TacticalSearcher {
                                 update_hist_i16(&mut self.cont_hist6[idx6], bonus);
                             }
 
-                            for &(qmv, qp6, qft, qtt) in &quiets_tried[..quiets_count] {
+                            for (q_idx, &(qmv, qp6, qft, qtt)) in
+                                quiets_tried[..quiets_count].iter().enumerate()
+                            {
+                                let d_malus = (malus * QUIET_MALUS_DECAY[q_idx]) >> 10;
                                 update_hist_i16(
                                     &mut self.threat_hist[side_i][qmv.from().index()]
                                         [qmv.to().index()][qft as usize][qtt as usize],
-                                    -malus,
+                                    -d_malus,
                                 );
                                 if ply < 4 {
                                     update_hist_i16(
                                         &mut self.low_ply_hist[ply][qmv.from().index()]
                                             [qmv.to().index()],
-                                        -malus,
+                                        -d_malus,
                                     );
                                 }
                                 let q_pc12 = side_i * 6 + qp6 as usize;
                                 self.shared_hist.update_pawn_hist(
                                     pawn_h_base + q_pc12 * 64 + qmv.to().index(),
-                                    -malus,
+                                    -d_malus,
                                 );
                                 if prev_pc12 < 12 {
                                     let idx = cont_hist_idx(
@@ -3005,7 +3031,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist[idx], -malus);
+                                    update_hist_i16(&mut self.cont_hist[idx], -d_malus);
                                 }
                                 if prev2_pc12 < 12 {
                                     let idx2 = cont_hist_idx(
@@ -3014,7 +3040,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist2[idx2], -malus);
+                                    update_hist_i16(&mut self.cont_hist2[idx2], -d_malus);
                                 }
                                 if prev4_pc12 < 12 {
                                     let idx4 = cont_hist_idx(
@@ -3023,7 +3049,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist4[idx4], -malus);
+                                    update_hist_i16(&mut self.cont_hist4[idx4], -d_malus);
                                 }
                                 if prev6_pc12 < 12 {
                                     let idx6 = cont_hist_idx(
@@ -3032,7 +3058,7 @@ impl TacticalSearcher {
                                         qp6 as usize,
                                         qmv.to().index(),
                                     );
-                                    update_hist_i16(&mut self.cont_hist6[idx6], -malus);
+                                    update_hist_i16(&mut self.cont_hist6[idx6], -d_malus);
                                 }
                             }
                         } else {
@@ -3746,6 +3772,18 @@ impl TacticalSearcher {
     }
 }
 
+// Inverse-square ordering-index decay (1024-scaled) for failed quiet history malus.
+const QUIET_MALUS_DECAY: [i32; 64] = {
+    let mut t = [0i32; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let denom = 1024 + 45 * (i as i32);
+        t[i] = (1024 * 1024) / ((denom * denom) / 1024);
+        i += 1;
+    }
+    t
+};
+
 fn lmr_table_1024() -> &'static [[i32; 64]; 64] {
     static TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -4167,6 +4205,24 @@ mod smp_tests {
         assert_eq!(entry.score, 123);
         tt.clear_parallel(4);
         assert!(tt.probe(h).is_none(), "parallel clear must wipe entries");
+    }
+
+    #[test]
+    fn oracle_quiet_malus_decay_lut() {
+        assert_eq!(QUIET_MALUS_DECAY[0], 1024);
+        for i in 0..QUIET_MALUS_DECAY.len() {
+            let denom = 1024.0 + 45.0 * (i as f64);
+            let expected = (1024.0 * 1024.0 / (denom * denom / 1024.0)).floor() as i32;
+            assert!(
+                (QUIET_MALUS_DECAY[i] - expected).abs() <= 1,
+                "idx {i}: got {}, expected ~{expected}",
+                QUIET_MALUS_DECAY[i]
+            );
+            if i > 0 {
+                assert!(QUIET_MALUS_DECAY[i] <= QUIET_MALUS_DECAY[i - 1]);
+            }
+            assert!(QUIET_MALUS_DECAY[i] > 0);
+        }
     }
 }
 

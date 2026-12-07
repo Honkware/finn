@@ -390,6 +390,7 @@ struct FinnyEntry {
     piece_bb: [u64; 6],
     threats: [u64; 2],
     pawn_threats: [u64; 2],
+    board: [u8; 64],
     initialized: bool,
 }
 
@@ -401,6 +402,7 @@ impl Default for FinnyEntry {
             piece_bb: [0; 6],
             threats: [0; 2],
             pawn_threats: [0; 2],
+            board: [12; 64],
             initialized: false,
         }
     }
@@ -583,11 +585,19 @@ impl Accumulator {
             entry.piece_bb = [0; 6];
             entry.threats = [0; 2];
             entry.pawn_threats = [0; 2];
+            entry.board = [12; 64];
             entry.initialized = true;
             Some(&weights.ft_biases[..l1])
         } else {
             None
         };
+
+        let piece_changed = (entry.piece_bb[0] ^ pos.piece_bb[0])
+            | (entry.piece_bb[1] ^ pos.piece_bb[1])
+            | (entry.piece_bb[2] ^ pos.piece_bb[2])
+            | (entry.piece_bb[3] ^ pos.piece_bb[3])
+            | (entry.piece_bb[4] ^ pos.piece_bb[4])
+            | (entry.piece_bb[5] ^ pos.piece_bb[5]);
 
         let acc = &mut entry.acc[..l1];
         let mut subs = [0usize; DELTA_BATCH_CAP];
@@ -646,66 +656,7 @@ impl Accumulator {
                     }
                 }
 
-                if weights.threat_v5 {
-                    let kinds = [
-                        (false, false, old_hang_all & !old_opp_pawn, new_hang_all & !new_opp_pawn),
-                        (false, true, old_hang_all & old_opp_pawn, new_hang_all & new_opp_pawn),
-                        (true, false, old_def_all & !old_opp_pawn, new_def_all & !new_opp_pawn),
-                        (true, true, old_def_all & old_opp_pawn, new_def_all & new_opp_pawn),
-                    ];
-                    for (defended, by_pawn, old_mask, new_mask) in kinds {
-                        if (old_mask | new_mask) == 0 {
-                            continue;
-                        }
-                        let old_t = old_mask & entry.piece_bb[pidx];
-                        let new_t = new_mask & pos.piece_bb[pidx];
-                        if old_t == new_t {
-                            continue;
-                        }
-                        let mut rem = old_t & !new_t;
-                        while rem != 0 {
-                            let rsq = Square(rem.trailing_zeros() as u8);
-                            subs[n_sub] = threat_feature_v5(
-                                threat_base,
-                                persp,
-                                mirror,
-                                c,
-                                piece,
-                                rsq,
-                                defended,
-                                by_pawn,
-                            );
-                            n_sub += 1;
-                            if n_sub == DELTA_BATCH_CAP {
-                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
-                                n_sub = 0;
-                                n_add = 0;
-                            }
-                            rem &= rem - 1;
-                        }
-                        let mut add = new_t & !old_t;
-                        while add != 0 {
-                            let asq = Square(add.trailing_zeros() as u8);
-                            adds[n_add] = threat_feature_v5(
-                                threat_base,
-                                persp,
-                                mirror,
-                                c,
-                                piece,
-                                asq,
-                                defended,
-                                by_pawn,
-                            );
-                            n_add += 1;
-                            if n_add == DELTA_BATCH_CAP {
-                                apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
-                                n_sub = 0;
-                                n_add = 0;
-                            }
-                            add &= add - 1;
-                        }
-                    }
-                } else {
+                if !weights.threat_v5 {
                     if (old_hang_all | new_hang_all) != 0 {
                         let old_h = old_hang_all & entry.piece_bb[pidx];
                         let new_h = new_hang_all & pos.piece_bb[pidx];
@@ -769,6 +720,70 @@ impl Accumulator {
                     }
                 }
             }
+
+            if weights.threat_v5
+                && (old_opp_hit != new_opp_hit
+                    || old_own != new_own
+                    || old_opp_pawn != new_opp_pawn
+                    || (old_opp_hit & piece_changed) != 0)
+            {
+                let kinds = [
+                    (false, false, old_hang_all & !old_opp_pawn, new_hang_all & !new_opp_pawn),
+                    (false, true, old_hang_all & old_opp_pawn, new_hang_all & new_opp_pawn),
+                    (true, false, old_def_all & !old_opp_pawn, new_def_all & !new_opp_pawn),
+                    (true, true, old_def_all & old_opp_pawn, new_def_all & new_opp_pawn),
+                ];
+                for (defended, by_pawn, old_mask, new_mask) in kinds {
+                    let changed = (old_mask ^ new_mask) | (old_mask & new_mask & piece_changed);
+                    if changed == 0 {
+                        continue;
+                    }
+                    let mut rem = old_mask & changed;
+                    while rem != 0 {
+                        let rsq = Square(rem.trailing_zeros() as u8);
+                        let piece = Piece::ALL[(entry.board[rsq.index()] % 6) as usize];
+                        subs[n_sub] = threat_feature_v5(
+                            threat_base,
+                            persp,
+                            mirror,
+                            c,
+                            piece,
+                            rsq,
+                            defended,
+                            by_pawn,
+                        );
+                        n_sub += 1;
+                        if n_sub == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
+                        rem &= rem - 1;
+                    }
+                    let mut add = new_mask & changed;
+                    while add != 0 {
+                        let asq = Square(add.trailing_zeros() as u8);
+                        let piece = Piece::ALL[(pos.board[asq.index()] % 6) as usize];
+                        adds[n_add] = threat_feature_v5(
+                            threat_base,
+                            persp,
+                            mirror,
+                            c,
+                            piece,
+                            asq,
+                            defended,
+                            by_pawn,
+                        );
+                        n_add += 1;
+                        if n_add == DELTA_BATCH_CAP {
+                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            n_sub = 0;
+                            n_add = 0;
+                        }
+                        add &= add - 1;
+                    }
+                }
+            }
         }
 
         if src_init.is_some() || n_sub > 0 || n_add > 0 {
@@ -779,6 +794,7 @@ impl Accumulator {
         entry.piece_bb = pos.piece_bb;
         entry.threats = pos.threats;
         entry.pawn_threats = new_pawn_threats;
+        entry.board = pos.board;
         self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
     }
 
@@ -1103,122 +1119,123 @@ impl Accumulator {
                     ),
                 ];
                 for (defended, by_pawn, old_all, new_all) in kinds {
-                    if ((old_all ^ new_all) | (old_all & moved_sq_mask)) == 0 {
+                    let changed = (old_all ^ new_all) | (old_all & new_all & moved_sq_mask);
+                    if changed == 0 {
                         continue;
                     }
-                    for piece in Piece::ALL {
-                        let pidx = piece.index();
-                        let old_p = old_all & prev.piece_bb[pidx];
-                        let new_p = new_all & next.piece_bb[pidx];
-                        if old_p == new_p {
-                            continue;
+                    let mut removed = old_all & changed;
+                    while removed != 0 {
+                        let sq = Square(removed.trailing_zeros() as u8);
+                        let piece = prev
+                            .piece_on(sq)
+                            .expect("threat_v5 removed square missing piece")
+                            .1;
+                        if !refresh_w {
+                            w_subs[wn_sub] = threat_feature_v5(
+                                threat_base,
+                                Color::White,
+                                w_mir_next,
+                                c,
+                                piece,
+                                sq,
+                                defended,
+                                by_pawn,
+                            );
+                            wn_sub += 1;
+                            if wn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
+                                );
+                                wn_sub = 0;
+                                wn_add = 0;
+                            }
                         }
-                        let mut removed = old_p & !new_p;
-                        while removed != 0 {
-                            let sq = Square(removed.trailing_zeros() as u8);
-                            if !refresh_w {
-                                w_subs[wn_sub] = threat_feature_v5(
-                                    threat_base,
-                                    Color::White,
-                                    w_mir_next,
-                                    c,
-                                    piece,
-                                    sq,
-                                    defended,
-                                    by_pawn,
+                        if !refresh_b {
+                            b_subs[bn_sub] = threat_feature_v5(
+                                threat_base,
+                                Color::Black,
+                                b_mir_next,
+                                c,
+                                piece,
+                                sq,
+                                defended,
+                                by_pawn,
+                            );
+                            bn_sub += 1;
+                            if bn_sub == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
                                 );
-                                wn_sub += 1;
-                                if wn_sub == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(
-                                        &mut self.sides[0][..l1],
-                                        w_src.take(),
-                                        &w_subs[..wn_sub],
-                                        &w_adds[..wn_add],
-                                        weights,
-                                    );
-                                    wn_sub = 0;
-                                    wn_add = 0;
-                                }
+                                bn_sub = 0;
+                                bn_add = 0;
                             }
-                            if !refresh_b {
-                                b_subs[bn_sub] = threat_feature_v5(
-                                    threat_base,
-                                    Color::Black,
-                                    b_mir_next,
-                                    c,
-                                    piece,
-                                    sq,
-                                    defended,
-                                    by_pawn,
-                                );
-                                bn_sub += 1;
-                                if bn_sub == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(
-                                        &mut self.sides[1][..l1],
-                                        b_src.take(),
-                                        &b_subs[..bn_sub],
-                                        &b_adds[..bn_add],
-                                        weights,
-                                    );
-                                    bn_sub = 0;
-                                    bn_add = 0;
-                                }
-                            }
-                            removed &= removed - 1;
                         }
-                        let mut added = new_p & !old_p;
-                        while added != 0 {
-                            let sq = Square(added.trailing_zeros() as u8);
-                            if !refresh_w {
-                                w_adds[wn_add] = threat_feature_v5(
-                                    threat_base,
-                                    Color::White,
-                                    w_mir_next,
-                                    c,
-                                    piece,
-                                    sq,
-                                    defended,
-                                    by_pawn,
+                        removed &= removed - 1;
+                    }
+                    let mut added = new_all & changed;
+                    while added != 0 {
+                        let sq = Square(added.trailing_zeros() as u8);
+                        let piece = next
+                            .piece_on(sq)
+                            .expect("threat_v5 added square missing piece")
+                            .1;
+                        if !refresh_w {
+                            w_adds[wn_add] = threat_feature_v5(
+                                threat_base,
+                                Color::White,
+                                w_mir_next,
+                                c,
+                                piece,
+                                sq,
+                                defended,
+                                by_pawn,
+                            );
+                            wn_add += 1;
+                            if wn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[0][..l1],
+                                    w_src.take(),
+                                    &w_subs[..wn_sub],
+                                    &w_adds[..wn_add],
+                                    weights,
                                 );
-                                wn_add += 1;
-                                if wn_add == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(
-                                        &mut self.sides[0][..l1],
-                                        w_src.take(),
-                                        &w_subs[..wn_sub],
-                                        &w_adds[..wn_add],
-                                        weights,
-                                    );
-                                    wn_sub = 0;
-                                    wn_add = 0;
-                                }
+                                wn_sub = 0;
+                                wn_add = 0;
                             }
-                            if !refresh_b {
-                                b_adds[bn_add] = threat_feature_v5(
-                                    threat_base,
-                                    Color::Black,
-                                    b_mir_next,
-                                    c,
-                                    piece,
-                                    sq,
-                                    defended,
-                                    by_pawn,
-                                );
-                                bn_add += 1;
-                                if bn_add == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(
-                                        &mut self.sides[1][..l1],
-                                        b_src.take(),
-                                        &b_subs[..bn_sub],
-                                        &b_adds[..bn_add],
-                                        weights,
-                                    );
-                                    bn_sub = 0;
-                                    bn_add = 0;
-                                }
-                            }
-                            added &= added - 1;
                         }
+                        if !refresh_b {
+                            b_adds[bn_add] = threat_feature_v5(
+                                threat_base,
+                                Color::Black,
+                                b_mir_next,
+                                c,
+                                piece,
+                                sq,
+                                defended,
+                                by_pawn,
+                            );
+                            bn_add += 1;
+                            if bn_add == DELTA_BATCH_CAP {
+                                apply_feature_deltas(
+                                    &mut self.sides[1][..l1],
+                                    b_src.take(),
+                                    &b_subs[..bn_sub],
+                                    &b_adds[..bn_add],
+                                    weights,
+                                );
+                                bn_sub = 0;
+                                bn_add = 0;
+                            }
+                        }
+                        added &= added - 1;
                     }
                 }
                 continue;
@@ -2641,6 +2658,53 @@ unsafe fn apply_deltas_avx2(
     let mut i = 0usize;
     // SAFETY: `n` is a multiple of 16 and every source/destination pointer spans at least `n` elements.
     unsafe {
+        if subs.len() == 1 && adds.len() == 1 {
+            let sp = subs[0];
+            let ap = adds[0];
+            while i + 128 <= n {
+                macro_rules! step11 {
+                    ($off:expr) => {{
+                        let v = _mm256_loadu_si256(src_ptr.add(i + $off).cast());
+                        let v = _mm256_sub_epi16(v, _mm256_loadu_si256(sp.add(i + $off).cast()));
+                        let v = _mm256_add_epi16(v, _mm256_loadu_si256(ap.add(i + $off).cast()));
+                        _mm256_storeu_si256(dst_ptr.add(i + $off).cast(), v);
+                    }};
+                }
+                step11!(0);
+                step11!(16);
+                step11!(32);
+                step11!(48);
+                step11!(64);
+                step11!(80);
+                step11!(96);
+                step11!(112);
+                i += 128;
+            }
+        } else if subs.len() == 2 && adds.len() == 1 {
+            let sp0 = subs[0];
+            let sp1 = subs[1];
+            let ap = adds[0];
+            while i + 128 <= n {
+                macro_rules! step21 {
+                    ($off:expr) => {{
+                        let v = _mm256_loadu_si256(src_ptr.add(i + $off).cast());
+                        let v = _mm256_sub_epi16(v, _mm256_loadu_si256(sp0.add(i + $off).cast()));
+                        let v = _mm256_sub_epi16(v, _mm256_loadu_si256(sp1.add(i + $off).cast()));
+                        let v = _mm256_add_epi16(v, _mm256_loadu_si256(ap.add(i + $off).cast()));
+                        _mm256_storeu_si256(dst_ptr.add(i + $off).cast(), v);
+                    }};
+                }
+                step21!(0);
+                step21!(16);
+                step21!(32);
+                step21!(48);
+                step21!(64);
+                step21!(80);
+                step21!(96);
+                step21!(112);
+                i += 128;
+            }
+        }
         while i + 128 <= n {
             let mut a0 = _mm256_loadu_si256(src_ptr.add(i).cast());
             let mut a1 = _mm256_loadu_si256(src_ptr.add(i + 16).cast());
@@ -3361,6 +3425,23 @@ unsafe fn dot_u8_i8_32_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+const NNZ_TABLE: [[u16; 8]; 256] = {
+    let mut tbl = [[0u16; 8]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut m = mask;
+        let mut k = 0usize;
+        while m != 0 {
+            tbl[mask][k] = m.trailing_zeros() as u16;
+            k += 1;
+            m &= m - 1;
+        }
+        mask += 1;
+    }
+    tbl
+};
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn eval_deep_v5_avx2(
     stm: &[i16],
@@ -3369,25 +3450,37 @@ unsafe fn eval_deep_v5_avx2(
     bucket: usize,
 ) -> i32 {
     use std::arch::x86_64::{
-        _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
-        _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16,
-        _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
-        _mm256_slli_epi16, _mm256_storeu_si256,
+        _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_max_epi32,
+        _mm_min_epi32, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32,
+        _mm_setzero_si128, _mm_srai_epi32, _mm_storeu_si128, _mm256_add_epi32,
+        _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmpeq_epi32,
+        _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps,
+        _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16,
+        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_storeu_si256,
     };
 
     let l1 = stm.len();
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
+    debug_assert!(l1 <= L1_MAX);
     let half = l1 / 2;
     let mut ft_out = AlignedActV5::uninit();
     let ft_ptr = ft_out.as_mut_ptr();
+    let mut nnz_buf = [0u16; L1_MAX / 4 + 16];
+    let nnz_ptr = nnz_buf.as_mut_ptr();
+    let mut nnz_cnt = 0usize;
     let mut acc0 = [0i32; L2_SIZE_V5];
 
-    // SAFETY: CPU feature detection verified AVX2, `l1 % 64 == 0` (`half % 32 == 0`), and all bytes `0..l1` are written before read.
+    // SAFETY: CPU feature detection verified AVX2, `l1 % 64 == 0` (`l1 <= L1_MAX`),
+    // `nnz_buf` has 16 extra tail lanes for unaligned 128-bit stores, and all bytes `0..l1` are written before read.
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa_vec = _mm256_set1_epi16(QA as i16);
         let ones16 = _mm256_set1_epi16(1);
+        let step8 = _mm_set1_epi16(8);
+        let mut s_base = _mm_set1_epi16(0);
+        let mut n_base = _mm_set1_epi16((half >> 2) as i16);
 
         let stm_lo = stm.as_ptr();
         let stm_hi = stm.as_ptr().add(half);
@@ -3408,6 +3501,16 @@ unsafe fn eval_deep_v5_avx2(
             let s_packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0_p, s1_p));
             _mm256_storeu_si256(out_stm.add(i).cast(), s_packed);
 
+            let s_mask =
+                ((!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(s_packed, zero))))
+                    & 0xFF) as usize;
+            let s_idx = _mm_add_epi16(
+                _mm_loadu_si128(NNZ_TABLE.as_ptr().add(s_mask).cast()),
+                s_base,
+            );
+            _mm_storeu_si128(nnz_ptr.add(nnz_cnt).cast(), s_idx);
+            nnz_cnt += s_mask.count_ones() as usize;
+
             let n0_a = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_lo.add(i).cast()), zero), qa_vec);
             let n0_b = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(ntm_hi.add(i).cast()), zero), qa_vec);
             let n0_p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(n0_a), n0_b);
@@ -3418,25 +3521,55 @@ unsafe fn eval_deep_v5_avx2(
             let n_packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(n0_p, n1_p));
             _mm256_storeu_si256(out_ntm.add(i).cast(), n_packed);
 
+            let n_mask =
+                ((!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(n_packed, zero))))
+                    & 0xFF) as usize;
+            let n_idx = _mm_add_epi16(
+                _mm_loadu_si128(NNZ_TABLE.as_ptr().add(n_mask).cast()),
+                n_base,
+            );
+            _mm_storeu_si128(nnz_ptr.add(nnz_cnt).cast(), n_idx);
+            nnz_cnt += n_mask.count_ones() as usize;
+
+            s_base = _mm_add_epi16(s_base, step8);
+            n_base = _mm_add_epi16(n_base, step8);
             i += 32;
         }
 
         let mut acc0_lo = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().cast());
         let mut acc0_hi = _mm256_loadu_si256(head.fc0_biases[bucket].as_ptr().add(8).cast());
-        let fc0_b = head.fc0_bucket(bucket, l1);
+        let mut acc1_lo = zero;
+        let mut acc1_hi = zero;
+        let fc0_ptr = head.fc0_bucket(bucket, l1).as_ptr();
         let chunk_ptr = ft_ptr.cast::<u32>();
-        let n_chunks = l1 / 4;
-        for c in 0..n_chunks {
-            let chunk = chunk_ptr.add(c).read();
-            if chunk == 0 {
-                continue;
-            }
-            let u_vec = _mm256_set1_epi32(chunk as i32);
-            let w_ptr = fc0_b.as_ptr().add(c * 64);
-            let p0 = _mm256_maddubs_epi16(u_vec, _mm256_loadu_si256(w_ptr.cast()));
-            let p1 = _mm256_maddubs_epi16(u_vec, _mm256_loadu_si256(w_ptr.add(32).cast()));
-            acc0_lo = _mm256_add_epi32(acc0_lo, _mm256_madd_epi16(p0, ones16));
-            acc0_hi = _mm256_add_epi32(acc0_hi, _mm256_madd_epi16(p1, ones16));
+        let mut k = 0usize;
+        while k + 1 < nnz_cnt {
+            let c0 = *nnz_ptr.add(k) as usize;
+            let c1 = *nnz_ptr.add(k + 1) as usize;
+            let u0 = _mm256_set1_epi32(chunk_ptr.add(c0).read() as i32);
+            let u1 = _mm256_set1_epi32(chunk_ptr.add(c1).read() as i32);
+            let w0 = fc0_ptr.add(c0 * 64);
+            let w1 = fc0_ptr.add(c1 * 64);
+            let p0_lo = _mm256_maddubs_epi16(u0, _mm256_loadu_si256(w0.cast()));
+            let p0_hi = _mm256_maddubs_epi16(u0, _mm256_loadu_si256(w0.add(32).cast()));
+            let p1_lo = _mm256_maddubs_epi16(u1, _mm256_loadu_si256(w1.cast()));
+            let p1_hi = _mm256_maddubs_epi16(u1, _mm256_loadu_si256(w1.add(32).cast()));
+            acc0_lo = _mm256_add_epi32(acc0_lo, _mm256_madd_epi16(p0_lo, ones16));
+            acc0_hi = _mm256_add_epi32(acc0_hi, _mm256_madd_epi16(p0_hi, ones16));
+            acc1_lo = _mm256_add_epi32(acc1_lo, _mm256_madd_epi16(p1_lo, ones16));
+            acc1_hi = _mm256_add_epi32(acc1_hi, _mm256_madd_epi16(p1_hi, ones16));
+            k += 2;
+        }
+        acc0_lo = _mm256_add_epi32(acc0_lo, acc1_lo);
+        acc0_hi = _mm256_add_epi32(acc0_hi, acc1_hi);
+        if k < nnz_cnt {
+            let c0 = *nnz_ptr.add(k) as usize;
+            let u0 = _mm256_set1_epi32(chunk_ptr.add(c0).read() as i32);
+            let w0 = fc0_ptr.add(c0 * 64);
+            let p0_lo = _mm256_maddubs_epi16(u0, _mm256_loadu_si256(w0.cast()));
+            let p0_hi = _mm256_maddubs_epi16(u0, _mm256_loadu_si256(w0.add(32).cast()));
+            acc0_lo = _mm256_add_epi32(acc0_lo, _mm256_madd_epi16(p0_lo, ones16));
+            acc0_hi = _mm256_add_epi32(acc0_hi, _mm256_madd_epi16(p0_hi, ones16));
         }
         _mm256_storeu_si256(acc0.as_mut_ptr().cast(), acc0_lo);
         _mm256_storeu_si256(acc0.as_mut_ptr().add(8).cast(), acc0_hi);
@@ -3448,11 +3581,50 @@ unsafe fn eval_deep_v5_avx2(
             h1[j] = t as u8;
             h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
         }
+        let vh1 = _mm256_loadu_si256(h1.as_ptr().cast());
+        let zero128 = _mm_setzero_si128();
+        let round32 = _mm_set1_epi32(32);
+        let max_act = _mm_set1_epi32(Q_ACT_V5);
+        let fc1_w = &head.fc1_weights[bucket];
+        let fc1_b = head.fc1_biases[bucket].as_ptr();
         let mut h2 = [0u8; L3_SIZE_V5];
-        for m in 0..L3_SIZE_V5 {
-            let acc1 =
-                head.fc1_biases[bucket][m] + dot_u8_i8_32_avx2(&h1, &head.fc1_weights[bucket][m], ones16);
-            h2[m] = ((acc1 + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+        let mut m = 0usize;
+        while m < L3_SIZE_V5 {
+            let s0 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(vh1, _mm256_loadu_si256(fc1_w[m].as_ptr().cast())),
+                ones16,
+            );
+            let s1 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(vh1, _mm256_loadu_si256(fc1_w[m + 1].as_ptr().cast())),
+                ones16,
+            );
+            let s2 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(vh1, _mm256_loadu_si256(fc1_w[m + 2].as_ptr().cast())),
+                ones16,
+            );
+            let s3 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(vh1, _mm256_loadu_si256(fc1_w[m + 3].as_ptr().cast())),
+                ones16,
+            );
+            let h01 = _mm256_hadd_epi32(s0, s1);
+            let h23 = _mm256_hadd_epi32(s2, s3);
+            let h0123 = _mm256_hadd_epi32(h01, h23);
+            let dot4 = _mm_add_epi32(
+                _mm256_castsi256_si128(h0123),
+                _mm256_extracti128_si256::<1>(h0123),
+            );
+            let acc4 = _mm_add_epi32(dot4, _mm_loadu_si128(fc1_b.add(m).cast()));
+            let shifted4 = _mm_srai_epi32::<6>(_mm_add_epi32(acc4, round32));
+            let clamped4 = _mm_min_epi32(_mm_max_epi32(shifted4, zero128), max_act);
+            let packed4 = _mm_cvtsi128_si32(_mm_packus_epi16(
+                _mm_packs_epi32(clamped4, zero128),
+                zero128,
+            ));
+            h2.as_mut_ptr()
+                .add(m)
+                .cast::<u32>()
+                .write_unaligned(packed4 as u32);
+            m += 4;
         }
         let fc2 = head.fc2_biases[bucket] + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16);
         scale_deep_v5_i64((fc2 as i64) + (skip as i64))
@@ -4817,6 +4989,168 @@ mod v3_tests {
             }
             assert_eq!(got, expected, "AVX2 delta parity mismatch at n={n}");
         }
+    }
+
+    #[test]
+    fn oracle_eval_deep_v5_avx2_and_threat_diff_parity() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 1. Exact AVX2 vs scalar deep head parity across sparse, dense, zero, saturated, and odd-NNZ inputs.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for &l1 in &[256usize, 512, 2048] {
+                let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5];
+                for w in &mut fc0_weights {
+                    *w = ((next_u64() % 129) as i32 - 64) as i8;
+                }
+                let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+                let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+                let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+                let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+                let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+                for b in 0..OUTPUT_BUCKETS {
+                    for j in 0..L2_SIZE_V5 {
+                        fc0_biases[b][j] = ((next_u64() % 4096) as i32) - 2048;
+                    }
+                    for m in 0..L3_SIZE_V5 {
+                        fc1_biases[b][m] = ((next_u64() % 2048) as i32) - 1024;
+                        fc2_weights[b][m] = ((next_u64() % 129) as i32 - 64) as i8;
+                        for k in 0..32 {
+                            fc1_weights[b][m][k] = ((next_u64() % 129) as i32 - 64) as i8;
+                        }
+                    }
+                    fc2_biases[b] = ((next_u64() % 2048) as i32) - 1024;
+                }
+                let head = DeepHeadV5 {
+                    fc0_weights: fc0_weights.into_boxed_slice(),
+                    fc0_biases,
+                    fc1_weights,
+                    fc1_biases,
+                    fc2_weights,
+                    fc2_biases,
+                };
+
+                for case in 0..24usize {
+                    let mut stm = vec![0i16; l1];
+                    let mut ntm = vec![0i16; l1];
+                    match case {
+                        0 => {} // all zero (nnz_cnt == 0)
+                        1 => {
+                            stm.fill(QA as i16);
+                            ntm.fill(QA as i16);
+                        }
+                        2 => {
+                            // Exactly 1 non-zero chunk (odd nnz_cnt tail)
+                            stm[0] = 180;
+                            stm[l1 / 2] = 180;
+                        }
+                        _ => {
+                            let thresh = if case % 2 == 0 { 20 } else { 75 };
+                            for i in 0..l1 {
+                                stm[i] = if (next_u64() % 100) < thresh {
+                                    ((next_u64() % 400) as i32 - 80) as i16
+                                } else {
+                                    -50
+                                };
+                                ntm[i] = if (next_u64() % 100) < thresh {
+                                    ((next_u64() % 400) as i32 - 80) as i16
+                                } else {
+                                    -50
+                                };
+                            }
+                        }
+                    }
+                    let bucket = case % OUTPUT_BUCKETS;
+                    let expected = eval_deep_v5_scalar(&stm, &ntm, &head, bucket);
+                    // SAFETY: AVX2 support was verified above and `l1 % 64 == 0`.
+                    let got = unsafe { eval_deep_v5_avx2(&stm, &ntm, &head, bucket) };
+                    assert_eq!(got, expected, "eval_deep_v5_avx2 mismatch l1={l1} case={case}");
+                }
+            }
+        }
+
+        // 2. Exact incremental threat_v5 direct-mailbox diff parity vs full Accumulator::refresh.
+        let l1 = 64usize;
+        let num_feat = NUM_FEATURES_V5;
+        let mut ft_weights = vec![0i16; num_feat * l1];
+        for (idx, v) in ft_weights.iter_mut().enumerate() {
+            *v = (((idx.wrapping_mul(2654435761) >> 16) % 65) as i32 - 32) as i16;
+        }
+        let ft_biases = vec![7i16; l1].into_boxed_slice();
+        let weights = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS_V5,
+            pairwise: true,
+            threat_v5: true,
+            ft_weights: ft_weights.into_boxed_slice(),
+            ft_biases,
+            out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
+            out_biases: [0i32; OUTPUT_BUCKETS],
+            deep_head: None,
+        };
+
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "4k3/2P5/8/3pP3/8/8/8/4K3 w - d6 0 1",
+            "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
+        ];
+        let mut finny = FinnyTable::new();
+        let mut list = finn_core::MoveList::new();
+        let mut checked_moves = 0usize;
+        for fen in fens {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let mut acc_inc = Accumulator::default();
+            acc_inc.refresh_cached(&pos, &weights, &mut finny);
+            for _ in 0..12 {
+                pos.generate_legal_moves(&mut list);
+                if list.is_empty() {
+                    break;
+                }
+                for &mv in list.as_slice() {
+                    let mut next = pos;
+                    next.make_move(mv);
+                    let mut child_inc = Accumulator::default();
+                    child_inc.update_from_cached(&acc_inc, &pos, mv, &next, &weights, &mut finny);
+                    let mut child_ref = Accumulator::default();
+                    child_ref.refresh(&next, &weights);
+                    assert_eq!(
+                        &child_inc.sides[0][..l1],
+                        &child_ref.sides[0][..l1],
+                        "white threat_v5 incremental mismatch on {} mv={}",
+                        pos.to_fen(),
+                        mv.to_uci()
+                    );
+                    assert_eq!(
+                        &child_inc.sides[1][..l1],
+                        &child_ref.sides[1][..l1],
+                        "black threat_v5 incremental mismatch on {} mv={}",
+                        pos.to_fen(),
+                        mv.to_uci()
+                    );
+                    checked_moves += 1;
+                }
+                let mv = list.as_slice()[(next_u64() as usize) % list.len()];
+                let prev = pos;
+                pos.make_move(mv);
+                let mut next_acc = Accumulator::default();
+                next_acc.update_from_cached(&acc_inc, &prev, mv, &pos, &weights, &mut finny);
+                acc_inc = next_acc;
+
+                let mut finny_ref = Accumulator::default();
+                finny_ref.refresh_cached(&pos, &weights, &mut finny);
+                let mut exact_ref = Accumulator::default();
+                exact_ref.refresh(&pos, &weights);
+                assert_eq!(&finny_ref.sides[0][..l1], &exact_ref.sides[0][..l1]);
+                assert_eq!(&finny_ref.sides[1][..l1], &exact_ref.sides[1][..l1]);
+            }
+        }
+        assert!(checked_moves >= 400, "expected >=400 moves checked, got {checked_moves}");
     }
 }
 

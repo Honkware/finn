@@ -773,4 +773,48 @@ fn see_ge_matches_static_exchange_eval_exhaustively() {
     assert!(checked > 4_000, "expected >4000 moves checked, got {checked}");
 }
 
+#[test]
+fn oracle_fifty_move_checkmate_precedence() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let stop = AtomicBool::new(false);
+
+    // Halfmove clock 99: 1. Ra8# delivers checkmate on halfmove 100 (non-pawn, non-capture).
+    // Checkmate must take precedence over the 50-move draw rule across every search entrypoint.
+    let mate_pos = Position::from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 99 90").unwrap();
+    let mate_mv = Move::from_uci(&mate_pos, "a1a8").unwrap();
+    let mut after_mate = mate_pos;
+    after_mate.make_move(mate_mv);
+    assert!(after_mate.is_fifty_move_draw());
+    assert!(after_mate.in_check());
+    let mut evasions = MoveList::new();
+    after_mate.generate_legal_moves(&mut evasions);
+    assert!(evasions.is_empty(), "a1a8 must be checkmate");
+
+    let mut searcher = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(4)));
+    let id_probe = searcher.iterative_deepen_root(&mate_pos, &[], 1, 4, &stop, &[], |_| {});
+    assert_eq!(id_probe.best_move, mate_mv, "ID root must pick mate-on-50 a1a8: {id_probe:?}");
+    assert!(id_probe.is_mate && id_probe.score_cp > 20_000, "ID root must score mate, not draw: {id_probe:?}");
+
+    let mut searcher2 = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(4)));
+    let pt_probe = searcher2.probe_tactical(&mate_pos, 4, 50_000, &stop);
+    assert_eq!(pt_probe.best_move, mate_mv, "probe_tactical must pick a1a8: {pt_probe:?}");
+    assert!(pt_probe.is_mate && pt_probe.score_cp > 20_000, "probe_tactical must score mate: {pt_probe:?}");
+
+    let mut searcher3 = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(4)));
+    let qs = searcher3.quiescence_filter(&mate_pos, 5_000);
+    assert!(qs.qs_cp > 20_000, "qsearch must score checkmate-on-50 above draw: {qs:?}");
+
+    let mut searcher4 = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(4)));
+    let verified = searcher4.verify_root_candidates(&mate_pos, &[mate_mv], 2, 10_000, &stop);
+    assert_eq!(verified.len(), 1);
+    assert!(verified[0].1.is_mate && verified[0].1.score_cp > 20_000);
+
+    // Non-mating check on halfmove 100 (Black king has escape square f8) must score as 0 draw.
+    let draw_pos = Position::from_fen("6k1/6pp/8/8/8/8/8/R5K1 w - - 99 90").unwrap();
+    let mut searcher5 = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(4)));
+    let draw_probe = searcher5.iterative_deepen_root(&draw_pos, &[], 1, 4, &stop, &[], |_| {});
+    assert_eq!(draw_probe.score_cp, 0, "non-mate halfmove 100 must score as 0 draw: {draw_probe:?}");
+}
+
+
 

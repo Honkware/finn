@@ -1177,7 +1177,18 @@ impl HybridEngine {
                 .iter()
                 .filter(|p| p.hash == ab_next_pos.hash)
                 .count();
-            let ab_immediate_draw = ab_reps >= 2 || ab_next_pos.is_fifty_move_draw();
+            let ab_fifty_draw = if ab_next_pos.is_fifty_move_draw() {
+                if ab_next_pos.in_check() {
+                    let mut evasions = MoveList::new();
+                    ab_next_pos.generate_legal_moves(&mut evasions);
+                    !evasions.is_empty()
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            let ab_immediate_draw = ab_reps >= 2 || ab_fifty_draw;
             let ab_edge = arena
                 .edges(root_node)
                 .iter()
@@ -2019,7 +2030,18 @@ impl HybridEngine {
                 for (i, cand) in contested.iter().enumerate() {
                     let mut child_pos = *root_pos;
                     child_pos.make_move(cand.best_move);
-                    if child_pos.is_fifty_move_draw() || child_pos.is_insufficient_material() {
+                    let is_fifty_draw = if child_pos.is_fifty_move_draw() {
+                        if child_pos.in_check() {
+                            let mut evasions = MoveList::new();
+                            child_pos.generate_legal_moves(&mut evasions);
+                            !evasions.is_empty()
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if is_fifty_draw || child_pos.is_insufficient_material() {
                         eval_valid[i] = false;
                     }
                     child_hist.clear();
