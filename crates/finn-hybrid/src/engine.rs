@@ -1261,7 +1261,7 @@ impl HybridEngine {
 
                 if endgame_handoff || tactical_rescue_handoff {
                     best_move = final_ab.best_move;
-                    let tt_pv = self.extract_tt_pv(root_pos, best_move, 24);
+                    let tt_pv = extract_tt_pv(&self.tt, root_pos, &rev_history_hashes, best_move, 24);
                     final_info.pv = if tt_pv.is_empty() {
                         vec![best_move]
                     } else {
@@ -1556,7 +1556,7 @@ impl HybridEngine {
         let build_info =
             |st: ThreadBest, nodes: u64, t1: u64, t2: u64, ch: u64| -> SearchInfo {
                 let elapsed_ms = start.elapsed().as_millis() as u64;
-                let pv = self.extract_tt_pv(root_pos, st.best_move, 24);
+                let pv = extract_tt_pv(&self.tt, root_pos, &rev_hashes, st.best_move, 24);
                 let q = TacticalSearcher::cp_to_wdl_q(st.score_cp);
                 let (mate_moves, wdl_permille) = if st.is_mate {
                     let is_win = st.score_cp > 0;
@@ -2123,35 +2123,6 @@ impl HybridEngine {
             ponder_move,
             info: final_info,
         }
-    }
-
-    fn extract_tt_pv(&self, root_pos: &Position, first_move: Move, max_len: usize) -> Vec<Move> {
-        let mut pv = Vec::with_capacity(max_len);
-        if first_move == Move::NONE || !root_pos.is_legal_move(first_move) {
-            return pv;
-        }
-        let mut pos = *root_pos;
-        let mut seen = Vec::with_capacity(max_len);
-        seen.push(pos.hash);
-        pos.make_move(first_move);
-        pv.push(first_move);
-
-        while pv.len() < max_len {
-            if seen.contains(&pos.hash) {
-                break;
-            }
-            seen.push(pos.hash);
-            let Some(entry) = self.tt.probe(pos.hash) else {
-                break;
-            };
-            let mv = entry.best_move;
-            if mv == Move::NONE || !pos.is_legal_move(mv) {
-                break;
-            }
-            pos.make_move(mv);
-            pv.push(mv);
-        }
-        pv
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4067,4 +4038,118 @@ fn compute_nominal_depth(nodes: u64, pv_len: usize, seldepth: u32) -> u32 {
     }
     let log_d = 64 - nodes.leading_zeros();
     log_d.min(seldepth.max(1)).max(pv_len as u32)
+}
+
+fn extract_tt_pv(
+    tt: &TranspositionTable,
+    root_pos: &Position,
+    rev_hashes: &[u64],
+    first_move: Move,
+    max_len: usize,
+) -> Vec<Move> {
+    let mut pv = Vec::with_capacity(max_len);
+    if first_move == Move::NONE || !root_pos.is_legal_move(first_move) {
+        return pv;
+    }
+    let mut pos = *root_pos;
+    let mut seen = Vec::with_capacity(max_len);
+    let mut irreversible_in_pv = false;
+    seen.push(pos.hash);
+    pos.make_move(first_move);
+    pv.push(first_move);
+    if pos.halfmove == 0 {
+        irreversible_in_pv = true;
+        seen.clear();
+    }
+
+    while pv.len() < max_len {
+        if pos.is_fifty_move_draw() || pos.is_insufficient_material() {
+            break;
+        }
+        let prior_hits = if irreversible_in_pv {
+            0
+        } else {
+            rev_hashes.iter().filter(|&&h| h == pos.hash).count()
+        };
+        let pv_hits = seen.iter().filter(|&&h| h == pos.hash).count();
+        if prior_hits + pv_hits + 1 >= 3 {
+            break;
+        }
+        seen.push(pos.hash);
+        let Some(entry) = tt.probe(pos.hash) else {
+            break;
+        };
+        let mv = entry.best_move;
+        if mv == Move::NONE || !pos.is_legal_move(mv) {
+            break;
+        }
+        pos.make_move(mv);
+        pv.push(mv);
+        if pos.halfmove == 0 {
+            irreversible_in_pv = true;
+            seen.clear();
+        }
+    }
+    pv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_uci_move(pos: &Position, uci: &str) -> Move {
+        let mut list = finn_core::MoveList::new();
+        pos.generate_legal_moves(&mut list);
+        list.as_slice()
+            .iter()
+            .copied()
+            .find(|m| m.to_uci() == uci)
+            .expect("legal uci move")
+    }
+
+    #[test]
+    fn oracle_extract_tt_pv_stops_on_cross_root_threefold_and_fifty_move() {
+        let tt = TranspositionTable::new(1);
+        let start = Position::from_fen("4k3/8/8/8/8/8/R7/4K3 w - - 0 1").expect("fen");
+        let m_a2b2 = find_uci_move(&start, "a2b2");
+        let mut p1 = start;
+        p1.make_move(m_a2b2);
+        let m_e8f8 = find_uci_move(&p1, "e8f8");
+        let mut p2 = p1;
+        p2.make_move(m_e8f8);
+        let m_b2a2 = find_uci_move(&p2, "b2a2");
+        let mut p3 = p2;
+        p3.make_move(m_b2a2);
+        let m_f8e8 = find_uci_move(&p3, "f8e8");
+
+        // Store a 4-ply cycle in TT: start -> p1 -> p2 -> p3 -> start.
+        tt.store(start.hash, m_a2b2, 0, 10, ProbeBound::Exact, 0, true);
+        tt.store(p1.hash, m_e8f8, 0, 10, ProbeBound::Exact, 0, true);
+        tt.store(p2.hash, m_b2a2, 0, 10, ProbeBound::Exact, 0, true);
+        tt.store(p3.hash, m_f8e8, 0, 10, ProbeBound::Exact, 0, true);
+
+        // Build a real 8-ply reversible trajectory reaching `start` twice before `p7`.
+        let mut p4 = p3;
+        p4.make_move(m_f8e8);
+        let mut p5 = p4;
+        p5.make_move(m_a2b2);
+        let mut p6 = p5;
+        p6.make_move(m_e8f8);
+        let mut p7 = p6;
+        p7.make_move(m_b2a2);
+        let hist = vec![start, p1, p2, p3, p4, p5, p6, p7];
+        let rev = reversible_history_hashes(&hist);
+        let pv = extract_tt_pv(&tt, &p7, &rev, m_f8e8, 16);
+        assert_eq!(pv, vec![m_f8e8], "PV must stop immediately on 3-fold repetition");
+
+        // 50-move draw reached on first move: PV must stop after that move.
+        let p99 = Position::from_fen("4k3/8/8/8/8/8/R7/4K3 w - - 99 50").expect("fen99");
+        let mv_draw = find_uci_move(&p99, "a2b2");
+        let mut p100 = p99;
+        p100.make_move(mv_draw);
+        let reply = find_uci_move(&p100, "e8f8");
+        tt.store(p100.hash, reply, 0, 10, ProbeBound::Exact, 0, true);
+        let pv50 = extract_tt_pv(&tt, &p99, &[], mv_draw, 16);
+        assert_eq!(pv50, vec![mv_draw], "PV must stop immediately at halfmove 100");
+    }
 }
