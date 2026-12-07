@@ -242,6 +242,12 @@ impl TranspositionTable {
                             > old_depth as i32 + 2 * i32::from(old_was_pv))
                 };
                 if !replace {
+                    let old_mv = Move((old_data & 0xFFFF) as u16);
+                    if old_mv == Move::NONE && best_move != Move::NONE {
+                        let patched = (old_data & !0xFFFFu64) | (best_move.0 as u64);
+                        slot.data.store(patched, Ordering::Relaxed);
+                        slot.key_xor.store(hash ^ patched, Ordering::Relaxed);
+                    }
                     return;
                 }
                 target_idx = i;
@@ -309,3 +315,27 @@ pub fn score_from_tt(score: i16, ply: usize) -> i32 {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tt_preserves_best_move_on_non_replace() {
+        let tt = TranspositionTable::new(1);
+        let h = 0x1234_5678_9ABC_DEF0u64;
+        tt.store(h, Move::NONE, 120, 12, ProbeBound::Upper, 45, true);
+        // Shallower entry fails replace gate, but must still backfill the missing move.
+        tt.store(h, Move(777), 90, 2, ProbeBound::Lower, 45, false);
+        let entry = tt.probe(h).expect("entry present");
+        assert_eq!(entry.depth, 12);
+        assert_eq!(entry.score, 120);
+        assert_eq!(entry.bound, ProbeBound::Upper);
+        assert_eq!(entry.best_move, Move(777));
+        // Existing non-empty move must not be overwritten on a subsequent non-replace store.
+        tt.store(h, Move(888), 80, 2, ProbeBound::Lower, 45, false);
+        let entry2 = tt.probe(h).expect("entry present");
+        assert_eq!(entry2.best_move, Move(777));
+    }
+}
+

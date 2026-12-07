@@ -2590,7 +2590,7 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
     (sum + bias) * (EVAL_SCALE as f32)
 }
 
-const DELTA_BATCH_CAP: usize = 16;
+const DELTA_BATCH_CAP: usize = 32;
 
 #[inline]
 fn add_l1_scalar(dst: &mut [i16], src: &[i16]) {
@@ -2641,6 +2641,45 @@ unsafe fn apply_deltas_avx2(
     let mut i = 0usize;
     // SAFETY: `n` is a multiple of 16 and every source/destination pointer spans at least `n` elements.
     unsafe {
+        while i + 128 <= n {
+            let mut a0 = _mm256_loadu_si256(src_ptr.add(i).cast());
+            let mut a1 = _mm256_loadu_si256(src_ptr.add(i + 16).cast());
+            let mut a2 = _mm256_loadu_si256(src_ptr.add(i + 32).cast());
+            let mut a3 = _mm256_loadu_si256(src_ptr.add(i + 48).cast());
+            let mut a4 = _mm256_loadu_si256(src_ptr.add(i + 64).cast());
+            let mut a5 = _mm256_loadu_si256(src_ptr.add(i + 80).cast());
+            let mut a6 = _mm256_loadu_si256(src_ptr.add(i + 96).cast());
+            let mut a7 = _mm256_loadu_si256(src_ptr.add(i + 112).cast());
+            for &sp in subs {
+                a0 = _mm256_sub_epi16(a0, _mm256_loadu_si256(sp.add(i).cast()));
+                a1 = _mm256_sub_epi16(a1, _mm256_loadu_si256(sp.add(i + 16).cast()));
+                a2 = _mm256_sub_epi16(a2, _mm256_loadu_si256(sp.add(i + 32).cast()));
+                a3 = _mm256_sub_epi16(a3, _mm256_loadu_si256(sp.add(i + 48).cast()));
+                a4 = _mm256_sub_epi16(a4, _mm256_loadu_si256(sp.add(i + 64).cast()));
+                a5 = _mm256_sub_epi16(a5, _mm256_loadu_si256(sp.add(i + 80).cast()));
+                a6 = _mm256_sub_epi16(a6, _mm256_loadu_si256(sp.add(i + 96).cast()));
+                a7 = _mm256_sub_epi16(a7, _mm256_loadu_si256(sp.add(i + 112).cast()));
+            }
+            for &ap in adds {
+                a0 = _mm256_add_epi16(a0, _mm256_loadu_si256(ap.add(i).cast()));
+                a1 = _mm256_add_epi16(a1, _mm256_loadu_si256(ap.add(i + 16).cast()));
+                a2 = _mm256_add_epi16(a2, _mm256_loadu_si256(ap.add(i + 32).cast()));
+                a3 = _mm256_add_epi16(a3, _mm256_loadu_si256(ap.add(i + 48).cast()));
+                a4 = _mm256_add_epi16(a4, _mm256_loadu_si256(ap.add(i + 64).cast()));
+                a5 = _mm256_add_epi16(a5, _mm256_loadu_si256(ap.add(i + 80).cast()));
+                a6 = _mm256_add_epi16(a6, _mm256_loadu_si256(ap.add(i + 96).cast()));
+                a7 = _mm256_add_epi16(a7, _mm256_loadu_si256(ap.add(i + 112).cast()));
+            }
+            _mm256_storeu_si256(dst_ptr.add(i).cast(), a0);
+            _mm256_storeu_si256(dst_ptr.add(i + 16).cast(), a1);
+            _mm256_storeu_si256(dst_ptr.add(i + 32).cast(), a2);
+            _mm256_storeu_si256(dst_ptr.add(i + 48).cast(), a3);
+            _mm256_storeu_si256(dst_ptr.add(i + 64).cast(), a4);
+            _mm256_storeu_si256(dst_ptr.add(i + 80).cast(), a5);
+            _mm256_storeu_si256(dst_ptr.add(i + 96).cast(), a6);
+            _mm256_storeu_si256(dst_ptr.add(i + 112).cast(), a7);
+            i += 128;
+        }
         while i + 32 <= n {
             let mut a0 = _mm256_loadu_si256(src_ptr.add(i).cast());
             let mut a1 = _mm256_loadu_si256(src_ptr.add(i + 16).cast());
@@ -4740,5 +4779,45 @@ mod v3_tests {
             "rook on open file should outscore rook behind pawns"
         );
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn oracle_apply_deltas_avx2_parity() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // Cover widths divisible by 128 plus 16/32-element tails and full DELTA_BATCH_CAP batches.
+        for &n in &[16usize, 48, 128, 144, 256, 512, 2048] {
+            let src: Vec<i16> = (0..n).map(|i| ((i * 73 + 17) % 1024) as i16 - 512).collect();
+            let sub_rows: Vec<Vec<i16>> = (0..DELTA_BATCH_CAP)
+                .map(|r| (0..n).map(|i| (((i + r * 19) * 31) % 256) as i16 - 128).collect())
+                .collect();
+            let add_rows: Vec<Vec<i16>> = (0..DELTA_BATCH_CAP)
+                .map(|r| (0..n).map(|i| (((i + r * 29) * 37) % 256) as i16 - 128).collect())
+                .collect();
+
+            let mut expected = src.clone();
+            for row in &sub_rows {
+                for (d, &v) in expected.iter_mut().zip(row) {
+                    *d = d.wrapping_sub(v);
+                }
+            }
+            for row in &add_rows {
+                for (d, &v) in expected.iter_mut().zip(row) {
+                    *d = d.wrapping_add(v);
+                }
+            }
+
+            let mut got = vec![0i16; n];
+            let sub_ptrs: Vec<*const i16> = sub_rows.iter().map(|r| r.as_ptr()).collect();
+            let add_ptrs: Vec<*const i16> = add_rows.iter().map(|r| r.as_ptr()).collect();
+            // SAFETY: all slices have length `n` (multiple of 16) and AVX2 was detected above.
+            unsafe {
+                apply_deltas_avx2(got.as_mut_ptr(), src.as_ptr(), &sub_ptrs, &add_ptrs, n);
+            }
+            assert_eq!(got, expected, "AVX2 delta parity mismatch at n={n}");
+        }
+    }
 }
+
 
