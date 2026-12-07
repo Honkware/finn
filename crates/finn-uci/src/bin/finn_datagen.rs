@@ -89,6 +89,15 @@ struct Config {
     random_plies: usize,
     dfrc_pct: u32,
     max_open_cp: i32,
+    asym_open_pct: u32,
+    asym_max_cp: i32,
+    root_softmax_plies: usize,
+    root_temp_cp: f32,
+    td_lambda: f32,
+    td_blunder_cp: i32,
+    td_scale_cp: f32,
+    oracle_blend: f32,
+    oracle_max_sigma: f32,
     hash_kb_per_thread: usize,
     shard_size: usize,
     seed: u64,
@@ -120,6 +129,15 @@ impl Default for Config {
             random_plies: 8,
             dfrc_pct: 40,
             max_open_cp: 240,
+            asym_open_pct: 0,
+            asym_max_cp: 450,
+            root_softmax_plies: 0,
+            root_temp_cp: 45.0,
+            td_lambda: 0.0,
+            td_blunder_cp: 150,
+            td_scale_cp: 320.0,
+            oracle_blend: 0.0,
+            oracle_max_sigma: 0.22,
             hash_kb_per_thread: 256,
             shard_size: 524_288,
             seed: 20_261_206,
@@ -157,6 +175,7 @@ struct PendingSample {
     stm: u8,
     flags: u8,
     bucket: u8,
+    was_deep: bool,
     score_cp: i16,
     weight_q: u16,
     w_off: u32,
@@ -609,6 +628,71 @@ fn parse_args() -> Result<Config, String> {
                 cfg.max_open_cp = next(i)?.parse::<i32>().map_err(|e| e.to_string())?.max(50);
                 i += 2;
             }
+            "--asym-open-pct" => {
+                cfg.asym_open_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
+                i += 2;
+            }
+            "--asym-max-cp" => {
+                cfg.asym_max_cp = next(i)?
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(50, 2_000);
+                i += 2;
+            }
+            "--root-softmax-plies" => {
+                cfg.root_softmax_plies = next(i)?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?
+                    .min(64);
+                i += 2;
+            }
+            "--root-temp-cp" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --root-temp-cp".to_string());
+                }
+                cfg.root_temp_cp = v.clamp(0.0, 500.0);
+                i += 2;
+            }
+            "--td-lambda" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --td-lambda".to_string());
+                }
+                cfg.td_lambda = v.clamp(0.0, 1.0);
+                i += 2;
+            }
+            "--td-blunder-cp" => {
+                cfg.td_blunder_cp = next(i)?
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(0, 10_000);
+                i += 2;
+            }
+            "--td-scale-cp" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --td-scale-cp".to_string());
+                }
+                cfg.td_scale_cp = v.clamp(10.0, 2_000.0);
+                i += 2;
+            }
+            "--oracle-blend" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --oracle-blend".to_string());
+                }
+                cfg.oracle_blend = v.clamp(0.0, 1.0);
+                i += 2;
+            }
+            "--oracle-max-sigma" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --oracle-max-sigma".to_string());
+                }
+                cfg.oracle_max_sigma = v.clamp(1e-3, 2.0);
+                i += 2;
+            }
             "--hash-kb" => {
                 cfg.hash_kb_per_thread = next(i)?
                     .parse::<usize>()
@@ -638,6 +722,9 @@ fn parse_args() -> Result<Config, String> {
                      [--fast-nodes 1800] [--soft-fast-nodes 1000] [--deep-nodes 7500] [--soft-deep-nodes 3500] \
                      [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] [--policy-prob-pct 100] \
                      [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
+                     [--asym-open-pct 0] [--asym-max-cp 450] [--root-softmax-plies 0] [--root-temp-cp 45.0] \
+                     [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 320.0] \
+                     [--oracle-blend 0.0] [--oracle-max-sigma 0.22] \
                      [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
                 std::process::exit(0);
@@ -654,6 +741,172 @@ fn parse_args() -> Result<Config, String> {
 #[inline]
 fn output_bucket_u8(piece_count: u32) -> u8 {
     ((piece_count.saturating_sub(2)) / 4).min(7) as u8
+}
+
+#[inline]
+fn cp_to_wdl(cp: f32, scale_cp: f32) -> f32 {
+    let x = (cp / scale_cp.max(1e-3)).clamp(-40.0, 40.0);
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn wdl_to_cp(v: f32, scale_cp: f32) -> i16 {
+    let vc = v.clamp(1e-5, 1.0 - 1e-5);
+    let cp = (vc / (1.0 - vc)).ln() * scale_cp.max(1e-3);
+    cp.round().clamp(-30_000.0, 30_000.0) as i16
+}
+
+/// Zero-allocation O(T) blunder-gated, depth-anchored TD(lambda) backward pass in WDL space.
+fn apply_td_lambda_backup(
+    samples: &mut [PendingSample],
+    white_result: i8,
+    td_lambda: f32,
+    td_blunder_cp: i32,
+    td_scale_cp: f32,
+) {
+    if td_lambda <= 0.0 || samples.is_empty() {
+        return;
+    }
+    let mut v_next = 0.5 * (f32::from(white_result) + 1.0);
+    let mut next_white_cp: Option<i32> = None;
+
+    for s in samples.iter_mut().rev() {
+        let raw_white_cp = if s.stm == 0 {
+            i32::from(s.score_cp)
+        } else {
+            -i32::from(s.score_cp)
+        };
+        let v_search = cp_to_wdl(raw_white_cp as f32, td_scale_cp);
+        let lam_base = if s.was_deep {
+            td_lambda * 0.75
+        } else {
+            td_lambda
+        };
+        let lam_eff = match next_white_cp {
+            Some(ncp) => {
+                let jump = (raw_white_cp - ncp).abs();
+                if jump > td_blunder_cp {
+                    lam_base * (-((jump - td_blunder_cp) as f32) / 150.0).exp()
+                } else {
+                    lam_base
+                }
+            }
+            None => lam_base,
+        };
+        let v_td = (1.0 - lam_eff) * v_search + lam_eff * v_next;
+        let td_white_cp = wdl_to_cp(v_td, td_scale_cp);
+        s.score_cp = if s.stm == 0 {
+            td_white_cp
+        } else {
+            td_white_cp.saturating_neg()
+        };
+        v_next = v_td;
+        next_white_cp = Some(raw_white_cp);
+    }
+}
+
+/// Confidence-gated WDL soft-value distillation from the dual-species oracle on quiet plies.
+#[inline]
+fn blend_oracle_score_cp(
+    search_cp: i32,
+    static_cp: i32,
+    is_quiet: bool,
+    oracle_hit: Option<(f32, i32)>,
+    oracle_blend: f32,
+    oracle_max_sigma: f32,
+    scale_cp: f32,
+) -> i32 {
+    if oracle_blend <= 0.0 || !is_quiet {
+        return search_cp;
+    }
+    let Some((sigma, oracle_v_cp)) = oracle_hit else {
+        return search_cp;
+    };
+    if sigma > oracle_max_sigma
+        || (search_cp - static_cp).abs() >= 80
+        || (search_cp - oracle_v_cp).abs() >= 250
+    {
+        return search_cp;
+    }
+    let alpha = oracle_blend * (1.0 - sigma / oracle_max_sigma.max(1e-3)).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return search_cp;
+    }
+    let v_search = cp_to_wdl(search_cp as f32, scale_cp);
+    let v_oracle = cp_to_wdl(oracle_v_cp as f32, scale_cp);
+    let v_blend = (1.0 - alpha) * v_search + alpha * v_oracle;
+    i32::from(wdl_to_cp(v_blend, scale_cp))
+}
+
+#[inline]
+fn opening_eval_accepted(
+    abs_cp: i32,
+    max_open_cp: i32,
+    asym_max_cp: i32,
+    is_asym: bool,
+    prefer_asym_band: bool,
+) -> bool {
+    if !is_asym {
+        abs_cp <= max_open_cp
+    } else {
+        let hi = asym_max_cp.max(max_open_cp);
+        if prefer_asym_band && hi >= 120 {
+            (120..=hi).contains(&abs_cp)
+        } else {
+            abs_cp <= hi
+        }
+    }
+}
+
+/// Samples a move from `(Move, score_cp)` candidates via numerically stable Boltzmann softmax
+/// while rejecting any move worse than `best_cp - max_drop_cp`.
+fn sample_boltzmann_move(
+    candidates: &[(Move, i32)],
+    temp_cp: f32,
+    max_drop_cp: i32,
+    rng: &mut Rng,
+) -> Move {
+    if candidates.is_empty() {
+        return Move::NONE;
+    }
+    let mut best_idx = 0usize;
+    let mut best_cp = candidates[0].1;
+    for (idx, &(_, sc)) in candidates.iter().enumerate().skip(1) {
+        if sc > best_cp {
+            best_cp = sc;
+            best_idx = idx;
+        }
+    }
+    if candidates.len() == 1 || temp_cp <= 1e-3 {
+        return candidates[best_idx].0;
+    }
+    let floor_cp = best_cp.saturating_sub(max_drop_cp.max(0));
+    let inv_t = 1.0f64 / f64::from(temp_cp);
+    let mut sum_w = 0.0f64;
+    for &(_, sc) in candidates {
+        if sc >= floor_cp {
+            let delta = f64::from(sc - best_cp);
+            sum_w += (delta * inv_t).exp();
+        }
+    }
+    if !(sum_w > 0.0) || !sum_w.is_finite() {
+        return candidates[best_idx].0;
+    }
+    let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let target = u * sum_w;
+    let mut acc = 0.0f64;
+    let mut last_valid = candidates[best_idx].0;
+    for &(mv, sc) in candidates {
+        if sc >= floor_cp {
+            last_valid = mv;
+            let delta = f64::from(sc - best_cp);
+            acc += (delta * inv_t).exp();
+            if acc >= target {
+                return mv;
+            }
+        }
+    }
+    last_valid
 }
 
 /// Generates one valid Chess960 back rank (opposite-colored bishops, king strictly between rooks).
@@ -918,20 +1171,30 @@ fn start_oracle_feeder(
 }
 
 /// 2-stage clean-room opening generator (40% castling-disabled DFRC + 60% startpos):
-/// Stage 1 accepts cleanly balanced positions in ~10us via 64-node QS and rejects blatant
-/// blunders immediately; Stage 2 shallow AB runs only on borderline openings.
+/// Stage 1 accepts cleanly balanced (or UHO-asymmetric) positions in ~10us via 64-node QS
+/// and rejects blatant blunders immediately; Stage 2 shallow AB runs on borderline openings.
+#[allow(clippy::too_many_arguments)]
 fn generate_opening(
     searcher: &mut TacticalSearcher,
     rng: &mut Rng,
     random_plies: usize,
     dfrc_pct: u32,
     max_open_cp: i32,
+    asym_open_pct: u32,
+    asym_max_cp: i32,
     moves: &mut MoveList,
     hashes: &mut Vec<u64>,
     stop: &AtomicBool,
 ) -> Option<Position> {
-    let fast_accept_cp = max_open_cp.saturating_sub(80);
-    for _attempt in 0..48 {
+    let is_asym = asym_open_pct > 0 && (rng.next_u64() % 100) < u64::from(asym_open_pct);
+    let limit_cp = if is_asym {
+        asym_max_cp.max(max_open_cp)
+    } else {
+        max_open_cp
+    };
+    let fast_accept_cp = limit_cp.saturating_sub(80);
+    for attempt in 0..48 {
+        let prefer_band = is_asym && attempt < 16 && limit_cp >= 120;
         let mut pos = if (rng.next_u64() % 100) < u64::from(dfrc_pct) {
             random_dfrc_position(rng)
         } else {
@@ -960,14 +1223,30 @@ fn generate_opening(
             continue;
         }
         let qs = searcher.quiescence_filter(&pos, 64);
-        if qs.qs_cp.abs() > max_open_cp + 160 {
+        let qs_abs = qs.qs_cp.abs();
+        if qs_abs > limit_cp + 160 {
             continue;
         }
-        if !qs.tactical_spike && qs.qs_cp.abs() <= fast_accept_cp {
-            return Some(pos);
+        if !qs.tactical_spike {
+            let qs_fast_ok = if prefer_band {
+                qs_abs >= 160 && qs_abs <= fast_accept_cp
+            } else {
+                qs_abs <= fast_accept_cp
+            };
+            if qs_fast_ok {
+                return Some(pos);
+            }
         }
         let probe = searcher.probe_tactical_with_history(&pos, hashes, 6, 350, 900, stop);
-        if !probe.is_mate && probe.score_cp.abs() <= max_open_cp {
+        if !probe.is_mate
+            && opening_eval_accepted(
+                probe.score_cp.abs(),
+                max_open_cp,
+                asym_max_cp,
+                is_asym,
+                prefer_band,
+            )
+        {
             return Some(pos);
         }
     }
@@ -1150,6 +1429,23 @@ fn run_reanalyze_mode(
                     let is_surp = (probe.score_cp - res.root_static_cp).abs() >= cfg.surprise_cp;
                     let flags = FLAG_REANALYZE | if is_surp { FLAG_SURPRISE } else { 0 };
                     let weight_q = if is_surp { 1_500 } else { 1_000 };
+                    let oracle_hit = if cfg.oracle_blend > 0.0
+                        && let Some(ref o) = oracle
+                        && let Some(hit) = o.probe(pos.hash)
+                    {
+                        Some((hit.sigma, i32::from(hit.v_cp)))
+                    } else {
+                        None
+                    };
+                    let sample_cp = blend_oracle_score_cp(
+                        probe.score_cp,
+                        res.root_static_cp,
+                        true,
+                        oracle_hit,
+                        cfg.oracle_blend,
+                        cfg.oracle_max_sigma,
+                        cfg.td_scale_cp,
+                    );
 
                     extract_v5_features(&pos, Color::White, &mut tmp_w);
                     extract_v5_features(&pos, Color::Black, &mut tmp_b);
@@ -1175,7 +1471,8 @@ fn run_reanalyze_mode(
                         stm: pos.side.index() as u8,
                         flags,
                         bucket: output_bucket_u8(pos.occupancy().count_ones()),
-                        score_cp: probe.score_cp.clamp(-30_000, 30_000) as i16,
+                        was_deep: true,
+                        score_cp: sample_cp.clamp(-30_000, 30_000) as i16,
                         weight_q,
                         w_off,
                         w_len,
@@ -1324,7 +1621,7 @@ fn main() -> Result<(), String> {
     let emit_policy = cfg.policy_out.is_some();
 
     eprintln!(
-        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} surprise_cp={} pin={} oracle={} tb={} npy={}",
+        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} tb={} npy={}",
         cfg.threads,
         cfg.target_positions,
         cfg.nnue_mode,
@@ -1338,6 +1635,12 @@ fn main() -> Result<(), String> {
         cfg.save_fast,
         cfg.policy_prob_pct,
         cfg.dfrc_pct,
+        cfg.asym_open_pct,
+        cfg.asym_max_cp,
+        cfg.root_softmax_plies,
+        cfg.root_temp_cp,
+        cfg.td_lambda,
+        cfg.oracle_blend,
         cfg.surprise_cp,
         cfg.pin_threads && cfg.threads >= 4,
         oracle.is_some(),
@@ -1390,6 +1693,7 @@ fn main() -> Result<(), String> {
             let mut out_pol = String::with_capacity(65_536);
             let mut hashes: Vec<u64> = Vec::with_capacity(384);
             let mut open_moves = MoveList::new();
+            let mut root_cands: Vec<(Move, i32)> = Vec::with_capacity(8);
 
             while !stop.load(Ordering::Relaxed)
                 && saved_positions.load(Ordering::Relaxed) < cfg.target_positions
@@ -1402,6 +1706,8 @@ fn main() -> Result<(), String> {
                     cfg.random_plies,
                     cfg.dfrc_pct,
                     cfg.max_open_cp,
+                    cfg.asym_open_pct,
+                    cfg.asym_max_cp,
                     &mut open_moves,
                     &mut hashes,
                     &stop,
@@ -1460,6 +1766,7 @@ fn main() -> Result<(), String> {
                     let want_pol = emit_policy
                         && (cfg.policy_prob_pct >= 100
                             || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
+                    let want_softmax = cfg.root_softmax_plies > 0 && ply < cfg.root_softmax_plies;
 
                     let adaptive = searcher.probe_tactical_adaptive(
                         &pos,
@@ -1471,7 +1778,7 @@ fn main() -> Result<(), String> {
                         cfg.deep_nodes,
                         cfg.surprise_cp,
                         is_full || oracle_disagree,
-                        want_pol,
+                        want_pol || want_softmax,
                         &stop,
                     );
                     let probe = adaptive.probe;
@@ -1493,6 +1800,7 @@ fn main() -> Result<(), String> {
                         || oracle_v_cp
                             .is_some_and(|v| (static_cp - v).abs() >= cfg.surprise_cp);
                     let is_surprise = adaptive.is_surprise || cross_disagree;
+                    let was_deep = is_full || is_surprise;
                     let should_save = (cfg.save_fast || is_full || is_surprise)
                         && is_quiet
                         && !probe.is_mate
@@ -1516,6 +1824,16 @@ fn main() -> Result<(), String> {
                             + sigma_bonus)
                             .min(2_200);
 
+                        let sample_cp = blend_oracle_score_cp(
+                            probe.score_cp,
+                            static_cp,
+                            is_quiet,
+                            oracle_v_cp.map(|v| (oracle_sigma, v)),
+                            cfg.oracle_blend,
+                            cfg.oracle_max_sigma,
+                            cfg.td_scale_cp,
+                        );
+
                         let top_moves = if want_pol {
                             format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
                         } else {
@@ -1525,6 +1843,7 @@ fn main() -> Result<(), String> {
                         let push_pos = |p: &Position,
                                         score_cp: i32,
                                         fl: u8,
+                                        deep: bool,
                                         wq: u16,
                                         bm: Option<Move>,
                                         tm: Vec<(String, f32)>,
@@ -1544,6 +1863,7 @@ fn main() -> Result<(), String> {
                                 stm: p.side.index() as u8,
                                 flags: fl,
                                 bucket: output_bucket_u8(p.occupancy().count_ones()),
+                                was_deep: deep,
                                 score_cp: score_cp.clamp(-30_000, 30_000) as i16,
                                 weight_q: wq,
                                 w_off,
@@ -1558,8 +1878,9 @@ fn main() -> Result<(), String> {
 
                         push_pos(
                             &pos,
-                            probe.score_cp,
+                            sample_cp,
                             flags,
+                            was_deep,
                             weight_q,
                             if want_pol { Some(mv) } else { None },
                             top_moves,
@@ -1585,8 +1906,9 @@ fn main() -> Result<(), String> {
                                 if child_quiet {
                                     push_pos(
                                         &child,
-                                        -probe.score_cp,
+                                        -sample_cp,
                                         flags,
+                                        was_deep,
                                         weight_q.min(1_600),
                                         None,
                                         Vec::new(),
@@ -1633,7 +1955,24 @@ fn main() -> Result<(), String> {
                         draw_streak = 0;
                     }
 
-                    pos.make_move(mv);
+                    let played_mv = if want_softmax && !probe.is_mate && adaptive.legal_count > 1 {
+                        let extra_nodes = searcher.score_root_candidates(
+                            &pos,
+                            &hashes,
+                            mv,
+                            probe.score_cp,
+                            6,
+                            120,
+                            250,
+                            &stop,
+                            &mut root_cands,
+                        );
+                        total_nodes.fetch_add(extra_nodes, Ordering::Relaxed);
+                        sample_boltzmann_move(&root_cands, cfg.root_temp_cp, 120, &mut rng)
+                    } else {
+                        mv
+                    };
+                    pos.make_move(played_mv);
                     hashes.push(pos.hash);
                     if let Some(ref o) = oracle {
                         o.try_enqueue(tid, &pos);
@@ -1641,6 +1980,13 @@ fn main() -> Result<(), String> {
                 }
 
                 if !samples.is_empty() {
+                    apply_td_lambda_backup(
+                        &mut samples,
+                        white_result,
+                        cfg.td_lambda,
+                        cfg.td_blunder_cp,
+                        cfg.td_scale_cp,
+                    );
                     let n_s = samples.len() as u64;
                     let n_surp = samples
                         .iter()
@@ -1774,6 +2120,7 @@ mod tests {
             stm: 0,
             flags: FLAG_SURPRISE,
             bucket: output_bucket_u8(32),
+            was_deep: false,
             score_cp: 42,
             weight_q: 1600,
             w_off,
@@ -1951,5 +2298,296 @@ mod tests {
         assert_eq!(res.legal_count, 20);
         assert_ne!(res.probe.best_move, Move::NONE);
         assert!(res.probe.nodes >= 20);
+    }
+
+    fn make_dummy_sample(stm: u8, score_cp: i16, was_deep: bool) -> PendingSample {
+        PendingSample {
+            stm,
+            flags: 0,
+            bucket: 4,
+            was_deep,
+            score_cp,
+            weight_q: 1_000,
+            w_off: 0,
+            w_len: 0,
+            b_off: 0,
+            b_len: 0,
+            fen: None,
+            best_move_uci: None,
+            top_moves: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn oracle_td_lambda_backup_parity() {
+        let naive_td_ref = |traj: &[(u8, i16, bool)],
+                            white_result: i8,
+                            td_lambda: f32,
+                            td_blunder_cp: i32,
+                            td_scale_cp: f32|
+         -> Vec<i16> {
+            if td_lambda <= 0.0 || traj.is_empty() {
+                return traj.iter().map(|t| t.1).collect();
+            }
+            let raw_white: Vec<i32> = traj
+                .iter()
+                .map(|&(stm, cp, _)| if stm == 0 { i32::from(cp) } else { -i32::from(cp) })
+                .collect();
+            let mut out = vec![0i16; traj.len()];
+            let mut v_next = 0.5f32 * (f32::from(white_result) + 1.0);
+            for t in (0..traj.len()).rev() {
+                let (stm, _, was_deep) = traj[t];
+                let v_s = 1.0f32 / (1.0 + (-(raw_white[t] as f32 / td_scale_cp).clamp(-40.0, 40.0)).exp());
+                let lam_base = if was_deep { td_lambda * 0.75 } else { td_lambda };
+                let lam_eff = if t + 1 < traj.len() {
+                    let jump = (raw_white[t] - raw_white[t + 1]).abs();
+                    if jump > td_blunder_cp {
+                        lam_base * (-((jump - td_blunder_cp) as f32) / 150.0).exp()
+                    } else {
+                        lam_base
+                    }
+                } else {
+                    lam_base
+                };
+                let v_td = (1.0 - lam_eff) * v_s + lam_eff * v_next;
+                let vc = v_td.clamp(1e-5, 1.0 - 1e-5);
+                let w_cp = ((vc / (1.0 - vc)).ln() * td_scale_cp)
+                    .round()
+                    .clamp(-30_000.0, 30_000.0) as i16;
+                out[t] = if stm == 0 { w_cp } else { w_cp.saturating_neg() };
+                v_next = v_td;
+            }
+            out
+        };
+
+        // 1. Mixed quiet + deep-anchor + tactical blunder trajectory across win/draw/loss.
+        let traj = [
+            (0u8, 25i16, false),
+            (1u8, -40i16, false),
+            (0u8, 85i16, true),   // deep anchor
+            (1u8, -95i16, false),
+            (0u8, 110i16, false), // followed by 560cp blunder jump at ply 5
+            (1u8, 450i16, true),  // white_cp = -450 (huge swing from +110)
+            (0u8, -480i16, false),
+        ];
+
+        for white_res in [-1i8, 0i8, 1i8] {
+            let mut samples: Vec<PendingSample> = traj
+                .iter()
+                .map(|&(stm, cp, deep)| make_dummy_sample(stm, cp, deep))
+                .collect();
+            apply_td_lambda_backup(&mut samples, white_res, 0.75, 150, 320.0);
+            let expected = naive_td_ref(&traj, white_res, 0.75, 150, 320.0);
+            let got: Vec<i16> = samples.iter().map(|s| s.score_cp).collect();
+            assert_eq!(got, expected, "mismatch for white_result={white_res}");
+        }
+
+        // 2. Verify blunder gate isolates pre-blunder ply from downstream collapse.
+        let mut gated = vec![
+            make_dummy_sample(0, 120, false),
+            make_dummy_sample(1, 600, false), // white_cp = -600 (720cp drop)
+        ];
+        let mut ungated = vec![
+            make_dummy_sample(0, 120, false),
+            make_dummy_sample(1, 600, false),
+        ];
+        apply_td_lambda_backup(&mut gated, -1, 0.75, 150, 320.0);
+        apply_td_lambda_backup(&mut ungated, -1, 0.75, 10_000, 320.0);
+        assert!(
+            gated[0].score_cp > 80 && gated[0].score_cp > ungated[0].score_cp + 150,
+            "blunder gate must prevent ply t+1 collapse from corrupting ply t: gated={} ungated={}",
+            gated[0].score_cp,
+            ungated[0].score_cp
+        );
+
+        // 3. Verify deep anchor resists terminal pull more strongly than shallow ply.
+        let mut shallow_pair = vec![make_dummy_sample(0, 0, false)];
+        let mut deep_pair = vec![make_dummy_sample(0, 0, true)];
+        apply_td_lambda_backup(&mut shallow_pair, 1, 0.80, 150, 320.0);
+        apply_td_lambda_backup(&mut deep_pair, 1, 0.80, 150, 320.0);
+        assert!(deep_pair[0].score_cp < shallow_pair[0].score_cp);
+
+        // 4. Verify lambda == 0.0 is an exact bit-for-bit identity.
+        let mut id_samples: Vec<PendingSample> = traj
+            .iter()
+            .map(|&(stm, cp, deep)| make_dummy_sample(stm, cp, deep))
+            .collect();
+        apply_td_lambda_backup(&mut id_samples, 1, 0.0, 150, 320.0);
+        for (s, &(_, orig_cp, _)) in id_samples.iter().zip(traj.iter()) {
+            assert_eq!(s.score_cp, orig_cp);
+        }
+    }
+
+    #[test]
+    fn oracle_confidence_gated_oracle_blend_parity() {
+        let scale = 320.0f32;
+        let max_sigma = 0.22f32;
+        let blend = 0.20f32;
+
+        // High sigma rejected.
+        assert_eq!(
+            blend_oracle_score_cp(100, 90, true, Some((0.25, 220)), blend, max_sigma, scale),
+            100
+        );
+        // Tactical spike (|search - static| >= 80) rejected.
+        assert_eq!(
+            blend_oracle_score_cp(100, 20, true, Some((0.05, 200)), blend, max_sigma, scale),
+            100
+        );
+        // Large search-vs-oracle disagreement (|search - oracle| >= 250) rejected.
+        assert_eq!(
+            blend_oracle_score_cp(100, 95, true, Some((0.05, 350)), blend, max_sigma, scale),
+            100
+        );
+        // Non-quiet position rejected.
+        assert_eq!(
+            blend_oracle_score_cp(100, 95, false, Some((0.05, 200)), blend, max_sigma, scale),
+            100
+        );
+        // Zero blend factor is identity.
+        assert_eq!(
+            blend_oracle_score_cp(100, 95, true, Some((0.05, 200)), 0.0, max_sigma, scale),
+            100
+        );
+        // Boundary sigma == max_sigma gives alpha == 0.0 -> identity.
+        assert_eq!(
+            blend_oracle_score_cp(100, 95, true, Some((max_sigma, 200)), blend, max_sigma, scale),
+            100
+        );
+
+        // Exact WDL-blend parity across quiet low-sigma hits.
+        for &(s_cp, st_cp, sigma, o_cp) in &[
+            (60, 45, 0.0, 180),
+            (-120, -100, 0.11, -240),
+            (0, 15, 0.05, 140),
+            (210, 180, 0.18, 90),
+        ] {
+            let got = blend_oracle_score_cp(
+                s_cp,
+                st_cp,
+                true,
+                Some((sigma, o_cp)),
+                blend,
+                max_sigma,
+                scale,
+            );
+            let alpha = blend * (1.0 - sigma / max_sigma).clamp(0.0, 1.0);
+            let vs = 1.0f32 / (1.0 + (-(s_cp as f32) / scale).exp());
+            let vo = 1.0f32 / (1.0 + (-(o_cp as f32) / scale).exp());
+            let vb = ((1.0 - alpha) * vs + alpha * vo).clamp(1e-5, 1.0 - 1e-5);
+            let expected = ((vb / (1.0 - vb)).ln() * scale).round() as i32;
+            assert_eq!(got, expected, "blend parity failed for ({s_cp}, {sigma}, {o_cp})");
+        }
+    }
+
+    #[test]
+    fn oracle_softmax_move_sampling_and_asym_opening_parity() {
+        let pos = Position::startpos();
+        let mut legal = MoveList::new();
+        pos.generate_legal_moves(&mut legal);
+        let m0 = legal.as_slice()[0];
+        let m1 = legal.as_slice()[1];
+        let m2 = legal.as_slice()[2];
+        let m3 = legal.as_slice()[3];
+        let cands = [(m0, 100), (m1, 70), (m2, -20), (m3, -25)];
+
+        // 1. T -> 0 strictly returns argmax across arbitrary seeds.
+        let mut rng_zero = Rng::new(42);
+        for _ in 0..256 {
+            assert_eq!(sample_boltzmann_move(&cands, 0.0, 120, &mut rng_zero), m0);
+            assert_eq!(sample_boltzmann_move(&cands, 1e-4, 120, &mut rng_zero), m0);
+        }
+
+        // 2. Deterministic seeded reproducibility + strict blunder floor (m3 at -125cp excluded).
+        let mut rng_a = Rng::new(98_765);
+        let mut rng_b = Rng::new(98_765);
+        let mut counts = [0u64; 4];
+        let trials = 20_000u64;
+        let temp = 45.0f32;
+        for _ in 0..trials {
+            let a = sample_boltzmann_move(&cands, temp, 120, &mut rng_a);
+            let b = sample_boltzmann_move(&cands, temp, 120, &mut rng_b);
+            assert_eq!(a, b);
+            assert_ne!(a, m3, "move below best_cp - 120 floor must never be sampled");
+            if a == m0 {
+                counts[0] += 1;
+            } else if a == m1 {
+                counts[1] += 1;
+            } else if a == m2 {
+                counts[2] += 1;
+            } else {
+                counts[3] += 1;
+            }
+        }
+        assert_eq!(counts[3], 0);
+        // Verify empirical probabilities match analytical Boltzmann weights within 2%.
+        let w0 = 1.0f64;
+        let w1 = (-30.0f64 / f64::from(temp)).exp();
+        let w2 = (-120.0f64 / f64::from(temp)).exp();
+        let z = w0 + w1 + w2;
+        for (got_c, exp_p) in [
+            (counts[0], w0 / z),
+            (counts[1], w1 / z),
+            (counts[2], w2 / z),
+        ] {
+            let emp = (got_c as f64) / (trials as f64);
+            assert!(
+                (emp - exp_p).abs() < 0.02,
+                "softmax distribution drift: empirical={emp:.4} expected={exp_p:.4}"
+            );
+        }
+
+        // 3. Asymmetric UHO opening acceptance band checks (both balanced and asymmetric).
+        assert!(opening_eval_accepted(180, 240, 450, false, false));
+        assert!(!opening_eval_accepted(280, 240, 450, false, false));
+        assert!(opening_eval_accepted(120, 240, 450, true, true));
+        assert!(opening_eval_accepted(340, 240, 450, true, true));
+        assert!(opening_eval_accepted(450, 240, 450, true, true));
+        assert!(!opening_eval_accepted(60, 240, 450, true, true));
+        assert!(opening_eval_accepted(60, 240, 450, true, false));
+        assert!(!opening_eval_accepted(451, 240, 450, true, false));
+
+        // 4. End-to-end live search check: score_root_candidates filters out a hanging queen.
+        let weights = Arc::new(NnueWeights::bootstrap_fast());
+        let tt = Arc::new(TranspositionTable::new_kb(256));
+        let mut searcher = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt));
+        let stop = AtomicBool::new(false);
+        // White queen on f3 can blunder Qf3xf7+ (Kxf7) or play sound developing moves.
+        let tac_pos = Position::from_fen(
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5Q2/PPPP1PPP/RNB1KBNR w KQkq - 0 2",
+        )
+        .expect("valid fen");
+        let adaptive = searcher.probe_tactical_adaptive(
+            &tac_pos,
+            &[tac_pos.hash],
+            8,
+            600,
+            1_400,
+            1_800,
+            4_000,
+            160,
+            false,
+            true,
+            &stop,
+        );
+        let mut scored = Vec::with_capacity(8);
+        let _extra = searcher.score_root_candidates(
+            &tac_pos,
+            &[tac_pos.hash],
+            adaptive.probe.best_move,
+            adaptive.probe.score_cp,
+            6,
+            120,
+            250,
+            &stop,
+            &mut scored,
+        );
+        assert!(!scored.is_empty());
+        assert_eq!(scored[0], (adaptive.probe.best_move, adaptive.probe.score_cp));
+        let floor = adaptive.probe.score_cp - 120;
+        for &(mv, sc) in &scored {
+            assert!(sc >= floor, "candidate score {sc} violated floor {floor}");
+            assert_ne!(mv.to_uci(), "f3f7", "hanging queen move Qf3xf7+ must be filtered");
+        }
     }
 }

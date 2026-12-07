@@ -631,6 +631,145 @@ impl TacticalSearcher {
         scored
     }
 
+    /// Evaluates up to `k` root candidate moves in centipawns (STM perspective) for Boltzmann
+    /// opening exploration. `best_move` keeps `best_score_cp`; runner-ups selected by root
+    /// node count are verified with a narrow-window shallow PVS reusing the warm TT, pruning
+    /// any candidate worse than `best_score_cp - max_drop_cp`. Returns total nodes searched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_root_candidates(
+        &mut self,
+        pos: &Position,
+        history_hashes: &[u64],
+        best_move: Move,
+        best_score_cp: i32,
+        k: usize,
+        max_drop_cp: i32,
+        per_move_nodes: u64,
+        stop: &AtomicBool,
+        out: &mut Vec<(Move, i32)>,
+    ) -> u64 {
+        out.clear();
+        if best_move == Move::NONE {
+            return 0;
+        }
+        out.push((best_move, best_score_cp));
+        let limit = k.clamp(1, 16);
+        if limit <= 1
+            || best_score_cp.abs() >= MATE_THRESHOLD
+            || stop.load(Ordering::Relaxed)
+        {
+            return 0;
+        }
+
+        // Snapshot top-k runner-ups from `root_move_nodes` into stack storage before PVS overwrites it.
+        let mut legal = MoveList::new();
+        pos.generate_legal_moves(&mut legal);
+        let mut runner_ups = [(Move::NONE, 0u64); 16];
+        let mut n_ru = 0usize;
+        let max_ru = limit - 1;
+        for &mv in legal.as_slice() {
+            if mv == best_move {
+                continue;
+            }
+            let idx = (mv.from().index() << 6) | mv.to().index();
+            let nodes = self.root_move_nodes[idx];
+            if nodes == 0 {
+                continue;
+            }
+            if n_ru < max_ru {
+                runner_ups[n_ru] = (mv, nodes);
+                n_ru += 1;
+                let mut j = n_ru - 1;
+                while j > 0 && runner_ups[j].1 > runner_ups[j - 1].1 {
+                    runner_ups.swap(j, j - 1);
+                    j -= 1;
+                }
+            } else if nodes > runner_ups[max_ru - 1].1 {
+                runner_ups[max_ru - 1] = (mv, nodes);
+                let mut j = max_ru - 1;
+                while j > 0 && runner_ups[j].1 > runner_ups[j - 1].1 {
+                    runner_ups.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        if n_ru == 0 {
+            return 0;
+        }
+
+        let floor_cp = best_score_cp.saturating_sub(max_drop_cp.max(0));
+        let alpha = (-(best_score_cp.saturating_add(40))).clamp(-MATE_SCORE, MATE_SCORE);
+        let beta = (-floor_cp).saturating_add(1).clamp(-MATE_SCORE, MATE_SCORE);
+        let node_cap = per_move_nodes.max(32);
+        let mut total_nodes = 0u64;
+
+        self.root_parent_hash = None;
+        self.root_history_hashes.clear();
+        self.root_history_hashes.extend_from_slice(history_hashes);
+
+        for &(cand, _) in &runner_ups[..n_ru] {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut child = *pos;
+            child.make_move(cand);
+            if child.is_fifty_move_draw()
+                || child.is_insufficient_material()
+                || history_hashes.iter().filter(|&&h| h == child.hash).count() >= 2
+            {
+                if 0 >= floor_cp {
+                    out.push((cand, 0.min(best_score_cp)));
+                }
+                continue;
+            }
+
+            self.killers = [[Move::NONE; 2]; MAX_PLY];
+            self.excluded_moves = [Move::NONE; MAX_PLY + 4];
+            self.static_evals = [EVAL_NONE; MAX_PLY + 4];
+            self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
+            self.move_to = [0; MAX_PLY + 4];
+            self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
+            self.laterality = [0; MAX_PLY + 4];
+            self.nmp_min_ply = 0;
+            self.root_priors.clear();
+            self.nodes = 0;
+            self.node_limit = node_cap;
+            self.aborted = false;
+            self.root_best_move = Move::NONE;
+            self.path_hashes[0] = child.hash;
+            self.path_floor[0] = 0;
+            self.acc_stack[0].refresh_cached(&child, &self.weights, &mut self.finny);
+            self.acc_step_pos[0] = child;
+            self.acc_valid[0] = true;
+            self.small_acc_valid[0] = false;
+
+            let mut opp_score = beta;
+            let mut completed = 0u8;
+            for d in 1..=4u8 {
+                let sc = self.pvs(&mut child, 0, d, alpha, beta, true, false, stop);
+                if self.aborted {
+                    break;
+                }
+                opp_score = sc;
+                completed = d;
+                if opp_score >= beta || opp_score.abs() >= MATE_THRESHOLD {
+                    break;
+                }
+            }
+            total_nodes = total_nodes.saturating_add(self.nodes);
+
+            if completed >= 1 && opp_score < beta && opp_score.abs() < MATE_THRESHOLD {
+                let cand_score = (-opp_score).min(best_score_cp);
+                if cand_score >= floor_cp {
+                    out.push((cand, cand_score));
+                }
+            }
+        }
+
+        self.root_history_hashes.clear();
+        total_nodes
+    }
+
     /// Smooth sigmoid mapping centipawns to `[-1.0, +1.0]` expected value.
     #[inline]
     pub fn cp_to_wdl_q(cp: i32) -> f32 {
