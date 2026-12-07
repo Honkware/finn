@@ -454,6 +454,11 @@ class NnueTrainConfig:
     lwf_alpha: float = 0.0
     hard_mine_beta: float = 0.0
     soup_k: int = 0
+    auto_wdl_scale: bool = False
+    target_wdl_scale: float = 0.0
+    bucket_balance_alpha: float = 0.0
+    dir_weights: tuple[float, ...] | None = None
+    bf16_ft: bool = False
 
 
 def _pad_embedding_row_if_needed(
@@ -641,6 +646,7 @@ class DeepThreatNnue(nn.Module):
         num_buckets: int = OUTPUT_BUCKETS,
         *,
         use_factorizer: bool = True,
+        bf16_ft: bool = False,
     ) -> None:
         super().__init__()
         if l1_size < 64 or l1_size > L1_MAX or l1_size % 64 != 0:
@@ -654,6 +660,7 @@ class DeepThreatNnue(nn.Module):
         self.num_buckets = num_buckets
         self.pairwise = True
         self.use_factorizer = bool(use_factorizer)
+        self.bf16_ft = bool(bf16_ft)
 
         # Extra zeroed padding row at index `padding_idx` eliminates 201 MB/step torch.cat copies.
         self.ft = nn.EmbeddingBag(
@@ -769,9 +776,9 @@ class DeepThreatNnue(nn.Module):
             )
         return acc
 
-    def _effective_ft_table(self) -> Tensor:
+    def _effective_ft_table(self, *, dtype: torch.dtype | None = None) -> Tensor:
         if not self.use_factorizer:
-            return self.ft.weight
+            return self.ft.weight.to(dtype) if dtype is not None else self.ft.weight
         ps_limit = self.ps_limit
         l1 = self.l1_size
         ps_part = (
@@ -785,22 +792,35 @@ class DeepThreatNnue(nn.Module):
             self.ft.weight[ps_limit:NUM_FEATURES_V5].view(THREAT_TYPES_V5, 64, l1)
             + self.ft_virtual_threat.weight[:THREAT_TYPES_V5].view(THREAT_TYPES_V5, 1, l1)
         ).reshape(NUM_FEATURES_V5 - ps_limit, l1)
-        return torch.cat(
-            (ps_part, th_part, self.ft.weight[NUM_FEATURES_V5 : NUM_FEATURES_V5 + 1]), dim=0
-        )
+        pad_row = self.ft.weight[NUM_FEATURES_V5 : NUM_FEATURES_V5 + 1]
+        if dtype is not None:
+            return torch.cat((ps_part.to(dtype), th_part.to(dtype), pad_row.to(dtype)), dim=0)
+        return torch.cat((ps_part, th_part, pad_row), dim=0)
 
-    def _accumulate_pair_padded(self, stm_pad: Tensor, ntm_pad: Tensor) -> tuple[Tensor, Tensor]:
-        eff = self._effective_ft_table()
+    def _accumulate_pair_padded(
+        self,
+        stm_pad: Tensor,
+        ntm_pad: Tensor,
+        *,
+        bf16_ft: bool | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        use_bf16_ft = self.bf16_ft if bf16_ft is None else bool(bf16_ft)
+        # Cast effective FT table to BF16 (50.3 MB at L1=2048) to stay L2-resident on Blackwell.
+        eff = self._effective_ft_table(dtype=torch.bfloat16 if use_bf16_ft else None)
         if stm_pad.shape[1] == ntm_pad.shape[1]:
             both = torch.cat((stm_pad, ntm_pad), dim=0)
-            acc_both = (
-                F.embedding_bag(both, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
-            )
+            acc_both = F.embedding_bag(both, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
+            if use_bf16_ft:
+                acc_both = acc_both.float()
+            acc_both = acc_both + self.ft_bias
             acc_stm, acc_ntm = acc_both.chunk(2, dim=0)
             return acc_stm, acc_ntm
-        acc_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
-        acc_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5) + self.ft_bias
-        return acc_stm, acc_ntm
+        acc_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
+        acc_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
+        if use_bf16_ft:
+            acc_stm = acc_stm.float()
+            acc_ntm = acc_ntm.float()
+        return acc_stm + self.ft_bias, acc_ntm + self.ft_bias
 
     def _accumulate_csr(self, idx: Tensor, offsets: Tensor) -> Tensor:
         acc = self.ft(idx, offsets) + self.ft_bias
@@ -2140,11 +2160,24 @@ def _load_padded_nnue_shard(
     return stm_p, ntm_p, t_i, wt_i
 
 
-def discover_npy_shards(paths: Sequence[Path]) -> list[dict[str, Path]]:
-    """Discover finn-datagen `shard_*_stm_idx.npy` shard groups from directories or explicit file paths."""
-    shards: list[dict[str, Path]] = []
+def discover_npy_shards_with_weights(
+    paths: Sequence[Path],
+    dir_weights: Sequence[float] | None = None,
+) -> list[tuple[dict[str, Path], float]]:
+    """Discover finn-datagen `shard_*_stm_idx.npy` shard groups paired with per-input replay weights."""
+    if dir_weights is not None:
+        if len(dir_weights) != len(paths):
+            raise ValueError(
+                f"dir_weights length ({len(dir_weights)}) must match input paths ({len(paths)})"
+            )
+        for w in dir_weights:
+            if not math.isfinite(float(w)) or float(w) <= 0.0:
+                raise ValueError(f"dir_weights entries must be finite positive floats, got {w!r}")
+
+    shards: list[tuple[dict[str, Path], float]] = []
     seen: set[Path] = set()
-    for p in paths:
+    for path_idx, p in enumerate(paths):
+        dir_w = float(dir_weights[path_idx]) if dir_weights is not None else 1.0
         if not p.exists():
             continue
         if p.is_dir():
@@ -2174,12 +2207,19 @@ def discover_npy_shards(paths: Sequence[Path]) -> list[dict[str, Path]]:
                 if opt_p.is_file():
                     entry[opt_key] = opt_p
             seen.add(resolved)
-            shards.append(entry)
+            shards.append((entry, dir_w))
     return shards
+
+
+def discover_npy_shards(paths: Sequence[Path]) -> list[dict[str, Path]]:
+    """Discover finn-datagen `shard_*_stm_idx.npy` shard groups from directories or explicit file paths."""
+    return [sh for sh, _ in discover_npy_shards_with_weights(paths)]
 
 
 def _load_npy_shard_arrays(
     shard: dict[str, Path],
+    *,
+    dir_weight: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Load one finn-datagen .npy shard group into compact typed NumPy arrays."""
     stm = np.ascontiguousarray(np.load(shard["stm_idx"]), dtype=np.int16)
@@ -2193,6 +2233,9 @@ def _load_npy_shard_arrays(
         wt_i16 = wt_u16.view(np.int16)
     else:
         wt_i16 = np.full(n, 1000, dtype=np.uint16).view(np.int16)
+    if abs(dir_weight - 1.0) > 1e-6:
+        scaled = np.rint(wt_i16.view(np.uint16).astype(np.float32) * float(dir_weight))
+        wt_i16 = np.clip(scaled, 50.0, 50000.0).astype(np.uint16).view(np.int16)
     if "flags" in shard:
         flags = np.ascontiguousarray(np.load(shard["flags"]), dtype=np.uint8)
     else:
@@ -2202,6 +2245,103 @@ def _load_npy_shard_arrays(
     else:
         bucket = None
     return stm, ntm, cp, res, wt_i16, flags, bucket
+
+
+def fit_empirical_wdl_scale(
+    cp: np.ndarray,
+    res: np.ndarray,
+    init_scale: float = 400.0,
+    *,
+    max_samples: int = 500_000,
+    seed: int = 42,
+) -> float:
+    """Fit logistic WDL scale K in [120, 900] minimizing MSE of sigmoid(cp / K) vs 0.5*(res + 1)."""
+    lo_bound, hi_bound = 120.0, 900.0
+    fallback = float(np.clip(float(init_scale), lo_bound, hi_bound))
+    cp_arr = np.asarray(cp).ravel()
+    res_arr = np.asarray(res).ravel()
+    n_total = min(int(cp_arr.shape[0]), int(res_arr.shape[0]))
+    if n_total < 32:
+        return fallback
+    cp_arr = cp_arr[:n_total]
+    res_arr = res_arr[:n_total]
+
+    # O(max_samples) random draw avoids allocating an O(N) permutation buffer on 100M+ datasets.
+    if n_total > max_samples:
+        rng = np.random.default_rng(seed)
+        draw = min(n_total, max_samples * 2)
+        idx = rng.integers(0, n_total, size=draw)
+        cp_sub = cp_arr[idx].astype(np.float64, copy=False)
+        res_sub = res_arr[idx].astype(np.float64, copy=False)
+    else:
+        cp_sub = cp_arr.astype(np.float64, copy=False)
+        res_sub = res_arr.astype(np.float64, copy=False)
+
+    valid = np.isfinite(cp_sub) & np.isfinite(res_sub) & (np.abs(cp_sub) < 2500.0)
+    cp_f = cp_sub[valid]
+    y_f = 0.5 * (res_sub[valid] + 1.0)
+    if cp_f.shape[0] > max_samples:
+        cp_f = cp_f[:max_samples]
+        y_f = y_f[:max_samples]
+    n_fit = int(cp_f.shape[0])
+    if n_fit < 32 or float(np.std(cp_f)) < 1e-6:
+        return fallback
+
+    def _mse(k: float) -> float:
+        p = 1.0 / (1.0 + np.exp(-np.clip(cp_f / k, -40.0, 40.0)))
+        diff = p - y_f
+        return float(np.dot(diff, diff) / float(n_fit))
+
+    grid = np.geomspace(lo_bound, hi_bound, num=25)
+    grid_vals = [_mse(float(k)) for k in grid]
+    best_idx = int(np.argmin(grid_vals))
+    a = float(grid[max(0, best_idx - 1)])
+    b = float(grid[min(len(grid) - 1, best_idx + 1)])
+
+    inv_phi = (math.sqrt(5.0) - 1.0) * 0.5
+    c = b - (b - a) * inv_phi
+    d = a + (b - a) * inv_phi
+    fc = _mse(c)
+    fd = _mse(d)
+    for _ in range(40):
+        if fc < fd:
+            b, d, fd = d, c, fc
+            c = b - (b - a) * inv_phi
+            fc = _mse(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + (b - a) * inv_phi
+            fd = _mse(d)
+    return float(np.clip(0.5 * (a + b), lo_bound, hi_bound))
+
+
+def compute_bucket_balance_weights(
+    buckets: np.ndarray,
+    alpha: float,
+    num_buckets: int = OUTPUT_BUCKETS,
+    *,
+    is_counts: bool = False,
+) -> np.ndarray:
+    """Compute inverse-power output-bucket weights clamped to [0.70, 1.80] and normalized to dataset mean 1.0."""
+    if alpha <= 0.0 or buckets.size == 0:
+        return np.ones(num_buckets, dtype=np.float32)
+    if is_counts:
+        counts = np.asarray(buckets, dtype=np.int64).ravel()[:num_buckets]
+        if counts.shape[0] < num_buckets:
+            counts = np.pad(counts, (0, num_buckets - counts.shape[0]))
+    else:
+        counts = np.bincount(
+            np.asarray(buckets, dtype=np.int64).ravel(), minlength=num_buckets
+        )[:num_buckets]
+    total = int(counts.sum())
+    if total == 0:
+        return np.ones(num_buckets, dtype=np.float32)
+    mean_count = float(total) / float(num_buckets)
+    raw = np.clip((mean_count / np.maximum(counts, 1).astype(np.float64)) ** float(alpha), 0.70, 1.80)
+    weighted_mean = float(np.dot(raw, counts.astype(np.float64))) / float(total)
+    if weighted_mean <= 0.0:
+        return np.ones(num_buckets, dtype=np.float32)
+    return (raw / weighted_mean).astype(np.float32)
 
 
 def _decode_weight_milli(wt_i16: Tensor) -> Tensor:
@@ -2317,13 +2457,13 @@ def train_nnue_npy_dir(
     l1_size: int = 1024,
 ) -> tuple[DeepThreatNnue, list[float]]:
     """Train FNNUE005 directly on zero-copy finn-datagen `.npy` shards with full VRAM residency."""
-    shard_list = discover_npy_shards(npy_paths)
+    shard_list = discover_npy_shards_with_weights(npy_paths, dir_weights=config.dir_weights)
     if not shard_list:
         raise ValueError(f"no finn-datagen *_stm_idx.npy shards found in {list(npy_paths)}")
 
     shard_counts: list[int] = []
     max_cols = 64
-    for sh in shard_list:
+    for sh, _ in shard_list:
         mm = np.load(sh["stm_idx"], mmap_mode="r")
         cnt = int(mm.shape[0])
         if cnt > 0:
@@ -2332,23 +2472,31 @@ def train_nnue_npy_dir(
                 max_cols = max(max_cols, int(mm.shape[1]))
         else:
             shard_counts.append(0)
-    valid_shards = [(sh, cnt) for sh, cnt in zip(shard_list, shard_counts, strict=True) if cnt > 0]
+    valid_shards = [
+        (sh, cnt, dir_w)
+        for (sh, dir_w), cnt in zip(shard_list, shard_counts, strict=True)
+        if cnt > 0
+    ]
     if not valid_shards:
         raise ValueError("discovered .npy shards contain 0 positions")
 
-    total_n = sum(cnt for _, cnt in valid_shards)
+    total_n = sum(cnt for _, cnt, _ in valid_shards)
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
     _enable_cuda_tf32(device)
     use_bf16 = bool(config.use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
+    bf16_ft_active = bool(config.bf16_ft and use_bf16)
 
     if model is not None:
         net = model.to(device)
+        if bf16_ft_active:
+            net.bf16_ft = True
     else:
         net = DeepThreatNnue(
             l1_size=l1_size,
             num_buckets=OUTPUT_BUCKETS,
             use_factorizer=config.use_factorizer,
+            bf16_ft=bf16_ft_active,
         ).to(device)
 
     teacher = _load_lwf_teacher(config, device)
@@ -2378,6 +2526,13 @@ def train_nnue_npy_dir(
         if config.lr_schedule in ("wsd", "wsd_sqrt", "wsd_cosine")
         else epochs
     )
+    data_wdl_scale = float(config.wdl_scale)
+    student_wdl_scale = (
+        float(config.target_wdl_scale)
+        if config.target_wdl_scale > 0.0
+        else float(config.wdl_scale)
+    )
+    bucket_weights_t: Tensor | None = None
 
     if resident_all:
         stm_np = np.full((total_n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
@@ -2386,12 +2541,12 @@ def train_nnue_npy_dir(
         res_np = np.empty(total_n, dtype=np.int8)
         wt_np = np.empty(total_n, dtype=np.int16)
         flg_np = np.empty(total_n, dtype=np.uint8)
-        has_all_buckets = all("bucket" in sh for sh, _ in valid_shards)
+        has_all_buckets = all("bucket" in sh for sh, _, _ in valid_shards)
         bkt_np = np.empty(total_n, dtype=np.uint8) if has_all_buckets else None
 
         off = 0
-        for sh, cnt in valid_shards:
-            s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh)
+        for sh, cnt, dir_w in valid_shards:
+            s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w)
             stm_np[off : off + cnt, : s_a.shape[1]] = s_a
             ntm_np[off : off + cnt, : n_a.shape[1]] = n_a
             cp_np[off : off + cnt] = c_a
@@ -2408,14 +2563,36 @@ def train_nnue_npy_dir(
         train_idx = perm_all[n_val:]
         n_train = int(train_idx.shape[0])
 
+        cp_tr_np = cp_np[train_idx]
+        res_tr_np = res_np[train_idx]
+        bkt_tr_np = bkt_np[train_idx] if bkt_np is not None else None
+        if config.auto_wdl_scale:
+            data_wdl_scale = fit_empirical_wdl_scale(
+                cp_tr_np, res_tr_np, init_scale=config.wdl_scale, seed=config.seed
+            )
+            print(
+                f"[nnue wdl-cal] fitted data_wdl_scale={data_wdl_scale:.1f} -> "
+                f"target_wdl_scale={student_wdl_scale:.1f}",
+                flush=True,
+            )
+        if config.bucket_balance_alpha > 0.0 and bkt_tr_np is not None:
+            bkt_w_np = compute_bucket_balance_weights(bkt_tr_np, config.bucket_balance_alpha)
+            bucket_weights_t = torch.from_numpy(bkt_w_np).to(device)
+            print(
+                f"[nnue bucket-bal] alpha={config.bucket_balance_alpha:.2f} "
+                f"weights={[round(float(x), 3) for x in bkt_w_np]}",
+                flush=True,
+            )
+
         dst_dev = device if resident_gpu else torch.device("cpu")
         stm_train = torch.from_numpy(stm_np[train_idx]).to(dst_dev)
         ntm_train = torch.from_numpy(ntm_np[train_idx]).to(dst_dev)
-        cp_train = torch.from_numpy(cp_np[train_idx]).to(dst_dev)
-        res_train = torch.from_numpy(res_np[train_idx]).to(dst_dev)
+        cp_train = torch.from_numpy(cp_tr_np).to(dst_dev)
+        res_train = torch.from_numpy(res_tr_np).to(dst_dev)
         wt_train = torch.from_numpy(wt_np[train_idx]).to(dst_dev)
         flg_train = torch.from_numpy(flg_np[train_idx]).to(dst_dev)
-        bkt_train = torch.from_numpy(bkt_np[train_idx]).to(dst_dev) if bkt_np is not None else None
+        bkt_train = torch.from_numpy(bkt_tr_np).to(dst_dev) if bkt_tr_np is not None else None
+        del cp_tr_np, res_tr_np, bkt_tr_np
 
         stm_val = torch.from_numpy(stm_np[val_idx]).to(device) if n_val > 0 else None
         ntm_val = torch.from_numpy(ntm_np[val_idx]).to(device) if n_val > 0 else None
@@ -2442,29 +2619,76 @@ def train_nnue_npy_dir(
                         else None
                     )
                     t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
-                    t_wdl_train[t0:t1] = torch.sigmoid(t_cp / config.wdl_scale).to(
+                    # Teacher outputs live in the previous generation's data_wdl_scale probability space.
+                    t_wdl_train[t0:t1] = torch.sigmoid(t_cp / data_wdl_scale).to(
                         dst_dev, dtype=torch.float16
                     )
             teacher = None
     else:
         t_wdl_train = None
-        s0_sh, s0_n = valid_shards[0]
+        s0_sh, s0_n, s0_w = valid_shards[0]
         n_val = min(n_val_cap, int(s0_n * max(val_frac, 0.02))) if val_frac > 0.0 and s0_n >= 200 else 0
         s0_perm = rng.permutation(s0_n)
         s0_val_idx = s0_perm[:n_val]
         s0_train_idx = s0_perm[n_val:]
-        s0, n0, c0, r0, _, _, b0 = _load_npy_shard_arrays(s0_sh)
+        s0, n0, c0, r0, _, _, b0 = _load_npy_shard_arrays(s0_sh, dir_weight=s0_w)
         stm_val = torch.from_numpy(s0[s0_val_idx]).to(device) if n_val > 0 else None
         ntm_val = torch.from_numpy(n0[s0_val_idx]).to(device) if n_val > 0 else None
         cp_val = torch.from_numpy(c0[s0_val_idx]).to(device) if n_val > 0 else None
         res_val = torch.from_numpy(r0[s0_val_idx]).to(device) if n_val > 0 else None
         bkt_val = torch.from_numpy(b0[s0_val_idx]).to(device) if (n_val > 0 and b0 is not None) else None
+
+        if config.auto_wdl_scale:
+            cp_parts: list[np.ndarray] = [c0[s0_train_idx]]
+            res_parts: list[np.ndarray] = [r0[s0_train_idx]]
+            target_cal = 500_000
+            if len(valid_shards) > 1:
+                per_sh = max(1, target_cal // len(valid_shards))
+                cp_parts = [cp_parts[0][:per_sh]]
+                res_parts = [res_parts[0][:per_sh]]
+                for sh, cnt, _ in valid_shards[1:]:
+                    take = min(cnt, per_sh)
+                    sel = rng.integers(0, cnt, size=take) if take < cnt else slice(None)
+                    cp_parts.append(np.asarray(np.load(sh["cp"], mmap_mode="r")[sel], dtype=np.int16))
+                    res_parts.append(np.asarray(np.load(sh["res"], mmap_mode="r")[sel], dtype=np.int8))
+            data_wdl_scale = fit_empirical_wdl_scale(
+                np.concatenate(cp_parts),
+                np.concatenate(res_parts),
+                init_scale=config.wdl_scale,
+                seed=config.seed,
+            )
+            print(
+                f"[nnue wdl-cal] fitted data_wdl_scale={data_wdl_scale:.1f} -> "
+                f"target_wdl_scale={student_wdl_scale:.1f}",
+                flush=True,
+            )
+        if config.bucket_balance_alpha > 0.0 and all("bucket" in sh for sh, _, _ in valid_shards):
+            bkt_counts = np.zeros(OUTPUT_BUCKETS, dtype=np.int64)
+            if b0 is not None:
+                bkt_counts += np.bincount(
+                    b0[s0_train_idx].astype(np.int64, copy=False), minlength=OUTPUT_BUCKETS
+                )[:OUTPUT_BUCKETS]
+            for sh, _, _ in valid_shards[1:]:
+                b_mm = np.load(sh["bucket"], mmap_mode="r")
+                bkt_counts += np.bincount(
+                    np.asarray(b_mm, dtype=np.int64), minlength=OUTPUT_BUCKETS
+                )[:OUTPUT_BUCKETS]
+            bkt_w_np = compute_bucket_balance_weights(
+                bkt_counts, config.bucket_balance_alpha, is_counts=True
+            )
+            bucket_weights_t = torch.from_numpy(bkt_w_np).to(device)
+            print(
+                f"[nnue bucket-bal] alpha={config.bucket_balance_alpha:.2f} "
+                f"weights={[round(float(x), 3) for x in bkt_w_np]}",
+                flush=True,
+            )
+
         del s0, n0, c0, r0, b0
         n_train = total_n - n_val
         batch_sz = config.batch_size
         steps_per_epoch = sum(
             max(1, ((cnt - (n_val if i == 0 else 0)) + batch_sz - 1) // batch_sz)
-            for i, (_, cnt) in enumerate(valid_shards)
+            for i, (_, cnt, _) in enumerate(valid_shards)
         )
 
     total_steps = max(1, epochs * steps_per_epoch)
@@ -2473,8 +2697,9 @@ def train_nnue_npy_dir(
     print(
         f"[nnue npy/{mode_tag}] {len(valid_shards)} shard(s), total={total_n:,} "
         f"(train={n_train:,}, val={n_val:,}), batch={batch_sz}, steps/ep={steps_per_epoch}, "
-        f"bf16={use_bf16}, factorizer={net.use_factorizer}, sched={config.lr_schedule}, "
-        f"blend={config.wdl_blend_start:.2f}->{config.wdl_blend_end:.2f}",
+        f"bf16={use_bf16}, bf16_ft={net.bf16_ft}, factorizer={net.use_factorizer}, "
+        f"sched={config.lr_schedule}, blend={config.wdl_blend_start:.2f}->{config.wdl_blend_end:.2f}, "
+        f"wdl_scale={data_wdl_scale:.1f}->{student_wdl_scale:.1f}",
         flush=True,
     )
 
@@ -2489,9 +2714,9 @@ def train_nnue_npy_dir(
                 vs = stm_val[v0:v1].to(dtype=torch.int32)
                 vn = ntm_val[v0:v1].to(dtype=torch.int32)
                 vb = bkt_val[v0:v1].long() if bkt_val is not None else None
-                vt = _compute_gpu_blended_wdl(cp_val[v0:v1], res_val[v0:v1], val_blend, config.wdl_scale)
+                vt = _compute_gpu_blended_wdl(cp_val[v0:v1], res_val[v0:v1], val_blend, data_wdl_scale)
                 v_cp = eval_net.forward_padded(vs, vn, vb, use_bf16=use_bf16)
-                v_pred = torch.sigmoid(v_cp / config.wdl_scale)
+                v_pred = torch.sigmoid(v_cp / student_wdl_scale)
                 val_sq.add_((v_pred - vt).square().sum())
         return float(val_sq.item()) / float(n_val)
 
@@ -2551,8 +2776,10 @@ def train_nnue_npy_dir(
                 )
 
             blend = _wdl_blend_at_step(global_step, total_steps, config)
-            tb = _compute_gpu_blended_wdl(cb, rb, blend, config.wdl_scale)
+            tb = _compute_gpu_blended_wdl(cb, rb, blend, data_wdl_scale)
             wb = _decode_weight_milli(wb_raw)
+            if bucket_weights_t is not None and bb is not None:
+                wb = wb * bucket_weights_t[bb]
 
             optimizer.zero_grad(set_to_none=True)
             if need_act:
@@ -2565,7 +2792,7 @@ def train_nnue_npy_dir(
                 eval_cp,
                 tb,
                 wb,
-                scale=config.wdl_scale,
+                scale=student_wdl_scale,
                 loss_power=config.loss_power,
                 hard_mine_beta=config.hard_mine_beta,
             )
@@ -2578,9 +2805,9 @@ def train_nnue_npy_dir(
                     assert teacher is not None
                     with torch.no_grad():
                         t_cp = teacher.forward_padded(sb, nb, bb, use_bf16=use_bf16)
-                        t_wdl = torch.sigmoid(t_cp / config.wdl_scale)
+                        t_wdl = torch.sigmoid(t_cp / data_wdl_scale)
                 lwf_loss = wdl_sigmoid_mse(
-                    eval_cp, t_wdl, wb, scale=config.wdl_scale, loss_power=2.0
+                    eval_cp, t_wdl, wb, scale=student_wdl_scale, loss_power=2.0
                 )
                 loss = loss + float(config.lwf_alpha) * lwf_loss
 
@@ -2591,7 +2818,7 @@ def train_nnue_npy_dir(
                     pair_fires.add_((act_s > 0.0).sum(dim=0, dtype=torch.float32))
                     pair_fires.add_((act_n > 0.0).sum(dim=0, dtype=torch.float32))
                     surp_mask = ((fb & FLAG_SURPRISE) != 0).float()
-                    err_abs = (torch.sigmoid(eval_cp.detach() / config.wdl_scale) - tb).abs()
+                    err_abs = (torch.sigmoid(eval_cp.detach() / student_wdl_scale) - tb).abs()
                     sw_vec = (surp_mask * err_abs).to(dtype=act_s.dtype)
                     surprise_energy.add_(torch.mv(act_s.t(), sw_vec))
                     surprise_energy.add_(torch.mv(act_n.t(), sw_vec))
@@ -2657,8 +2884,8 @@ def train_nnue_npy_dir(
         else:
             shard_order = rng.permutation(len(valid_shards))
             for s_pos, si in enumerate(shard_order):
-                sh, _ = valid_shards[int(si)]
-                s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh)
+                sh, _, dir_w = valid_shards[int(si)]
+                s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w)
                 if int(si) == 0 and n_val > 0:
                     s_a = s_a[s0_train_idx]
                     n_a = n_a[s0_train_idx]
@@ -3387,10 +3614,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Use BF16 autocast for dense FC layers on CUDA while keeping FT/loss in FP32 (default=enabled)",
     )
     parser.add_argument(
+        "--bf16-ft",
+        action="store_true",
+        default=False,
+        help="Cast effective FT table to BF16 during embedding_bag on CUDA when --bf16 is enabled (L2-resident on Blackwell)",
+    )
+    parser.add_argument(
         "--factorizer",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable 3-Tier Hierarchical Virtual Factorizer (PS + King-Zone + Threat-Type) for V5 (default=enabled)",
+    )
+    parser.add_argument(
+        "--wdl-scale",
+        type=float,
+        default=float(EVAL_SCALE),
+        help="Base logistic WDL centipawn scale (default=400.0)",
+    )
+    parser.add_argument(
+        "--auto-wdl-scale",
+        action="store_true",
+        default=False,
+        help="Fit empirical data_wdl_scale from (cp, res) before epoch 1 to cure eval scale inflation",
+    )
+    parser.add_argument(
+        "--target-wdl-scale",
+        type=float,
+        default=0.0,
+        help="Target student WDL centipawn scale (0.0=use --wdl-scale; e.g. 300.0 anchors +100cp near 58%% win)",
+    )
+    parser.add_argument(
+        "--bucket-balance-alpha",
+        type=float,
+        default=0.0,
+        help="Inverse-power output-bucket reweighting exponent in [0, 1] (0=disabled, e.g. 0.35 for endgame balance)",
+    )
+    parser.add_argument(
+        "--dir-weights",
+        type=str,
+        default=None,
+        help="Comma-separated positive replay weights matching input shard directories (e.g. 1.0,0.55,1.25)",
     )
     parser.add_argument(
         "--wdl-blend",
@@ -3478,6 +3741,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not all_inputs:
         parser.error("provide input shard paths, --npy-dir, or --train-npz/--data")
 
+    parsed_dir_weights: tuple[float, ...] | None = None
+    if args.dir_weights is not None:
+        raw_parts = [tok.strip() for tok in args.dir_weights.split(",") if tok.strip()]
+        try:
+            parsed_dir_weights = tuple(float(tok) for tok in raw_parts)
+        except ValueError as exc:
+            parser.error(f"invalid --dir-weights {args.dir_weights!r}: {exc}")
+        if len(parsed_dir_weights) != len(all_inputs):
+            parser.error(
+                f"--dir-weights has {len(parsed_dir_weights)} value(s), "
+                f"expected {len(all_inputs)} to match input shard paths"
+            )
+        if any(not math.isfinite(w) or w <= 0.0 for w in parsed_dir_weights):
+            parser.error(f"--dir-weights entries must be finite positive floats: {parsed_dir_weights}")
+
     npy_shards = discover_npy_shards(all_inputs)
     is_npy_mode = len(npy_shards) > 0
 
@@ -3496,6 +3774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=eff_batch,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        wdl_scale=args.wdl_scale,
         ema_decay=args.ema_decay,
         loss_power=args.loss_power,
         compile_model=args.compile,
@@ -3516,6 +3795,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         lwf_alpha=args.lwf_alpha,
         hard_mine_beta=args.hard_mine_beta,
         soup_k=args.soup_k,
+        auto_wdl_scale=args.auto_wdl_scale,
+        target_wdl_scale=args.target_wdl_scale,
+        bucket_balance_alpha=args.bucket_balance_alpha,
+        dir_weights=parsed_dir_weights,
+        bf16_ft=args.bf16_ft,
     )
     if arch == "v5":
         l1_size = args.l1_size if args.l1_size is not None else 1024
