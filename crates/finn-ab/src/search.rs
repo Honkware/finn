@@ -88,14 +88,13 @@ impl SharedHistory {
         side: usize,
         has_queens: usize,
         pawn_idx: usize,
-        residual: i32,
-        weight: i32,
+        bonus: i32,
     ) {
         let idx = Self::pawn_corr_idx(side, has_queens, pawn_idx);
+        let clamped = bonus.clamp(-HIST_MAX, HIST_MAX);
         let cur = self.pawn_corr[idx].load(Ordering::Relaxed) as i32;
-        let target = residual * 256;
-        let next = ((cur * (256 - weight) + target * weight) / 256)
-            .clamp(-16_384, 16_384) as i16;
+        let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
+            .clamp(-HIST_MAX, HIST_MAX) as i16;
         self.pawn_corr[idx].store(next, Ordering::Relaxed);
     }
 }
@@ -1948,7 +1947,10 @@ impl TacticalSearcher {
                 && eval_sum < 0
             {
                 depth = depth.saturating_add(1);
-            } else if depth >= 3 && self.last_reduction[ply] >= 2 && eval_sum > 170 {
+            } else if depth >= 3
+                && ((self.last_reduction[ply] >= 2 && eval_sum > 170)
+                    || (self.last_reduction[ply] <= 1 && eval_sum > 260))
+            {
                 depth = depth.saturating_sub(1);
             }
         }
@@ -2169,8 +2171,8 @@ impl TacticalSearcher {
             && excluded == Move::NONE
             && (((is_pv || cut_node)
                 && ((depth >= 3 && tt_move == Move::NONE)
-                    || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(3) < depth))))
-                || (!is_pv && !cut_node && depth >= 6 && tt_move == Move::NONE))
+                    || (depth >= 6 && tt_hit.is_some_and(|e| e.depth.saturating_add(2) < depth))))
+                || (!is_pv && !cut_node && depth >= 5 && tt_move == Move::NONE))
         {
             depth -= 1;
         }
@@ -2234,6 +2236,7 @@ impl TacticalSearcher {
         let mut tried_special = [Move::NONE; 3];
         let mut tried_special_len = 0usize;
         let mut had_legal_move = false;
+        let mut skip_quiets = false;
 
         'stages: for stage in 0..5 {
             if !use_staged && stage >= 2 {
@@ -2311,8 +2314,9 @@ impl TacticalSearcher {
                         && oracle_hit.is_none()
                         && best_score > -MATE_THRESHOLD
                         && moves_searched > 0
-                        && moves_searched >= lmp_limit
+                        && (skip_quiets || moves_searched >= lmp_limit)
                     {
+                        skip_quiets = true;
                         let mut kept = 0usize;
                         let slice = list.as_mut_slice();
                         for idx in 0..slice.len() {
@@ -2392,7 +2396,6 @@ impl TacticalSearcher {
                 }
             };
 
-            let mut skip_quiets = false;
             let mut move_idx = 0usize;
             while move_idx < len {
                 let mut picked_quiet_score: Option<i32> = None;
@@ -2560,7 +2563,7 @@ impl TacticalSearcher {
                     let pawn_h = self
                         .shared_hist
                         .load_pawn_hist(pawn_h_base + cur_pc12 * 64 + mv.to().index());
-                    main_h + cont_h + cont_h2 + cont_h4 + cont_h6 + pawn_h
+                    main_h + cont_h + cont_h2 + cont_h4 / 2 + cont_h6 / 2 + pawn_h
                 }
             } else {
                 0
@@ -2687,10 +2690,14 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
+                let tt_pv_fail_low = tt_pv
+                    && !is_pv
+                    && tt_hit.is_some_and(|e| score_from_tt(e.score, ply) <= alpha);
                 let r_1024 = if !is_tactical {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
                         - if is_pv { 512 } else { 0 }
+                        + if tt_pv_fail_low { 1024 } else { 0 }
                         + if !is_pv {
                             32 * self.laterality[ply] - 96
                         } else {
@@ -2856,7 +2863,8 @@ impl TacticalSearcher {
                 );
                 if reduction > 0 && score > alpha && !self.aborted {
                     self.last_reduction[ply + 1] = 0;
-                    let deeper = score > best_score + 50 + 2 * (new_depth as i32);
+                    let base_cmp = best_score.max(alpha);
+                    let deeper = score > base_cmp + 50 + 2 * (new_depth as i32);
                     let shallower = score < best_score + (new_depth as i32);
                     let research_depth = (new_depth as i32 + i32::from(deeper)
                         - i32::from(shallower))
@@ -2873,11 +2881,8 @@ impl TacticalSearcher {
                     );
                     if !self.aborted && !is_tactical && (score >= beta || score <= alpha) {
                         let rd = research_depth as i32;
-                        let delta = if score >= beta {
-                            (rd * rd * 12).min(1_536)
-                        } else {
-                            -(rd * rd * 12).min(1_536)
-                        };
+                        let mag = (180 * rd - 100).clamp(64, 1_536);
+                        let delta = if score >= beta { mag } else { -mag };
                         if prev_pc12 < 12 {
                             let idx = cont_hist_idx(
                                 prev_pc12 as usize,
@@ -2939,9 +2944,9 @@ impl TacticalSearcher {
                             self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         }
                         let hist_d = (depth as i32)
-                            + i32::from(!in_check && static_eval_here <= best_score);
-                        let bonus = (hist_d * hist_d * 16).min(2_048);
-                        let malus = (hist_d * hist_d * 18).min(2_304);
+                            + i32::from(!in_check && static_eval_here <= orig_alpha);
+                        let bonus = (240 * hist_d - 140).clamp(64, 2_048);
+                        let malus = (260 * hist_d - 140).clamp(64, 2_304);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
                                 self.killers[ply][1] = self.killers[ply][0];
@@ -3129,7 +3134,7 @@ impl TacticalSearcher {
         {
             let (p_from, p_ft, p_tt) = self.move_quiet_meta[ply];
             if p_from < 64 {
-                let fl_bonus = ((depth as i32) * (depth as i32) * 6).min(640);
+                let fl_bonus = (140 * (depth as i32) - 100).clamp(48, 800);
                 let prev_side = (prev_pc12 / 6) as usize;
                 let prev_p6 = (prev_pc12 % 6) as usize;
                 update_hist_i16(
@@ -3158,29 +3163,24 @@ impl TacticalSearcher {
                 && residual_aligns
             {
                 let residual = (best_score - static_eval_here).clamp(-1_024, 1_024);
-                let weight =
-                    ((depth as i32) * (depth as i32) + 2 * (depth as i32) + 1).min(128);
+                let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 4).clamp(-4_096, 4_096);
                 self.shared_hist
-                    .update_pawn_corr(side_i, has_queens, pawn_idx, residual, weight);
-                let np_weight = (weight * 3 / 4).max(1);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], residual, np_weight);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], residual, np_weight);
-                update_corr_entry(&mut self.major_corr[side_i][major_idx], residual, np_weight);
-                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], residual, np_weight);
+                    .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
+                let np_bonus = (corr_bonus * 3) / 4;
+                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], np_bonus);
+                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], np_bonus);
+                update_corr_entry(&mut self.major_corr[side_i][major_idx], np_bonus);
+                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], np_bonus);
                 if prev_pc12 < 12 {
-                    let c_weight = (weight / 2).max(1);
                     update_corr_entry(
                         &mut self.cont_corr[prev_pc12 as usize][prev_to],
-                        residual,
-                        c_weight,
+                        corr_bonus / 2,
                     );
                 }
                 if prev2_pc12 < 12 {
-                    let c2_weight = (weight * 3 / 8).max(1);
                     update_corr_entry(
                         &mut self.cont_corr2[prev2_pc12 as usize][prev2_to],
-                        residual,
-                        c2_weight,
+                        (corr_bonus * 3) / 8,
                     );
                 }
             }
@@ -3349,6 +3349,38 @@ impl TacticalSearcher {
             }
             if qs_ply >= MAX_QS_PLY {
                 return stand_pat;
+            }
+            if ply > 0 && qs_ply > 0 && alpha.abs() < MATE_THRESHOLD {
+                let them_bb = pos.color_bb[pos.side.flip().index()];
+                let max_cap = if (them_bb & pos.piece_bb[Piece::Queen.index()]) != 0 {
+                    SEE_VALUES[Piece::Queen.index()]
+                } else if (them_bb & pos.piece_bb[Piece::Rook.index()]) != 0 {
+                    SEE_VALUES[Piece::Rook.index()]
+                } else if (them_bb
+                    & (pos.piece_bb[Piece::Bishop.index()] | pos.piece_bb[Piece::Knight.index()]))
+                    != 0
+                {
+                    SEE_VALUES[Piece::Bishop.index()]
+                } else {
+                    SEE_VALUES[Piece::Pawn.index()]
+                };
+                let promo_rank = if pos.side == Color::White {
+                    0x00FF_0000_0000_0000u64
+                } else {
+                    0x0000_0000_0000_FF00u64
+                };
+                let promo_bonus = if (pos.color_bb[pos.side.index()]
+                    & pos.piece_bb[Piece::Pawn.index()]
+                    & promo_rank)
+                    != 0
+                {
+                    850
+                } else {
+                    0
+                };
+                if stand_pat + max_cap + promo_bonus + 200 < alpha {
+                    return stand_pat;
+                }
             }
         }
 
@@ -3611,7 +3643,7 @@ impl TacticalSearcher {
             } else {
                 0
             };
-            out_scores[i] = (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
+            out_scores[i] = (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 / 2 + cont_h6 / 2)
                 .clamp(-400_000, 400_000);
         }
     }
@@ -3756,7 +3788,7 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
-                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 + cont_h6)
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 / 2 + cont_h6 / 2)
                     .clamp(-400_000, 400_000)
             };
 
@@ -4148,11 +4180,8 @@ fn minor_corr_idx(pos: &Position, color: Color) -> usize {
 }
 
 #[inline]
-fn update_corr_entry(entry: &mut i16, residual: i32, weight: i32) {
-    let old = *entry as i32;
-    let target = (residual * 256).clamp(-HIST_MAX, HIST_MAX);
-    let updated = (old * (256 - weight) + target * weight) / 256;
-    *entry = updated.clamp(-HIST_MAX, HIST_MAX) as i16;
+fn update_corr_entry(entry: &mut i16, bonus: i32) {
+    update_hist_i16(entry, bonus);
 }
 
 #[cfg(test)]
@@ -4192,6 +4221,29 @@ mod smp_tests {
                 assert!(tbl[d][m] <= tbl[d][m + 1]);
             }
         }
+    }
+
+    #[test]
+    fn oracle_corrhist_gravity_no_self_erasure() {
+        let sh = SharedHistory::new();
+        let mut entry = 0i16;
+        let mut prev = 0i32;
+        for _ in 0..16 {
+            let cur_cp = sh.load_pawn_corr(0, 1, 7) / 256;
+            let residual = 120 - cur_cp;
+            let bonus = (residual * 9 * 4).clamp(-4_096, 4_096);
+            sh.update_pawn_corr(0, 1, 7, bonus);
+            update_corr_entry(&mut entry, bonus);
+            let now = sh.load_pawn_corr(0, 1, 7);
+            assert_eq!(now, entry as i32, "shared and local corrhist gravity must match");
+            assert!(now >= prev, "corrhist regressed from {prev} to {now}");
+            prev = now;
+        }
+        assert!(prev > 8_000, "expected strong convergence, got {prev}");
+        sh.update_pawn_corr(0, 1, 7, 0);
+        update_corr_entry(&mut entry, 0);
+        assert_eq!(sh.load_pawn_corr(0, 1, 7), prev);
+        assert_eq!(entry as i32, prev);
     }
 
     #[test]

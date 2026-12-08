@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use finn_core::Move;
 
@@ -36,15 +36,25 @@ pub struct TtEntry {
     pub was_pv: bool,
 }
 
-#[repr(C, align(16))]
-struct TtSlot {
-    key_xor: AtomicU64,
-    data: AtomicU64,
+const CLUSTER_SLOTS: usize = 6;
+
+#[inline]
+fn tt_tag16(hash: u64) -> u16 {
+    // Mix lower 32 bits asymmetrically so the tag stays orthogonal to top-bit fast-range cluster indexing up to 256 GiB.
+    (hash as u16) ^ ((hash >> 16) as u16).rotate_left(5)
+}
+
+#[inline]
+fn fold_data16(data: u64) -> u16 {
+    let x = data ^ (data >> 32);
+    (x as u16) ^ ((x >> 16) as u16)
 }
 
 #[repr(C, align(64))]
 struct TtCluster {
-    slots: [TtSlot; 4],
+    keys: [AtomicU16; CLUSTER_SLOTS],
+    _pad: [u16; 2],
+    data: [AtomicU64; CLUSTER_SLOTS],
 }
 
 const _: () = assert!(std::mem::size_of::<TtCluster>() == 64);
@@ -58,7 +68,7 @@ unsafe extern "C" {
 #[cfg(target_os = "linux")]
 const MADV_HUGEPAGE_ADVISORY: std::ffi::c_int = 14;
 
-/// Lockless XOR-verified 4-way cache-line-clustered power-of-two transposition table.
+/// Lockless XOR-verified 6-way cache-line-clustered transposition table.
 pub struct TranspositionTable {
     clusters: Box<[TtCluster]>,
     generation: AtomicU8,
@@ -86,8 +96,8 @@ impl TranspositionTable {
         let cluster_bytes = std::mem::size_of::<TtCluster>();
         let len = (requested_bytes / cluster_bytes).max(256);
         let layout = std::alloc::Layout::array::<TtCluster>(len).expect("TT layout overflow");
-        // SAFETY: `TtCluster` is `#[repr(C, align(64))]` containing only `AtomicU64` words;
-        // zeroed memory represents empty slots (`key_xor = 0, data = 0`), and `Vec::from_raw_parts`
+        // SAFETY: `TtCluster` is `#[repr(C, align(64))]` containing only atomic integers and padding;
+        // zeroed memory represents empty slots (`keys = 0, data = 0`), and `Vec::from_raw_parts`
         // matches the exact allocation layout for subsequent `into_boxed_slice` deallocation.
         let clusters: Box<[TtCluster]> = unsafe {
             let ptr = std::alloc::alloc_zeroed(layout).cast::<TtCluster>();
@@ -121,9 +131,9 @@ impl TranspositionTable {
         let workers = threads.clamp(1, 64).min(self.clusters.len().max(1));
         if workers <= 1 || self.clusters.len() < 4096 {
             for cluster in self.clusters.iter() {
-                for slot in &cluster.slots {
-                    slot.key_xor.store(0, Ordering::Relaxed);
-                    slot.data.store(0, Ordering::Relaxed);
+                for i in 0..CLUSTER_SLOTS {
+                    cluster.keys[i].store(0, Ordering::Relaxed);
+                    cluster.data[i].store(0, Ordering::Relaxed);
                 }
             }
         } else {
@@ -132,9 +142,9 @@ impl TranspositionTable {
                 for chunk in self.clusters.chunks(chunk_size) {
                     s.spawn(move || {
                         for cluster in chunk {
-                            for slot in &cluster.slots {
-                                slot.key_xor.store(0, Ordering::Relaxed);
-                                slot.data.store(0, Ordering::Relaxed);
+                            for i in 0..CLUSTER_SLOTS {
+                                cluster.keys[i].store(0, Ordering::Relaxed);
+                                cluster.data[i].store(0, Ordering::Relaxed);
                             }
                         }
                     });
@@ -151,7 +161,7 @@ impl TranspositionTable {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.clusters.len() * 4
+        self.clusters.len() * CLUSTER_SLOTS
     }
 
     #[inline]
@@ -176,10 +186,14 @@ impl TranspositionTable {
     #[inline]
     pub fn probe(&self, hash: u64) -> Option<TtEntry> {
         let cluster = &self.clusters[self.cluster_idx(hash)];
-        for slot in &cluster.slots {
-            let key_xor = slot.key_xor.load(Ordering::Relaxed);
-            let data = slot.data.load(Ordering::Relaxed);
-            if data != 0 && (key_xor ^ data) == hash {
+        let tag = tt_tag16(hash);
+        for i in 0..CLUSTER_SLOTS {
+            let data = cluster.data[i].load(Ordering::Relaxed);
+            if data == 0 {
+                continue;
+            }
+            let key_xor = cluster.keys[i].load(Ordering::Relaxed);
+            if (key_xor ^ fold_data16(data)) == tag {
                 let bound = ProbeBound::from_bits(((data >> 40) & 0x03) as u8)?;
                 return Some(TtEntry {
                     best_move: Move((data & 0xFFFF) as u16),
@@ -207,6 +221,7 @@ impl TranspositionTable {
         was_pv: bool,
     ) {
         let cluster = &self.clusters[self.cluster_idx(hash)];
+        let tag = tt_tag16(hash);
         let age = self.generation.load(Ordering::Relaxed) & 0x1F;
 
         let mut target_idx = 0usize;
@@ -214,16 +229,16 @@ impl TranspositionTable {
         let mut lowest_priority = i32::MAX;
         let mut mv_to_store = best_move;
 
-        for (i, slot) in cluster.slots.iter().enumerate() {
-            let old_key_xor = slot.key_xor.load(Ordering::Relaxed);
-            let old_data = slot.data.load(Ordering::Relaxed);
+        for i in 0..CLUSTER_SLOTS {
+            let old_data = cluster.data[i].load(Ordering::Relaxed);
             if old_data == 0 {
                 if first_empty.is_none() {
                     first_empty = Some(i);
                 }
                 continue;
             }
-            let same_key = (old_key_xor ^ old_data) == hash;
+            let old_key_xor = cluster.keys[i].load(Ordering::Relaxed);
+            let same_key = (old_key_xor ^ fold_data16(old_data)) == tag;
             let old_depth = ((old_data >> 32) & 0xFF) as u8;
             let old_age = ((old_data >> 42) & 0x1F) as u8;
             let old_bound = ((old_data >> 40) & 0x03) as u8;
@@ -245,8 +260,8 @@ impl TranspositionTable {
                     let old_mv = Move((old_data & 0xFFFF) as u16);
                     if old_mv == Move::NONE && best_move != Move::NONE {
                         let patched = (old_data & !0xFFFFu64) | (best_move.0 as u64);
-                        slot.data.store(patched, Ordering::Relaxed);
-                        slot.key_xor.store(hash ^ patched, Ordering::Relaxed);
+                        cluster.data[i].store(patched, Ordering::Relaxed);
+                        cluster.keys[i].store(tag ^ fold_data16(patched), Ordering::Relaxed);
                     }
                     return;
                 }
@@ -287,9 +302,8 @@ impl TranspositionTable {
             | ((u64::from(was_pv)) << 47)
             | ((packed_eval as u64) << 48);
 
-        let slot = &cluster.slots[target_idx];
-        slot.data.store(data, Ordering::Relaxed);
-        slot.key_xor.store(hash ^ data, Ordering::Relaxed);
+        cluster.data[target_idx].store(data, Ordering::Relaxed);
+        cluster.keys[target_idx].store(tag ^ fold_data16(data), Ordering::Relaxed);
     }
 }
 
@@ -336,6 +350,49 @@ mod tests {
         tt.store(h, Move(888), 80, 2, ProbeBound::Lower, 45, false);
         let entry2 = tt.probe(h).expect("entry present");
         assert_eq!(entry2.best_move, Move(777));
+    }
+
+    #[test]
+    fn oracle_six_slot_tt_roundtrip_and_orthogonality() {
+        let tt = TranspositionTable::new(1);
+        assert_eq!(tt.len() % CLUSTER_SLOTS, 0);
+        let clusters = tt.len() / CLUSTER_SLOTS;
+        assert_eq!(clusters, (1024 * 1024) / 64);
+
+        // Verify 6 distinct hashes sharing the exact same top-bit cluster index all coexist cleanly.
+        let mut same_cluster = Vec::new();
+        let target_cluster = tt.cluster_idx(0xABCD_0000_0000_0000u64);
+        let mut h = 0xABCD_0000_0000_0001u64;
+        while same_cluster.len() < CLUSTER_SLOTS {
+            if tt.cluster_idx(h) == target_cluster {
+                same_cluster.push(h);
+            }
+            h = h.wrapping_add(0x0001_0001_0001u64);
+        }
+        for (i, &key) in same_cluster.iter().enumerate() {
+            let bound = match i % 3 {
+                0 => ProbeBound::Exact,
+                1 => ProbeBound::Lower,
+                _ => ProbeBound::Upper,
+            };
+            tt.store(
+                key,
+                Move(100 + i as u16),
+                -250 + (i as i32) * 90,
+                4 + i as u8,
+                bound,
+                -100 + (i as i32) * 45,
+                i % 2 == 0,
+            );
+        }
+        for (i, &key) in same_cluster.iter().enumerate() {
+            let e = tt.probe(key).expect("6-slot cluster entry present");
+            assert_eq!(e.best_move, Move(100 + i as u16));
+            assert_eq!(e.score, -250 + (i as i16) * 90);
+            assert_eq!(e.depth, 4 + i as u8);
+            assert_eq!(e.static_eval, -100 + (i as i16) * 45);
+            assert_eq!(e.was_pv, i % 2 == 0);
+        }
     }
 }
 

@@ -567,12 +567,12 @@ fn game6_rf1_tactic_found_at_depth6() {
 #[test]
 fn four_way_tt_cluster_and_non_thrashing_probe() {
     let tt = Arc::new(TranspositionTable::new(1));
-    let cluster_count = tt.len() / 4;
+    let cluster_count = tt.len() / 6;
     let stride = cluster_count as u64;
     let base_hash = 0x1234_5678_9ABC_0007u64;
 
-    // 4 distinct keys landing in the exact same cluster must all coexist simultaneously.
-    for i in 0..4u64 {
+    // 6 distinct keys landing in the exact same cluster must all coexist simultaneously.
+    for i in 0..6u64 {
         let h = base_hash.wrapping_add(i.wrapping_mul(stride));
         tt.store(
             h,
@@ -584,9 +584,9 @@ fn four_way_tt_cluster_and_non_thrashing_probe() {
             i == 0,
         );
     }
-    for i in 0..4u64 {
+    for i in 0..6u64 {
         let h = base_hash.wrapping_add(i.wrapping_mul(stride));
-        let entry = tt.probe(h).expect("all 4 colliding cluster entries must coexist");
+        let entry = tt.probe(h).expect("all 6 colliding cluster entries must coexist");
         assert_eq!(entry.score, 100 + i as i16 * 50);
         assert_eq!(entry.depth, 8 + i as u8);
         assert_eq!(entry.was_pv, i == 0);
@@ -597,12 +597,13 @@ fn four_way_tt_cluster_and_non_thrashing_probe() {
     let mut s = TacticalSearcher::new(weights, Arc::clone(&tt));
     let stop = AtomicBool::new(false);
     let pos = Position::startpos();
-    let _ = s.probe_tactical(&pos, 3, 2_000, &stop);
-    // A depth-0 store on the same key must NOT overwrite our depth-11 entry of the same generation.
-    let deep_hash = base_hash.wrapping_add(3u64.wrapping_mul(stride));
+    let probe = s.probe_tactical(&pos, 3, 2_000, &stop);
+    assert!(probe.nodes > 0);
+    // A depth-0 store on the same key must NOT overwrite our depth-13 entry of the same generation.
+    let deep_hash = base_hash.wrapping_add(5u64.wrapping_mul(stride));
     tt.store(deep_hash, Move(99), -500, 0, finn_ab::ProbeBound::Upper, 0, false);
     let kept = tt.probe(deep_hash).expect("deep entry preserved");
-    assert_eq!(kept.depth, 11, "probe_tactical must not advance TT generation and allow depth-0 overwrite");
+    assert_eq!(kept.depth, 13, "probe_tactical must not advance TT generation and allow depth-0 overwrite");
 }
 
 #[test]
