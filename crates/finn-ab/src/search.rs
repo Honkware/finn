@@ -120,20 +120,20 @@ struct SearchParams {
 impl SearchParams {
     fn from_env() -> Self {
         let mut p = Self {
-            rfp_d: 86,
-            rfp_imp: 62,
-            rfp_ow: 22,
-            razor_d: 265,
-            nmp_div: 240,
-            probcut_m: 240,
+            rfp_d: 72,
+            rfp_imp: 52,
+            rfp_ow: 18,
+            razor_d: 220,
+            nmp_div: 200,
+            probcut_m: 200,
             lmr_hist_div: 16_000,
-            lmr_cut: 1344,
-            lmr_noimp: 768,
-            fp_base: 140,
-            fp_d: 102,
+            lmr_cut: 1920,
+            lmr_noimp: 1024,
+            fp_base: 115,
+            fp_d: 85,
             hist_prune_m: 2_800,
-            see_quiet_m: 28,
-            see_cap_m: 115,
+            see_quiet_m: 22,
+            see_cap_m: 95,
         };
         if let Ok(raw) = std::env::var("FINN_TUNE_PARAMS") {
             for item in raw.split(',') {
@@ -243,7 +243,6 @@ pub struct TacticalSearcher {
     cont_corr: Box<[[i16; 64]; 12]>,
     cont_corr2: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
-    oracle_res: [i16; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     cutoff_cnt: [u8; MAX_PLY + 4],
     last_reduction: [u8; MAX_PLY + 4],
@@ -344,7 +343,6 @@ impl TacticalSearcher {
             cont_corr,
             cont_corr2,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
-            oracle_res: [0; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             cutoff_cnt: [0; MAX_PLY + 4],
             last_reduction: [0; MAX_PLY + 4],
@@ -738,7 +736,6 @@ impl TacticalSearcher {
             self.killers = [[Move::NONE; 2]; MAX_PLY];
             self.excluded_moves = [Move::NONE; MAX_PLY + 4];
             self.static_evals = [EVAL_NONE; MAX_PLY + 4];
-            self.oracle_res = [0; MAX_PLY + 4];
             self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
             self.move_to = [0; MAX_PLY + 4];
             self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
@@ -917,7 +914,6 @@ impl TacticalSearcher {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
         self.static_evals = [EVAL_NONE; MAX_PLY + 4];
-        self.oracle_res = [0; MAX_PLY + 4];
         self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
         self.move_to = [0; MAX_PLY + 4];
         self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
@@ -1142,7 +1138,6 @@ impl TacticalSearcher {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
         self.static_evals = [EVAL_NONE; MAX_PLY + 4];
-        self.oracle_res = [0; MAX_PLY + 4];
         self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
         self.move_to = [0; MAX_PLY + 4];
         self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
@@ -1315,7 +1310,6 @@ impl TacticalSearcher {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         self.excluded_moves = [Move::NONE; MAX_PLY + 4];
         self.static_evals = [EVAL_NONE; MAX_PLY + 4];
-        self.oracle_res = [0; MAX_PLY + 4];
         self.move_piece12 = [NO_PREV_PIECE; MAX_PLY + 4];
         self.move_to = [0; MAX_PLY + 4];
         self.move_quiet_meta = [(255, 0, 0); MAX_PLY + 4];
@@ -1887,9 +1881,8 @@ impl TacticalSearcher {
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
-        let mut static_eval_here = corrected_eval;
+        let static_eval_here = corrected_eval;
         self.static_evals[ply] = static_eval_here;
-        self.oracle_res[ply] = 0;
 
         // Asynchronous Blackwell interior oracle: single-cache-line probe + drop-on-full enqueue.
         let oracle_hit = if !in_check
@@ -1937,25 +1930,6 @@ impl TacticalSearcher {
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
             corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
-            static_eval_here = corrected_eval;
-            self.static_evals[ply] = static_eval_here;
-            self.oracle_res[ply] = gpu_res as i16;
-        } else if self.oracle.is_some()
-            && !in_check
-            && ply >= 1
-            && self.oracle_cfg.val_clamp_cp > 0
-            && corrected_eval != EVAL_NONE
-            && corrected_eval.abs() < 900
-        {
-            let parent_res = self.oracle_res[ply - 1] as i32;
-            let inherited = (-parent_res * 45) / 100;
-            if inherited.abs() >= 12 {
-                corrected_eval =
-                    (corrected_eval + inherited).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
-                static_eval_here = corrected_eval;
-                self.static_evals[ply] = static_eval_here;
-                self.oracle_res[ply] = inherited as i16;
-            }
         }
 
         // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
@@ -2010,11 +1984,11 @@ impl TacticalSearcher {
             && self.static_evals[ply - 1] != EVAL_NONE
             && static_eval_here + self.static_evals[ply - 1] > 1;
 
-        // Reverse futility pruning (static null move) on non-PV nodes up to depth 10.
+        // Reverse futility pruning (static null move) on non-PV nodes up to depth 11.
         if !is_pv
             && !in_check
             && excluded == Move::NONE
-            && depth <= 10
+            && depth <= 11
             && beta.abs() < MATE_THRESHOLD
         {
             let rfp_margin = (self.params.rfp_d * (depth as i32)
@@ -2022,7 +1996,7 @@ impl TacticalSearcher {
                 - if opponent_worsening { self.params.rfp_ow } else { 0 }
                 + if tt_pv { 25 } else { 0 }
                 + (corr_abs / 4).min(80))
-            .max(50);
+            .max(40);
             if corrected_eval - rfp_margin >= beta {
                 return (corrected_eval + beta) / 2;
             }
@@ -2057,7 +2031,7 @@ impl TacticalSearcher {
         {
             let r = 3
                 + depth / 3
-                + ((corrected_eval - beta) / self.params.nmp_div).clamp(0, 3) as u8;
+                + ((corrected_eval - beta) / self.params.nmp_div).clamp(0, 6) as u8;
             let undo = pos.make_null_move();
             self.tt.prefetch(pos.hash);
             self.mark_acc_null(ply + 1, *pos);
@@ -2083,7 +2057,7 @@ impl TacticalSearcher {
                 return 0;
             }
             if score >= beta && score > -MATE_THRESHOLD {
-                let verified = if depth >= 12 && self.nmp_min_ply == 0 {
+                let verified = if depth >= 14 && self.nmp_min_ply == 0 {
                     let v_depth = depth.saturating_sub(1 + r);
                     self.nmp_min_ply = ply + (3 * (v_depth as usize)) / 4;
                     let v = self.pvs(
@@ -2181,7 +2155,7 @@ impl TacticalSearcher {
                             pos.hash,
                             mv,
                             score_to_tt(pc_score, ply),
-                            pc_depth.saturating_add(1),
+                            pc_depth.saturating_add(2),
                             ProbeBound::Lower,
                             raw_static_eval,
                             tt_pv,
@@ -2637,13 +2611,13 @@ impl TacticalSearcher {
                     if se_score < singular_beta {
                         if !is_pv
                             && !is_tactical
-                            && se_score < singular_beta - 195
+                            && se_score < singular_beta - 160
                             && self.double_exts[ply] < 6
                         {
                             extension = 3;
                         } else if !is_pv
                             && !is_tactical
-                            && se_score < singular_beta - 40
+                            && se_score < singular_beta - 32
                             && self.double_exts[ply] < 6
                         {
                             extension = 2;
@@ -2742,6 +2716,7 @@ impl TacticalSearcher {
                         } else {
                             0
                         }
+                        + if !is_pv && tt_move == Move::NONE { 768 } else { 0 }
                         - if opponent_worsening { 256 } else { 0 }
                         - if is_killer_or_cm { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
@@ -2777,6 +2752,7 @@ impl TacticalSearcher {
                         - if tt_pv { 768 } else { 0 }
                         + if cut_node { 1024 } else { 0 }
                         + if !improving && ply >= 2 { 512 } else { 0 }
+                        + if !is_pv && tt_move == Move::NONE { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
                         - if in_check { 512 } else { 0 }
                         - (cap_h * 1024 / self.params.lmr_hist_div).clamp(-1536, 1536)
@@ -2799,7 +2775,7 @@ impl TacticalSearcher {
                         {
                             continue;
                         }
-                        if lmr_depth <= 8
+                        if lmr_depth <= 10
                             && alpha.abs() < MATE_THRESHOLD
                             && corrected_eval
                                 + self.params.fp_base
@@ -2892,16 +2868,14 @@ impl TacticalSearcher {
                     true,
                     stop,
                 );
-                let mut pv_depth = new_depth;
                 if reduction > 0 && score > alpha && !self.aborted {
                     self.last_reduction[ply + 1] = 0;
                     let base_cmp = best_score.max(alpha);
                     let deeper = score > base_cmp + 50 + 2 * (new_depth as i32);
-                    let shallower = !is_pv && score < best_score + (new_depth as i32);
+                    let shallower = score < best_score + (new_depth as i32);
                     let research_depth = (new_depth as i32 + i32::from(deeper)
                         - i32::from(shallower))
                     .clamp(1, 120) as u8;
-                    pv_depth = research_depth.max(new_depth);
                     score = -self.pvs(
                         pos,
                         ply + 1,
@@ -2947,7 +2921,7 @@ impl TacticalSearcher {
                 }
                 if score > alpha && score < beta && !self.aborted {
                     self.last_reduction[ply + 1] = 0;
-                    score = -self.pvs(pos, ply + 1, pv_depth, -beta, -alpha, true, false, stop);
+                    score = -self.pvs(pos, ply + 1, new_depth, -beta, -alpha, true, false, stop);
                 }
             }
 
@@ -3855,7 +3829,7 @@ fn lmr_table_1024() -> &'static [[i32; 64]; 64] {
         let mut t = [[0i32; 64]; 64];
         for (d, row) in t.iter_mut().enumerate().skip(1) {
             for (m, cell) in row.iter_mut().enumerate().skip(1) {
-                let raw = (0.80 + (d as f64).ln() * (m as f64).ln() / 2.35) * 1024.0;
+                let raw = (0.80 + (d as f64).ln() * (m as f64).ln() / 2.00) * 1024.0;
                 *cell = (raw as i32).max(0);
             }
         }
@@ -4308,30 +4282,6 @@ mod smp_tests {
             }
             assert!(QUIET_MALUS_DECAY[i] > 0);
         }
-    }
-
-    #[test]
-    fn oracle_residual_propagates_and_decays_across_plies() {
-        let weights = Arc::new(NnueWeights::bootstrap());
-        let tt = Arc::new(TranspositionTable::new(4));
-        let oracle = Arc::new(InteriorOracle::new(2));
-        let pos = Position::startpos();
-        // Inject a strong positive GPU residual at the root only; children have no oracle entry.
-        oracle.store(pos.hash, 380, 0.12, 1.0, 1, &[]);
-
-        let mut searcher = TacticalSearcher::new(weights, tt);
-        searcher.set_oracle(Some(oracle));
-        let stop = AtomicBool::new(false);
-        let probe = searcher.probe_tactical(&pos, 3, 250_000, &stop);
-        assert!(probe.depth >= 3);
-        let r0 = searcher.oracle_res[0] as i32;
-        let r1 = searcher.oracle_res[1] as i32;
-        assert!(r0 > 40, "expected positive root oracle residual, got {r0}");
-        assert_eq!(
-            r1,
-            (-r0 * 45) / 100,
-            "child ply must inherit -45% sign-flipped root oracle residual: r0={r0}, r1={r1}"
-        );
     }
 }
 
