@@ -428,6 +428,44 @@ impl InteriorOracle {
         total
     }
 
+    /// Disjoint SPSC ring drain for multi-GPU feeder `gpu_id` out of `num_gpus`.
+    /// Each GPU thread exclusively consumes rings `tid % num_gpus == gpu_id`, preserving SPSC safety.
+    pub fn drain_batch_sharded(
+        &self,
+        num_threads: usize,
+        gpu_id: usize,
+        num_gpus: usize,
+        out: &mut Vec<Position>,
+        max_batch: usize,
+    ) -> usize {
+        let ng = num_gpus.max(1);
+        if ng == 1 {
+            return self.drain_batch(num_threads, out, max_batch);
+        }
+        out.clear();
+        let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
+        if gpu_id >= nt {
+            return 0;
+        }
+        let owned = ((nt - 1 - gpu_id) / ng) + 1;
+        let start = (self.drain_cursor.fetch_add(1, Ordering::Relaxed) as usize) % owned;
+        let mut total = 0usize;
+        for pass_cap in [4usize, max_batch] {
+            for off in 0..owned {
+                if total >= max_batch {
+                    return total;
+                }
+                let tid = gpu_id + ((start + off) % owned) * ng;
+                let want = (max_batch - total).min(pass_cap);
+                total += self.rings[tid].pop_into(out, want);
+            }
+            if total == 0 || total >= max_batch {
+                break;
+            }
+        }
+        total
+    }
+
     /// Stores a GPU evaluation + top-10 priors into the 64-byte seqlock slot and clears in-flight bit.
     #[inline]
     pub fn store(
@@ -575,5 +613,46 @@ mod tests {
             let back = wdl_q_to_cp(q) as i32;
             assert!((back - cp).abs() <= 1, "cp={cp}, q={q}, back={back}");
         }
+    }
+
+    #[test]
+    fn oracle_sharded_drain_disjoint_and_complete() {
+        let oracle = InteriorOracle::new(1);
+        let mut root = Position::startpos();
+        let mut moves = MoveList::new();
+        root.generate_legal_moves(&mut moves);
+        let slice = moves.as_slice();
+        let mut expected_owner = std::collections::HashMap::new();
+        for tid in 0..16usize {
+            let mv = slice[tid % slice.len()];
+            let mut pos = root;
+            pos.make_move(mv);
+            if tid >= slice.len() {
+                // Make a distinct second ply for threads >= 16 if needed, ensure all 16 hashes are unique.
+                let mut m2 = MoveList::new();
+                pos.generate_legal_moves(&mut m2);
+                pos.make_move(m2.as_slice()[(tid + 1) % m2.len()]);
+            }
+            if oracle.try_enqueue(tid, &pos) {
+                expected_owner.insert(pos.hash, tid % 8);
+            }
+        }
+        assert_eq!(expected_owner.len(), 16);
+
+        let mut seen_all = std::collections::HashSet::new();
+        for gpu_id in 0..8usize {
+            let mut batch = Vec::new();
+            let got = oracle.drain_batch_sharded(16, gpu_id, 8, &mut batch, 32);
+            assert_eq!(got, batch.len());
+            for pos in &batch {
+                assert_eq!(
+                    expected_owner.get(&pos.hash).copied(),
+                    Some(gpu_id),
+                    "position drained by wrong GPU feeder {gpu_id}"
+                );
+                assert!(seen_all.insert(pos.hash), "duplicate position drained across GPUs");
+            }
+        }
+        assert_eq!(seen_all.len(), expected_owner.len());
     }
 }

@@ -2311,7 +2311,6 @@ impl TacticalSearcher {
                         (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
                     if !is_pv
                         && !in_check
-                        && oracle_hit.is_none()
                         && best_score > -MATE_THRESHOLD
                         && moves_searched > 0
                         && (skip_quiets || moves_searched >= lmp_limit)
@@ -2321,7 +2320,10 @@ impl TacticalSearcher {
                         let slice = list.as_mut_slice();
                         for idx in 0..slice.len() {
                             let mv = slice[idx];
-                            if pos.move_gives_check(mv) {
+                            if pos.move_gives_check(mv)
+                                || oracle_hit
+                                    .is_some_and(|h| h.move_prior(mv, pos.side) >= HIGH_PRIOR_THRESHOLD)
+                            {
                                 slice[kept] = mv;
                                 kept += 1;
                             }
@@ -2442,7 +2444,7 @@ impl TacticalSearcher {
                         candidate
                     }
                     3 => {
-                        if skip_quiets && oracle_hit.is_none() {
+                        if skip_quiets {
                             let candidate = list.as_slice()[move_idx];
                             move_idx += 1;
                             if candidate == excluded
@@ -2451,10 +2453,15 @@ impl TacticalSearcher {
                             {
                                 continue;
                             }
-                            if !pos.move_gives_check(candidate) {
-                                continue;
+                            let keep_prior = oracle_hit.is_some_and(|h| {
+                                h.move_prior(candidate, pos.side) >= HIGH_PRIOR_THRESHOLD
+                            });
+                            if !keep_prior {
+                                if !pos.move_gives_check(candidate) {
+                                    continue;
+                                }
+                                prechecked_gives_check = Some(true);
                             }
-                            prechecked_gives_check = Some(true);
                             candidate
                         } else {
                             pick_best_move(

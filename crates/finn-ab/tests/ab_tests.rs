@@ -817,5 +817,58 @@ fn oracle_fifty_move_checkmate_precedence() {
     assert_eq!(draw_probe.score_cp, 0, "non-mate halfmove 100 must score as 0 draw: {draw_probe:?}");
 }
 
+#[test]
+fn oracle_hit_preserves_high_prior_without_disabling_lmp() {
+    let weights = Arc::new(NnueWeights::bootstrap());
+    let stop = AtomicBool::new(false);
+    // Quiets-rich tactical middlegame (same position verified in priors test): d5c7 / d1e1.
+    let pos = Position::from_fen("r3k3/ppp2ppp/8/3N4/8/8/PPP2PPP/3R2K1 w - - 0 1").unwrap();
+    let fork_mv = Move::from_uci(&pos, "d5c7").unwrap();
+    let quiet_hi = Move::from_uci(&pos, "d1e1").unwrap();
+
+    let mut base_s = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(8)));
+    let base_probe = base_s.probe_tactical(&pos, 6, 1_500_000, &stop);
+    assert_eq!(base_probe.best_move, fork_mv);
+
+    let oracle = Arc::new(finn_ab::InteriorOracle::new(2));
+    let mut child = pos;
+    let mut list = MoveList::new();
+    pos.generate_legal_moves(&mut list);
+    for &mv in list.as_slice() {
+        child = pos;
+        child.make_move(mv);
+        let top = if mv == fork_mv {
+            vec![(finn_core::move_to_policy_idx(quiet_hi, child.side), 18_000u16)]
+        } else {
+            Vec::new()
+        };
+        oracle.store(child.hash, 0, 0.12, 1.0, 1, &top);
+    }
+    oracle.store(
+        pos.hash,
+        base_probe.score_cp.clamp(-12_000, 12_000) as i16,
+        0.10,
+        1.1,
+        1,
+        &[
+            (finn_core::move_to_policy_idx(fork_mv, pos.side), 20_000u16),
+            (finn_core::move_to_policy_idx(quiet_hi, pos.side), 8_000u16),
+        ],
+    );
+
+    let mut oracle_s = TacticalSearcher::new(Arc::clone(&weights), Arc::new(TranspositionTable::new(8)));
+    oracle_s.set_oracle(Some(Arc::clone(&oracle)));
+    let oracle_probe = oracle_s.probe_tactical(&pos, 6, 1_500_000, &stop);
+    assert_eq!(oracle_probe.depth, 6);
+    assert_eq!(oracle_probe.best_move, fork_mv);
+    assert!(
+        oracle_probe.nodes <= (base_probe.nodes * 3) / 2 + 5_000,
+        "oracle_hit must keep LMP active without node blowup: oracle={} base={}",
+        oracle_probe.nodes,
+        base_probe.nodes
+    );
+}
+
+
 
 

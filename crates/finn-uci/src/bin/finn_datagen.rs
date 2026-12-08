@@ -40,6 +40,7 @@ const MAGIC_FNSP: &[u8; 8] = b"FNSP0001";
 const FLAG_SURPRISE: u8 = 1;
 const FLAG_DISAGREE: u8 = 2;
 const FLAG_REANALYZE: u8 = 4;
+const FLAG_DEEP: u8 = 8;
 
 const NPY_MAX_FEATS: usize = 64;
 const V5_PAD_IDX: i16 = 12_288; // NUM_FEATURES_V5 (12 * 768 + 3072)
@@ -98,6 +99,7 @@ struct Config {
     td_scale_cp: f32,
     oracle_blend: f32,
     oracle_max_sigma: f32,
+    oracle_distill_only: bool,
     hash_kb_per_thread: usize,
     shard_size: usize,
     seed: u64,
@@ -138,6 +140,7 @@ impl Default for Config {
             td_scale_cp: 320.0,
             oracle_blend: 0.0,
             oracle_max_sigma: 0.22,
+            oracle_distill_only: false,
             hash_kb_per_thread: 256,
             shard_size: 524_288,
             seed: 20_261_206,
@@ -693,6 +696,10 @@ fn parse_args() -> Result<Config, String> {
                 cfg.oracle_max_sigma = v.clamp(1e-3, 2.0);
                 i += 2;
             }
+            "--oracle-distill-only" => {
+                cfg.oracle_distill_only = true;
+                i += 1;
+            }
             "--hash-kb" => {
                 cfg.hash_kb_per_thread = next(i)?
                     .parse::<usize>()
@@ -724,7 +731,7 @@ fn parse_args() -> Result<Config, String> {
                      [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
                      [--asym-open-pct 0] [--asym-max-cp 450] [--root-softmax-plies 0] [--root-temp-cp 45.0] \
                      [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 320.0] \
-                     [--oracle-blend 0.0] [--oracle-max-sigma 0.22] \
+                     [--oracle-blend 0.0] [--oracle-max-sigma 0.22] [--oracle-distill-only] \
                      [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
                 std::process::exit(0);
@@ -1311,6 +1318,7 @@ fn run_reanalyze_mode(
     let items = Arc::new(items);
     let cursor = Arc::new(AtomicU64::new(0));
     let saved_positions = Arc::new(AtomicU64::new(0));
+    let oracle_blended = Arc::new(AtomicU64::new(0));
     let total_nodes = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let emit_fnsp = cfg.out_path.is_some();
@@ -1318,13 +1326,14 @@ fn run_reanalyze_mode(
     let emit_policy = cfg.policy_out.is_some();
 
     eprintln!(
-        "finn-datagen [REANALYZE]: threads={} items={} hash_kb={} soft_deep={} deep={} oracle={}",
+        "finn-datagen [REANALYZE]: threads={} items={} hash_kb={} soft_deep={} deep={} oracle={} distill_only={}",
         cfg.threads,
         total_items,
         cfg.hash_kb_per_thread,
         cfg.soft_deep_nodes,
         cfg.deep_nodes,
         oracle.is_some(),
+        cfg.oracle_distill_only,
     );
 
     let mut handles = Vec::with_capacity(cfg.threads);
@@ -1339,6 +1348,7 @@ fn run_reanalyze_mode(
         let stop = Arc::clone(stop);
         let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
+        let oracle_blended = Arc::clone(&oracle_blended);
         let total_nodes = Arc::clone(&total_nodes);
 
         handles.push(thread::spawn(move || {
@@ -1353,7 +1363,9 @@ fn run_reanalyze_mode(
                 searcher.set_small_nnue(Some(Arc::clone(sw)));
                 searcher.set_small_net_threshold(cfg.small_thresh);
             }
-            if let Some(ref o) = oracle {
+            if !cfg.oracle_distill_only
+                && let Some(ref o) = oracle
+            {
                 searcher.set_oracle(Some(Arc::clone(o)));
             }
 
@@ -1385,6 +1397,7 @@ fn run_reanalyze_mode(
                 samples.clear();
                 results_white.clear();
                 feat_arena.clear();
+                let mut chunk_blended = 0u64;
 
                 if let Some(ref o) = oracle {
                     for (fen, _) in &items[idx..end] {
@@ -1427,7 +1440,7 @@ fn run_reanalyze_mode(
                         continue;
                     }
                     let is_surp = (probe.score_cp - res.root_static_cp).abs() >= cfg.surprise_cp;
-                    let flags = FLAG_REANALYZE | if is_surp { FLAG_SURPRISE } else { 0 };
+                    let flags = FLAG_REANALYZE | FLAG_DEEP | if is_surp { FLAG_SURPRISE } else { 0 };
                     let weight_q = if is_surp { 1_500 } else { 1_000 };
                     let oracle_hit = if cfg.oracle_blend > 0.0
                         && let Some(ref o) = oracle
@@ -1446,6 +1459,9 @@ fn run_reanalyze_mode(
                         cfg.oracle_max_sigma,
                         cfg.td_scale_cp,
                     );
+                    if sample_cp != probe.score_cp {
+                        chunk_blended += 1;
+                    }
 
                     extract_v5_features(&pos, Color::White, &mut tmp_w);
                     extract_v5_features(&pos, Color::Black, &mut tmp_b);
@@ -1517,13 +1533,16 @@ fn run_reanalyze_mode(
                     }
                     let n_s = samples.len() as u64;
                     let now_saved = saved_positions.fetch_add(n_s, Ordering::Relaxed) + n_s;
+                    let now_blended =
+                        oracle_blended.fetch_add(chunk_blended, Ordering::Relaxed) + chunk_blended;
                     if now_saved % 25_000 < n_s {
                         let dt = start.elapsed().as_secs_f64().max(0.001);
                         let nodes = total_nodes.load(Ordering::Relaxed);
                         eprintln!(
-                            "[reanalyze] saved={} ({:.0} pos/s) nps={:.2}M elapsed={:.1}s",
+                            "[reanalyze] saved={} ({:.0} pos/s, blended={:.1}%) nps={:.2}M elapsed={:.1}s",
                             now_saved,
                             now_saved as f64 / dt,
+                            100.0 * (now_blended as f64) / (now_saved.max(1) as f64),
                             (nodes as f64) / (dt * 1e6),
                             dt,
                         );
@@ -1549,10 +1568,13 @@ fn run_reanalyze_mode(
     }
     let dt = start.elapsed().as_secs_f64().max(0.001);
     let saved = saved_positions.load(Ordering::Relaxed);
+    let blended = oracle_blended.load(Ordering::Relaxed);
     let nodes = total_nodes.load(Ordering::Relaxed);
     println!(
-        "REANALYZE_DONE positions={} pos_per_s={:.1} nps={:.2}M elapsed={:.1}s",
+        "REANALYZE_DONE positions={} blended={} ({:.1}%) pos_per_s={:.1} nps={:.2}M elapsed={:.1}s",
         saved,
+        blended,
+        100.0 * (blended as f64) / (saved.max(1) as f64),
         saved as f64 / dt,
         (nodes as f64) / (dt * 1e6),
         dt,
@@ -1613,6 +1635,7 @@ fn main() -> Result<(), String> {
 
     let saved_positions = Arc::new(AtomicU64::new(0));
     let surprise_positions = Arc::new(AtomicU64::new(0));
+    let oracle_blended = Arc::new(AtomicU64::new(0));
     let games_done = Arc::new(AtomicU64::new(0));
     let total_nodes = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
@@ -1621,7 +1644,7 @@ fn main() -> Result<(), String> {
     let emit_policy = cfg.policy_out.is_some();
 
     eprintln!(
-        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} tb={} npy={}",
+        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
         cfg.threads,
         cfg.target_positions,
         cfg.nnue_mode,
@@ -1644,6 +1667,7 @@ fn main() -> Result<(), String> {
         cfg.surprise_cp,
         cfg.pin_threads && cfg.threads >= 4,
         oracle.is_some(),
+        cfg.oracle_distill_only,
         tb.max_pieces(),
         emit_npy,
     );
@@ -1659,6 +1683,7 @@ fn main() -> Result<(), String> {
         let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
         let surprise_positions = Arc::clone(&surprise_positions);
+        let oracle_blended = Arc::clone(&oracle_blended);
         let games_done = Arc::clone(&games_done);
         let total_nodes = Arc::clone(&total_nodes);
 
@@ -1675,7 +1700,9 @@ fn main() -> Result<(), String> {
                 searcher.set_small_nnue(Some(Arc::clone(sw)));
                 searcher.set_small_net_threshold(cfg.small_thresh);
             }
-            if let Some(ref o) = oracle {
+            if !cfg.oracle_distill_only
+                && let Some(ref o) = oracle
+            {
                 searcher.set_oracle(Some(Arc::clone(o)));
             }
 
@@ -1720,6 +1747,7 @@ fn main() -> Result<(), String> {
                 samples.clear();
                 feat_arena.clear();
 
+                let mut blended_cnt = 0u64;
                 let mut win_streak = 0u8;
                 let mut win_sign = 0i8;
                 let mut draw_streak = 0u8;
@@ -1754,7 +1782,7 @@ fn main() -> Result<(), String> {
                     }
 
                     let in_check = pos.in_check();
-                    let (oracle_disagree, oracle_sigma, oracle_v_cp) = if !in_check
+                    let (mut oracle_disagree, mut oracle_sigma, mut oracle_v_cp) = if !in_check
                         && let Some(ref o) = oracle
                         && let Some(hit) = o.probe(pos.hash)
                     {
@@ -1796,6 +1824,15 @@ fn main() -> Result<(), String> {
                     let mv = probe.best_move;
                     let is_quiet = !in_check && !mv.is_capture() && !mv.is_promotion();
                     let static_cp = adaptive.root_static_cp;
+                    if oracle_v_cp.is_none()
+                        && !in_check
+                        && let Some(ref o) = oracle
+                        && let Some(hit) = o.probe(pos.hash)
+                    {
+                        oracle_sigma = hit.sigma;
+                        oracle_v_cp = Some(i32::from(hit.v_cp));
+                        oracle_disagree = hit.sigma >= 0.32;
+                    }
                     let cross_disagree = oracle_disagree
                         || oracle_v_cp
                             .is_some_and(|v| (static_cp - v).abs() >= cfg.surprise_cp);
@@ -1813,6 +1850,9 @@ fn main() -> Result<(), String> {
                         }
                         if cross_disagree {
                             flags |= FLAG_DISAGREE;
+                        }
+                        if was_deep {
+                            flags |= FLAG_DEEP;
                         }
                         let surp_excess = ((probe.score_cp - static_cp).abs() - cfg.surprise_cp)
                             .clamp(0, 300) as u16;
@@ -1833,6 +1873,9 @@ fn main() -> Result<(), String> {
                             cfg.oracle_max_sigma,
                             cfg.td_scale_cp,
                         );
+                        if sample_cp != probe.score_cp {
+                            blended_cnt += 1;
+                        }
 
                         let top_moves = if want_pol {
                             format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
@@ -2024,6 +2067,7 @@ fn main() -> Result<(), String> {
 
                     let prev = saved_positions.fetch_add(n_s, Ordering::Relaxed);
                     surprise_positions.fetch_add(n_surp, Ordering::Relaxed);
+                    oracle_blended.fetch_add(blended_cnt, Ordering::Relaxed);
                     let g = games_done.fetch_add(1, Ordering::Relaxed) + 1;
                     let now_saved = prev + n_s;
                     if now_saved >= cfg.target_positions {
@@ -2033,13 +2077,15 @@ fn main() -> Result<(), String> {
                         let dt = start.elapsed().as_secs_f64().max(0.001);
                         let nodes = total_nodes.load(Ordering::Relaxed);
                         let surp = surprise_positions.load(Ordering::Relaxed);
+                        let blended = oracle_blended.load(Ordering::Relaxed);
                         eprintln!(
-                            "[datagen] games={} pos={}/{} ({:.0} pos/s, surprise={:.1}%) nps={:.2}M elapsed={:.1}s",
+                            "[datagen] games={} pos={}/{} ({:.0} pos/s, surprise={:.1}%, blended={:.1}%) nps={:.2}M elapsed={:.1}s",
                             g,
                             now_saved,
                             cfg.target_positions,
                             now_saved as f64 / dt,
                             100.0 * (surp as f64) / (now_saved.max(1) as f64),
+                            100.0 * (blended as f64) / (now_saved.max(1) as f64),
                             (nodes as f64) / (dt * 1e6),
                             dt,
                         );
@@ -2076,6 +2122,7 @@ fn main() -> Result<(), String> {
     let dt = start.elapsed().as_secs_f64().max(0.001);
     let saved = saved_positions.load(Ordering::Relaxed);
     let surp = surprise_positions.load(Ordering::Relaxed);
+    let blended = oracle_blended.load(Ordering::Relaxed);
     let nodes = total_nodes.load(Ordering::Relaxed);
     let out_desc = cfg
         .npy_dir
@@ -2084,11 +2131,13 @@ fn main() -> Result<(), String> {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!(
-        "DATAGEN_DONE games={} positions={} surprise={} ({:.1}%) npy_shards={} pos_per_s={:.1} nps={:.2}M elapsed={:.1}s out={}",
+        "DATAGEN_DONE games={} positions={} surprise={} ({:.1}%) blended={} ({:.1}%) npy_shards={} pos_per_s={:.1} nps={:.2}M elapsed={:.1}s out={}",
         games_done.load(Ordering::Relaxed),
         saved,
         surp,
         100.0 * (surp as f64) / (saved.max(1) as f64),
+        blended,
+        100.0 * (blended as f64) / (saved.max(1) as f64),
         npy_shards,
         saved as f64 / dt,
         (nodes as f64) / (dt * 1e6),
@@ -2589,5 +2638,36 @@ mod tests {
             assert!(sc >= floor, "candidate score {sc} violated floor {floor}");
             assert_ne!(mv.to_uci(), "f3f7", "hanging queen move Qf3xf7+ must be filtered");
         }
+    }
+
+    #[test]
+    fn oracle_blend_and_flag_deep_invariants() {
+        assert_eq!(FLAG_DEEP, 8);
+        assert_eq!(
+            (FLAG_SURPRISE | FLAG_DISAGREE | FLAG_REANALYZE) & FLAG_DEEP,
+            0
+        );
+
+        let blended = blend_oracle_score_cp(40, 25, true, Some((0.15, 220)), 0.25, 0.30, 180.0);
+        assert!(
+            blended > 40 && blended < 220,
+            "expected quiet low-sigma oracle blend in (40, 220), got {blended}"
+        );
+
+        let tactical_spike =
+            blend_oracle_score_cp(140, 40, true, Some((0.15, -60)), 0.25, 0.30, 180.0);
+        assert_eq!(
+            tactical_spike, 140,
+            "tactical spike (|search - static| >= 80) must skip oracle blending"
+        );
+
+        assert_eq!(
+            blend_oracle_score_cp(40, 25, false, Some((0.15, 220)), 0.25, 0.30, 180.0),
+            40
+        );
+        assert_eq!(
+            blend_oracle_score_cp(40, 25, true, Some((0.40, 220)), 0.25, 0.30, 180.0),
+            40
+        );
     }
 }

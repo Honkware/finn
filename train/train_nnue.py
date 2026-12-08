@@ -458,6 +458,7 @@ class NnueTrainConfig:
     target_wdl_scale: float = 0.0
     bucket_balance_alpha: float = 0.0
     dir_weights: tuple[float, ...] | None = None
+    flags_mask: int = 0
     bf16_ft: bool = False
 
 
@@ -2220,6 +2221,7 @@ def _load_npy_shard_arrays(
     shard: dict[str, Path],
     *,
     dir_weight: float = 1.0,
+    flags_mask: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Load one finn-datagen .npy shard group into compact typed NumPy arrays."""
     stm = np.ascontiguousarray(np.load(shard["stm_idx"]), dtype=np.int16)
@@ -2244,6 +2246,16 @@ def _load_npy_shard_arrays(
         bucket = np.ascontiguousarray(np.load(shard["bucket"]), dtype=np.uint8)
     else:
         bucket = None
+    if flags_mask > 0:
+        keep = (flags & np.uint8(flags_mask)) != 0
+        stm = np.ascontiguousarray(stm[keep], dtype=np.int16)
+        ntm = np.ascontiguousarray(ntm[keep], dtype=np.int16)
+        cp = np.ascontiguousarray(cp[keep], dtype=np.int16)
+        res = np.ascontiguousarray(res[keep], dtype=np.int8)
+        wt_i16 = np.ascontiguousarray(wt_i16[keep], dtype=np.int16)
+        flags = np.ascontiguousarray(flags[keep], dtype=np.uint8)
+        if bucket is not None:
+            bucket = np.ascontiguousarray(bucket[keep], dtype=np.uint8)
     return stm, ntm, cp, res, wt_i16, flags, bucket
 
 
@@ -2463,15 +2475,22 @@ def train_nnue_npy_dir(
 
     shard_counts: list[int] = []
     max_cols = 64
+    flags_mask = int(config.flags_mask)
     for sh, _ in shard_list:
         mm = np.load(sh["stm_idx"], mmap_mode="r")
-        cnt = int(mm.shape[0])
-        if cnt > 0:
-            shard_counts.append(cnt)
-            if mm.ndim == 2:
-                max_cols = max(max_cols, int(mm.shape[1]))
-        else:
+        raw_cnt = int(mm.shape[0])
+        if raw_cnt > 0 and mm.ndim == 2:
+            max_cols = max(max_cols, int(mm.shape[1]))
+        if raw_cnt <= 0:
             shard_counts.append(0)
+        elif flags_mask > 0:
+            if "flags" in sh:
+                f_mm = np.load(sh["flags"], mmap_mode="r")
+                shard_counts.append(int(np.count_nonzero((f_mm & np.uint8(flags_mask)) != 0)))
+            else:
+                shard_counts.append(0)
+        else:
+            shard_counts.append(raw_cnt)
     valid_shards = [
         (sh, cnt, dir_w)
         for (sh, dir_w), cnt in zip(shard_list, shard_counts, strict=True)
@@ -2481,6 +2500,11 @@ def train_nnue_npy_dir(
         raise ValueError("discovered .npy shards contain 0 positions")
 
     total_n = sum(cnt for _, cnt, _ in valid_shards)
+    if flags_mask > 0:
+        print(
+            f"[nnue flags-filter] mask={flags_mask} kept={total_n:,} positions across {len(valid_shards)} shards",
+            flush=True,
+        )
     torch.manual_seed(config.seed)
     device = torch.device(config.device)
     _enable_cuda_tf32(device)
@@ -2546,7 +2570,9 @@ def train_nnue_npy_dir(
 
         off = 0
         for sh, cnt, dir_w in valid_shards:
-            s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w)
+            s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(
+                sh, dir_weight=dir_w, flags_mask=flags_mask
+            )
             stm_np[off : off + cnt, : s_a.shape[1]] = s_a
             ntm_np[off : off + cnt, : n_a.shape[1]] = n_a
             cp_np[off : off + cnt] = c_a
@@ -2631,7 +2657,9 @@ def train_nnue_npy_dir(
         s0_perm = rng.permutation(s0_n)
         s0_val_idx = s0_perm[:n_val]
         s0_train_idx = s0_perm[n_val:]
-        s0, n0, c0, r0, _, _, b0 = _load_npy_shard_arrays(s0_sh, dir_weight=s0_w)
+        s0, n0, c0, r0, _, _, b0 = _load_npy_shard_arrays(
+            s0_sh, dir_weight=s0_w, flags_mask=flags_mask
+        )
         stm_val = torch.from_numpy(s0[s0_val_idx]).to(device) if n_val > 0 else None
         ntm_val = torch.from_numpy(n0[s0_val_idx]).to(device) if n_val > 0 else None
         cp_val = torch.from_numpy(c0[s0_val_idx]).to(device) if n_val > 0 else None
@@ -2885,7 +2913,7 @@ def train_nnue_npy_dir(
             shard_order = rng.permutation(len(valid_shards))
             for s_pos, si in enumerate(shard_order):
                 sh, _, dir_w = valid_shards[int(si)]
-                s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w)
+                s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w, flags_mask=flags_mask)
                 if int(si) == 0 and n_val > 0:
                     s_a = s_a[s0_train_idx]
                     n_a = n_a[s0_train_idx]
@@ -3656,6 +3684,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Comma-separated positive replay weights matching input shard directories (e.g. 1.0,0.55,1.25)",
     )
     parser.add_argument(
+        "--flags-mask",
+        type=int,
+        default=0,
+        help="Optional bitmask filter keeping only samples where (flags & flags_mask) != 0 (e.g. 15 for high-signal/deep positions)",
+    )
+    parser.add_argument(
         "--wdl-blend",
         type=float,
         default=None,
@@ -3799,6 +3833,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_wdl_scale=args.target_wdl_scale,
         bucket_balance_alpha=args.bucket_balance_alpha,
         dir_weights=parsed_dir_weights,
+        flags_mask=args.flags_mask,
         bf16_ft=args.bf16_ft,
     )
     if arch == "v5":
