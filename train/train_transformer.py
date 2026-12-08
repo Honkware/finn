@@ -25,6 +25,7 @@ from train.models.looped_smolgen import (
     ModelOutput,
     POLICY_SIZE,
     export_finn_weights,
+    load_finn_weights,
 )
 from train.muon import MuonAdamW, apply_qk_clip
 
@@ -291,6 +292,15 @@ def _pad_sparse_width(
     return out_idx, out_prob
 
 
+def _discover_shards(path: Path) -> list[Path]:
+    if not path.is_dir():
+        return [path]
+    npz_shards = sorted(path.glob("*.npz"))
+    if npz_shards:
+        return npz_shards
+    return sorted(path.glob("*_planes_bits.npy"))
+
+
 def _load_single_npz_shard(
     shard: Path,
 ) -> tuple[
@@ -300,6 +310,22 @@ def _load_single_npz_shard(
     np.ndarray,
     np.ndarray,
 ]:
+    if shard.name.endswith("_planes_bits.npy"):
+        prefix = str(shard)[: -len("_planes_bits.npy")]
+        bits_arr = np.asarray(np.load(shard), dtype=np.uint8)
+        tail_arr = np.asarray(np.load(f"{prefix}_planes_tail.npy"), dtype=np.uint8)
+        wdl_arr = np.asarray(np.load(f"{prefix}_wdl.npy"), dtype=np.float32)
+        pol_idx = np.asarray(np.load(f"{prefix}_policy_idx.npy"), dtype=np.int16)
+        pol_prob = np.asarray(np.load(f"{prefix}_policy_prob.npy"), dtype=np.float16)
+        mlh_arr = np.asarray(np.load(f"{prefix}_mlh.npy"), dtype=np.float32)
+        w_path = Path(f"{prefix}_weight.npy")
+        w_arr = (
+            np.asarray(np.load(w_path), dtype=np.float32)
+            if w_path.is_file()
+            else np.ones(int(bits_arr.shape[0]), dtype=np.float32)
+        )
+        return ("bitpacked", bits_arr, tail_arr), wdl_arr, ("sparse", pol_idx, pol_prob), mlh_arr, w_arr
+
     with np.load(shard) as data:
         if "planes_bits" in data and "planes_tail" in data:
             bits_arr = np.asarray(data["planes_bits"], dtype=np.uint8)
@@ -332,17 +358,17 @@ def _load_single_npz_shard(
 
 
 class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Loads one or more .npz shards supporting uncompressed or bitpacked planes and hard/soft/sparse policies."""
+    """Loads one or more .npz or Rust .npy shards supporting bitpacked planes and sparse policies."""
 
     _BIT_SHIFTS_CPU = torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8)
 
     def __init__(self, path: Path | Sequence[Path]) -> None:
         if isinstance(path, Path):
-            shard_paths = sorted(path.glob("*.npz")) if path.is_dir() else [path]
+            shard_paths = _discover_shards(path)
         else:
             shard_paths = list(path)
         if not shard_paths:
-            raise FileNotFoundError(f"no .npz shards found at {path}")
+            raise FileNotFoundError(f"no .npz or *_planes_bits.npy shards found at {path}")
 
         raw_planes: list[tuple[str, np.ndarray, np.ndarray | None]] = []
         wdl_list: list[np.ndarray] = []
@@ -932,6 +958,7 @@ def train_stage1(
     output_finn: Path | None = None,
     quant_mode: str = "int8",
     resume_ckpt: Path | None = None,
+    init_finn: Path | None = None,
     save_ckpt: Path | None = None,
     save_predecay_ckpt: Path | None = None,
     save_every: int = 0,
@@ -988,6 +1015,16 @@ def train_stage1(
         else:
             state = ckpt
         model.load_state_dict(state)
+    elif init_finn is not None:
+        if not init_finn.is_file():
+            raise FileNotFoundError(f"init_finn not found: {init_finn}")
+        info = load_finn_weights(model, init_finn)
+        model = model.to(device)
+        print(
+            f"warm-started from FINNWT01 {init_finn} "
+            f"(tensors={info['tensors']}, dequantized={info['dequantized_tensors']}).",
+            flush=True,
+        )
     if zero_history_init:
         with torch.no_grad():
             model.input_proj.weight[:, 13:104].zero_()
@@ -1209,9 +1246,9 @@ def train_stage1(
         cursor = 0
 
     if not smoke and data_path is not None:
-        all_shards = sorted(data_path.glob("*.npz")) if data_path.is_dir() else [data_path]
+        all_shards = _discover_shards(data_path)
         if not all_shards:
-            raise FileNotFoundError(f"no .npz shards found at {data_path}")
+            raise FileNotFoundError(f"no .npz or *_planes_bits.npy shards found at {data_path}")
         if max_ram_shards > 0 and len(all_shards) > max_ram_shards:
             for sp in all_shards:
                 if sp.name.startswith(("phase4_", "selfplay_")):
@@ -1685,6 +1722,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--qat-start-step", type=int, default=None)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
+    parser.add_argument(
+        "--init-finn",
+        type=Path,
+        default=None,
+        help="Optional exported FINNWT01 .finn binary for warm-start finetuning",
+    )
     parser.add_argument("--save-ckpt", type=Path, default=None)
     parser.add_argument(
         "--save-predecay-ckpt",
@@ -1836,6 +1879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hard_mine_gamma=args.hard_mine_gamma,
         qat_start_step=args.qat_start_step,
         resume_ckpt=args.resume_ckpt,
+        init_finn=args.init_finn,
         save_ckpt=args.save_ckpt,
         save_predecay_ckpt=args.save_predecay_ckpt,
         save_every=args.save_every,

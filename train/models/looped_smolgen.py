@@ -740,3 +740,147 @@ def export_finn_weights(
         "bytes": len(out),
         "params": unique_params,
     }
+
+
+def _import_tensor_name(exported_name: str) -> str:
+    if exported_name.startswith("loop."):
+        return "loop_blocks." + exported_name[len("loop.") :]
+    if exported_name == "smolgen.weight_gen":
+        return "smolgen_weight_gen"
+    return exported_name
+
+
+def load_finn_weights(model: LoopedSmolgenNet, input_path: Path) -> dict[str, int]:
+    """Load and dequantize a FINNWT01 v1 binary into `model` with config, FNV1a, and CRC32 checks."""
+    import numpy as np
+
+    raw = input_path.read_bytes()
+    if len(raw) < FINN_HEADER_SIZE or raw[:8] != FINN_MAGIC:
+        raise ValueError(f"invalid FINNWT01 header in {input_path}")
+    (
+        version,
+        d_model,
+        n_heads,
+        d_ff,
+        n_prelude,
+        n_loop_layers,
+        k_tier1,
+        k_tier2,
+        n_coda,
+        smolgen_hidden,
+        smolgen_gen_sz,
+        quant_mode_id,
+        _reserved,
+        n_records,
+    ) = struct.unpack("<14I", raw[8:FINN_HEADER_SIZE])
+    if version != FINN_FORMAT_VERSION:
+        raise ValueError(f"unsupported FINNWT01 version {version} in {input_path}")
+    cfg = model.cfg
+    actual = (
+        d_model,
+        n_heads,
+        d_ff,
+        n_prelude,
+        n_loop_layers,
+        k_tier1,
+        k_tier2,
+        n_coda,
+        smolgen_hidden,
+        smolgen_gen_sz,
+    )
+    expected = (
+        cfg.d_model,
+        cfg.n_heads,
+        cfg.d_ff,
+        cfg.n_prelude,
+        cfg.n_loop_layers,
+        cfg.k_tier1,
+        cfg.k_tier2,
+        cfg.n_coda,
+        cfg.smolgen_hidden,
+        cfg.smolgen_gen_sz,
+    )
+    if actual != expected:
+        raise ValueError(f"FINNWT01 config mismatch in {input_path}: file={actual} model={expected}")
+
+    table_end = FINN_HEADER_SIZE + n_records * FINN_ENTRY_SIZE
+    if len(raw) < table_end:
+        raise ValueError(f"truncated FINNWT01 table in {input_path}")
+
+    entries: dict[str, tuple[int, tuple[int, ...], bytes]] = {}
+    for idx in range(n_records):
+        off = FINN_HEADER_SIZE + idx * FINN_ENTRY_SIZE
+        (
+            name_hash,
+            dtype,
+            ndim,
+            s0,
+            s1,
+            s2,
+            s3,
+            data_off,
+            byte_len,
+            crc,
+            name_off,
+            name_len,
+            _pad,
+        ) = struct.unpack("<Q6I2Q4I", raw[off : off + FINN_ENTRY_SIZE])
+        name_bytes = raw[table_end + name_off : table_end + name_off + name_len]
+        if _fnv1a_64(name_bytes) != name_hash:
+            raise ValueError(f"FINNWT01 FNV1a hash mismatch at entry {idx} in {input_path}")
+        name = name_bytes.decode("utf-8")
+        payload = raw[data_off : data_off + byte_len]
+        if len(payload) != byte_len or (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+            raise ValueError(f"FINNWT01 CRC32 mismatch for tensor {name!r} in {input_path}")
+        shape = (s0, s1, s2, s3)[:ndim]
+        entries[name] = (dtype, shape, payload)
+
+    unfused: dict[str, torch.Tensor] = {}
+    dequantized = 0
+    for name, (dtype, shape, payload) in entries.items():
+        if name.endswith(".scale"):
+            continue
+        if dtype == DTYPE_I8:
+            scale_key = f"{name}.scale"
+            if scale_key not in entries:
+                raise ValueError(f"missing INT8 scale tensor {scale_key!r} in {input_path}")
+            s_dtype, s_shape, s_payload = entries[scale_key]
+            if s_dtype != DTYPE_F32 or s_shape != (shape[0],):
+                raise ValueError(f"invalid scale tensor {scale_key!r} in {input_path}")
+            q_arr = np.frombuffer(payload, dtype=np.int8).reshape(shape).astype(np.float32)
+            s_arr = np.frombuffer(s_payload, dtype="<f4").reshape((shape[0], 1))
+            arr = q_arr * s_arr
+            dequantized += 1
+        elif dtype == DTYPE_F16:
+            arr = np.frombuffer(payload, dtype="<f2").reshape(shape).astype(np.float32)
+        elif dtype == DTYPE_F32:
+            arr = np.frombuffer(payload, dtype="<f4").reshape(shape).copy()
+        else:
+            raise ValueError(f"unsupported dtype {dtype} for tensor {name!r}")
+        unfused[_import_tensor_name(name)] = torch.from_numpy(arr)
+
+    state: dict[str, torch.Tensor] = {}
+    consumed: set[str] = set()
+    for name, tensor in unfused.items():
+        if name in consumed:
+            continue
+        if name.endswith(".w_gate.weight"):
+            prefix = name[: -len("w_gate.weight")]
+            up_key = f"{prefix}w_up.weight"
+            if up_key not in unfused:
+                raise ValueError(f"missing paired tensor {up_key!r} in {input_path}")
+            state[f"{prefix}w_gate_up.weight"] = torch.cat((tensor, unfused[up_key]), dim=0)
+            consumed.add(name)
+            consumed.add(up_key)
+        elif name.endswith(".w_up.weight"):
+            continue
+        else:
+            state[name] = tensor
+
+    model.load_state_dict(state, strict=True)
+    return {
+        "tensors": len(state),
+        "dequantized_tensors": dequantized,
+        "quant_mode_id": quant_mode_id,
+    }
+

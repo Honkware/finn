@@ -45,6 +45,10 @@ const FLAG_DEEP: u8 = 8;
 const NPY_MAX_FEATS: usize = 64;
 const V5_PAD_IDX: i16 = 12_288; // NUM_FEATURES_V5 (12 * 768 + 3072)
 const WORKER_FLUSH_RECORDS: usize = 4_096;
+const POL_BITS_LEN: usize = 108 * 8;
+const POL_TAIL_LEN: usize = 4 * 64;
+const POL_TOP_K: usize = 4;
+const WORKER_POL_FLUSH: usize = 2_048;
 
 #[cfg(target_os = "linux")]
 fn pin_thread_to_cpu(cpu_idx: usize) {
@@ -70,6 +74,7 @@ struct Config {
     out_path: Option<PathBuf>,
     npy_dir: Option<PathBuf>,
     policy_out: Option<PathBuf>,
+    policy_npy_dir: Option<PathBuf>,
     reanalyze_fens: Option<PathBuf>,
     nnue_mode: String,
     small_nnue_path: Option<PathBuf>,
@@ -102,6 +107,7 @@ struct Config {
     oracle_distill_only: bool,
     hash_kb_per_thread: usize,
     shard_size: usize,
+    policy_shard_size: usize,
     seed: u64,
 }
 
@@ -111,6 +117,7 @@ impl Default for Config {
             out_path: None,
             npy_dir: None,
             policy_out: None,
+            policy_npy_dir: None,
             reanalyze_fens: None,
             nnue_mode: "bootstrap_fast".to_string(),
             small_nnue_path: None,
@@ -143,6 +150,7 @@ impl Default for Config {
             oracle_distill_only: false,
             hash_kb_per_thread: 256,
             shard_size: 524_288,
+            policy_shard_size: 262_144,
             seed: 20_261_206,
         }
     }
@@ -202,10 +210,33 @@ struct NpyRecord {
     bucket: u8,
 }
 
+#[derive(Clone)]
+struct PendingPolicySample {
+    pos: Position,
+    ply: u16,
+    score_cp: i16,
+    weight_q: u16,
+    policy_idx: [i16; POL_TOP_K],
+    policy_prob: [f32; POL_TOP_K],
+}
+
+/// Flattened, bitpacked transformer training record written directly to `.npy` shards.
+#[derive(Clone)]
+struct PolicyNpyRecord {
+    planes_bits: [u8; POL_BITS_LEN],
+    planes_tail: [u8; POL_TAIL_LEN],
+    wdl: [f32; 3],
+    policy_idx: [i16; POL_TOP_K],
+    policy_prob: [f32; POL_TOP_K],
+    mlh: f32,
+    weight: f32,
+}
+
 struct IoPacket {
     fnsp: Vec<u8>,
     npy: Vec<NpyRecord>,
     policy: String,
+    pol_npy: Vec<PolicyNpyRecord>,
 }
 
 struct NpyShardWriter {
@@ -450,9 +481,246 @@ fn write_npy_1d_u8(
     w.flush().map_err(|e| e.to_string())
 }
 
+/// Encodes a single `Position` into bitpacked `[108, 8]` MSB-first planes + `[4, 64]` tail planes
+/// matching `train.data_ingest.pack_planes_bitpacked`.
+fn pack_position_planes_bitpacked(pos: &Position) -> ([u8; POL_BITS_LEN], [u8; POL_TAIL_LEN]) {
+    let mut raw = [0u8; PLANE_STRIDE];
+    encode_position_planes(std::slice::from_ref(pos), &mut raw);
+    let mut bits = [0u8; POL_BITS_LEN];
+    for plane in 0..108 {
+        let pbase = plane * 64;
+        let bbase = plane * 8;
+        for byte_i in 0..8 {
+            let s = pbase + byte_i * 8;
+            bits[bbase + byte_i] = ((raw[s] & 1) << 7)
+                | ((raw[s + 1] & 1) << 6)
+                | ((raw[s + 2] & 1) << 5)
+                | ((raw[s + 3] & 1) << 4)
+                | ((raw[s + 4] & 1) << 3)
+                | ((raw[s + 5] & 1) << 2)
+                | ((raw[s + 6] & 1) << 1)
+                | (raw[s + 7] & 1);
+        }
+    }
+    let mut tail = [0u8; POL_TAIL_LEN];
+    tail.copy_from_slice(&raw[108 * 64..112 * 64]);
+    (bits, tail)
+}
+
+/// Computes `(win, draw, loss)` target probabilities blending `0.80` search sigmoid + `0.20` outcome.
+fn compute_wdl_target(score_cp: i16, stm_res_i8: i8, td_scale_cp: f32) -> [f32; 3] {
+    let scale = td_scale_cp.max(10.0);
+    let x = (f32::from(score_cp) / scale).clamp(-20.0, 20.0);
+    let w_s = 1.0 / (1.0 + (-x).exp());
+    let res_f = match stm_res_i8 {
+        1 => 1.0f32,
+        -1 => 0.0f32,
+        _ => 0.5f32,
+    };
+    let val = 0.80 * w_s + 0.20 * res_f;
+    let draw_p = (0.55 * (1.0 - (2.0 * val - 1.0).abs().powf(1.4))).max(0.02);
+    let win_p = (val - 0.5 * draw_p).max(0.0);
+    let loss_p = (1.0 - win_p - draw_p).max(0.0);
+    let sum = (win_p + draw_p + loss_p).max(1e-6);
+    [win_p / sum, draw_p / sum, loss_p / sum]
+}
+
+fn pack_top_policy_indices(
+    pos: &Position,
+    raw: &[(Move, u64)],
+) -> Option<([i16; POL_TOP_K], [f32; POL_TOP_K])> {
+    let mut idx_out = [0i16; POL_TOP_K];
+    let mut prob_out = [0.0f32; POL_TOP_K];
+    let total: u64 = raw.iter().take(POL_TOP_K).map(|&(_, n)| n).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut k = 0usize;
+    let mut psum = 0.0f32;
+    for &(mv, n) in raw.iter().take(POL_TOP_K) {
+        let pidx = move_to_policy_idx(mv, pos.side) as usize;
+        if pidx < POLICY_SIZE && n > 0 {
+            let p = ((n as f32) / (total as f32)).max(1e-4);
+            idx_out[k] = pidx as i16;
+            prob_out[k] = p;
+            psum += p;
+            k += 1;
+        }
+    }
+    if k == 0 || psum <= 0.0 {
+        return None;
+    }
+    for p in &mut prob_out[..k] {
+        *p /= psum;
+    }
+    Some((idx_out, prob_out))
+}
+
+struct PolicyNpyShardWriter {
+    dir: PathBuf,
+    shard_size: usize,
+    shard_idx: usize,
+    ring: Vec<PolicyNpyRecord>,
+    rng: Rng,
+}
+
+impl PolicyNpyShardWriter {
+    fn new(dir: PathBuf, shard_size: usize, seed: u64) -> Result<Self, String> {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("create policy npy dir {}: {e}", dir.display()))?;
+        let sz = shard_size.max(1024);
+        Ok(Self {
+            dir,
+            shard_size: sz,
+            shard_idx: 0,
+            ring: Vec::with_capacity(sz + WORKER_POL_FLUSH),
+            rng: Rng::new(seed ^ 0x5A5A_A5A5_2468_1357),
+        })
+    }
+
+    fn push_batch(&mut self, batch: &[PolicyNpyRecord]) -> Result<(), String> {
+        self.ring.extend_from_slice(batch);
+        while self.ring.len() >= self.shard_size {
+            self.flush_chunk(self.shard_size)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<usize, String> {
+        if !self.ring.is_empty() {
+            let n = self.ring.len();
+            self.flush_chunk(n)?;
+        }
+        Ok(self.shard_idx)
+    }
+
+    fn flush_chunk(&mut self, count: usize) -> Result<(), String> {
+        let mut perm: Vec<usize> = (0..count).collect();
+        for i in (1..count).rev() {
+            let j = self.rng.gen_range(i + 1);
+            perm.swap(i, j);
+        }
+        let slice = &self.ring[..count];
+        let prefix = format!("pol_shard_{:05}", self.shard_idx);
+        self.shard_idx += 1;
+
+        write_npy_bytes(
+            &self.dir.join(format!("{prefix}_planes_bits.npy")),
+            "|u1",
+            &format!("({count}, 108, 8)"),
+            perm.iter().map(|&idx| slice[idx].planes_bits.as_slice()),
+        )?;
+        write_npy_bytes(
+            &self.dir.join(format!("{prefix}_planes_tail.npy")),
+            "|u1",
+            &format!("({count}, 4, 64)"),
+            perm.iter().map(|&idx| slice[idx].planes_tail.as_slice()),
+        )?;
+        write_npy_f32_rows(
+            &self.dir.join(format!("{prefix}_wdl.npy")),
+            &format!("({count}, 3)"),
+            perm.iter().map(|&idx| slice[idx].wdl.as_slice()),
+        )?;
+        write_npy_i16_rows(
+            &self.dir.join(format!("{prefix}_policy_idx.npy")),
+            &format!("({count}, {POL_TOP_K})"),
+            perm.iter().map(|&idx| slice[idx].policy_idx.as_slice()),
+        )?;
+        write_npy_f32_rows(
+            &self.dir.join(format!("{prefix}_policy_prob.npy")),
+            &format!("({count}, {POL_TOP_K})"),
+            perm.iter().map(|&idx| slice[idx].policy_prob.as_slice()),
+        )?;
+        write_npy_1d_f32(
+            &self.dir.join(format!("{prefix}_mlh.npy")),
+            count,
+            perm.iter().map(|&idx| slice[idx].mlh),
+        )?;
+        write_npy_1d_f32(
+            &self.dir.join(format!("{prefix}_weight.npy")),
+            count,
+            perm.iter().map(|&idx| slice[idx].weight),
+        )?;
+        self.ring.drain(..count);
+        Ok(())
+    }
+}
+
+fn write_npy_bytes<'a>(
+    path: &Path,
+    descr: &str,
+    shape: &str,
+    iter: impl Iterator<Item = &'a [u8]>,
+) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(4 << 20, f);
+    write_npy_header(&mut w, descr, shape)?;
+    for row in iter {
+        w.write_all(row).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn write_npy_f32_rows<'a>(
+    path: &Path,
+    shape: &str,
+    iter: impl Iterator<Item = &'a [f32]>,
+) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(2 << 20, f);
+    write_npy_header(&mut w, "<f4", shape)?;
+    for row in iter {
+        for &v in row {
+            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn write_npy_i16_rows<'a>(
+    path: &Path,
+    shape: &str,
+    iter: impl Iterator<Item = &'a [i16]>,
+) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    write_npy_header(&mut w, "<i2", shape)?;
+    for row in iter {
+        for &v in row {
+            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn write_npy_1d_f32(
+    path: &Path,
+    len: usize,
+    iter: impl Iterator<Item = f32>,
+) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    write_npy_header(&mut w, "<f4", &format!("({len},)"))?;
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
+    for v in iter {
+        let b = v.to_le_bytes();
+        buf[pos..pos + 4].copy_from_slice(&b);
+        pos += 4;
+        if pos == buf.len() {
+            w.write_all(&buf).map_err(|e| e.to_string())?;
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        w.write_all(&buf[..pos]).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
 fn spawn_io_writer(
     cfg: &Config,
-) -> Result<(SyncSender<IoPacket>, thread::JoinHandle<Result<usize, String>>), String> {
+) -> Result<(SyncSender<IoPacket>, thread::JoinHandle<Result<(usize, usize), String>>), String> {
     let mut fnsp_writer = match &cfg.out_path {
         Some(p) => {
             let mut out_file = File::create(p).map_err(|e| format!("create out: {e}"))?;
@@ -479,9 +747,17 @@ fn spawn_io_writer(
         }
         None => None,
     };
+    let mut pol_npy_writer = match &cfg.policy_npy_dir {
+        Some(dir) => Some(PolicyNpyShardWriter::new(
+            dir.clone(),
+            cfg.policy_shard_size,
+            cfg.seed,
+        )?),
+        None => None,
+    };
 
     let (tx, rx) = mpsc::sync_channel::<IoPacket>(64);
-    let handle = thread::spawn(move || -> Result<usize, String> {
+    let handle = thread::spawn(move || -> Result<(usize, usize), String> {
         while let Ok(pkt) = rx.recv() {
             if let Some(ref mut w) = fnsp_writer
                 && !pkt.fnsp.is_empty()
@@ -498,6 +774,11 @@ fn spawn_io_writer(
             {
                 pw.write_all(pkt.policy.as_bytes()).map_err(|e| e.to_string())?;
             }
+            if let Some(ref mut pnw) = pol_npy_writer
+                && !pkt.pol_npy.is_empty()
+            {
+                pnw.push_batch(&pkt.pol_npy)?;
+            }
         }
         if let Some(ref mut w) = fnsp_writer {
             w.flush().map_err(|e| e.to_string())?;
@@ -509,7 +790,11 @@ fn spawn_io_writer(
         if let Some(ref mut pw) = policy_writer {
             pw.flush().map_err(|e| e.to_string())?;
         }
-        Ok(npy_shards)
+        let mut pol_shards = 0usize;
+        if let Some(ref mut pnw) = pol_npy_writer {
+            pol_shards = pnw.finish()?;
+        }
+        Ok((npy_shards, pol_shards))
     });
     Ok((tx, handle))
 }
@@ -538,6 +823,18 @@ fn parse_args() -> Result<Config, String> {
             "--policy-out" => {
                 let v = next(i)?;
                 cfg.policy_out = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+                i += 2;
+            }
+            "--policy-npy-dir" => {
+                let v = next(i)?;
+                cfg.policy_npy_dir = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+                i += 2;
+            }
+            "--policy-shard-size" => {
+                cfg.policy_shard_size = next(i)?
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(1024, 2_000_000);
                 i += 2;
             }
             "--reanalyze-fens" => {
@@ -739,7 +1036,7 @@ fn parse_args() -> Result<Config, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    if cfg.out_path.is_none() && cfg.npy_dir.is_none() {
+    if cfg.out_path.is_none() && cfg.npy_dir.is_none() && cfg.policy_npy_dir.is_none() {
         cfg.out_path = Some(PathBuf::from("finn_selfplay.finndat"));
     }
     Ok(cfg)
@@ -1524,6 +1821,7 @@ fn run_reanalyze_mode(
                             fnsp: std::mem::take(&mut out_fnsp),
                             npy: std::mem::take(&mut out_npy),
                             policy: std::mem::take(&mut out_pol),
+                            pol_npy: Vec::new(),
                         };
                         if io_tx.send(pkt).is_err() {
                             stop.store(true, Ordering::Release);
@@ -1555,6 +1853,7 @@ fn run_reanalyze_mode(
                         fnsp: out_fnsp,
                         npy: out_npy,
                         policy: out_pol,
+                        pol_npy: Vec::new(),
                     })
                     .is_err()
             {
@@ -1626,14 +1925,15 @@ fn main() -> Result<(), String> {
         if let Some(h) = feeder_handle {
             h.join().map_err(|_| "oracle feeder panicked".to_string())?;
         }
-        let shards = io_handle
+        let (shards, pol_shards) = io_handle
             .join()
             .map_err(|_| "io writer thread panicked".to_string())??;
-        eprintln!("[reanalyze] flushed {shards} .npy shards");
+        eprintln!("[reanalyze] flushed {shards} .npy shards, {pol_shards} policy shards");
         return Ok(());
     }
 
     let saved_positions = Arc::new(AtomicU64::new(0));
+    let saved_pol_positions = Arc::new(AtomicU64::new(0));
     let surprise_positions = Arc::new(AtomicU64::new(0));
     let oracle_blended = Arc::new(AtomicU64::new(0));
     let games_done = Arc::new(AtomicU64::new(0));
@@ -1642,6 +1942,7 @@ fn main() -> Result<(), String> {
     let emit_fnsp = cfg.out_path.is_some();
     let emit_npy = cfg.npy_dir.is_some();
     let emit_policy = cfg.policy_out.is_some();
+    let emit_pol_npy = cfg.policy_npy_dir.is_some();
 
     eprintln!(
         "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
@@ -1682,6 +1983,7 @@ fn main() -> Result<(), String> {
         let stop = Arc::clone(&stop);
         let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
+        let saved_pol_positions = Arc::clone(&saved_pol_positions);
         let surprise_positions = Arc::clone(&surprise_positions);
         let oracle_blended = Arc::clone(&oracle_blended);
         let games_done = Arc::clone(&games_done);
@@ -1709,6 +2011,7 @@ fn main() -> Result<(), String> {
             let mut rng =
                 Rng::new(cfg.seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
             let mut samples: Vec<PendingSample> = Vec::with_capacity(160);
+            let mut pol_samples: Vec<PendingPolicySample> = Vec::with_capacity(160);
             let mut feat_arena: Vec<u16> = Vec::with_capacity(16_384);
             let mut tmp_w: Vec<u16> = Vec::with_capacity(64);
             let mut tmp_b: Vec<u16> = Vec::with_capacity(64);
@@ -1718,6 +2021,7 @@ fn main() -> Result<(), String> {
             let mut out_fnsp: Vec<u8> = Vec::with_capacity(65_536);
             let mut out_npy: Vec<NpyRecord> = Vec::with_capacity(WORKER_FLUSH_RECORDS + 256);
             let mut out_pol = String::with_capacity(65_536);
+            let mut out_pol_npy: Vec<PolicyNpyRecord> = Vec::with_capacity(WORKER_POL_FLUSH + 256);
             let mut hashes: Vec<u64> = Vec::with_capacity(384);
             let mut open_moves = MoveList::new();
             let mut root_cands: Vec<(Move, i32)> = Vec::with_capacity(8);
@@ -1745,6 +2049,7 @@ fn main() -> Result<(), String> {
                     o.try_enqueue(tid, &pos);
                 }
                 samples.clear();
+                pol_samples.clear();
                 feat_arena.clear();
 
                 let mut blended_cnt = 0u64;
@@ -1752,8 +2057,10 @@ fn main() -> Result<(), String> {
                 let mut win_sign = 0i8;
                 let mut draw_streak = 0u8;
                 let mut white_result: i8 = 0;
+                let mut game_end_ply: usize = 0;
 
                 for ply in 0..320usize {
+                    game_end_ply = ply + 1;
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1791,7 +2098,7 @@ fn main() -> Result<(), String> {
                         (false, 0.0f32, None)
                     };
                     let is_full = (rng.next_u64() % 100) < u64::from(cfg.full_prob_pct);
-                    let want_pol = emit_policy
+                    let want_pol = (emit_policy || emit_pol_npy)
                         && (cfg.policy_prob_pct >= 100
                             || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
                     let want_softmax = cfg.root_softmax_plies > 0 && ply < cfg.root_softmax_plies;
@@ -1838,10 +2145,52 @@ fn main() -> Result<(), String> {
                             .is_some_and(|v| (static_cp - v).abs() >= cfg.surprise_cp);
                     let is_surprise = adaptive.is_surprise || cross_disagree;
                     let was_deep = is_full || is_surprise;
-                    let should_save = (cfg.save_fast || is_full || is_surprise)
-                        && is_quiet
+                    let sample_eligible = (cfg.save_fast || is_full || is_surprise)
+                        && !in_check
                         && !probe.is_mate
                         && probe.score_cp.abs() < 2_500;
+                    let should_save = sample_eligible && is_quiet;
+
+                    let surp_excess = ((probe.score_cp - static_cp).abs() - cfg.surprise_cp)
+                        .clamp(0, 300) as u16;
+                    let sigma_bonus = ((oracle_sigma - 0.25).clamp(0.0, 0.5) * 800.0) as u16;
+                    let weight_q: u16 = (1_000
+                        + if is_surprise { 400 } else { 0 }
+                        + if cross_disagree { 300 } else { 0 }
+                        + surp_excess
+                        + sigma_bonus)
+                        .min(2_200);
+
+                    let top_raw = if sample_eligible && want_pol && (should_save || emit_pol_npy) {
+                        searcher.top_root_moves(&pos, mv, POL_TOP_K)
+                    } else {
+                        Vec::new()
+                    };
+
+                    if emit_pol_npy
+                        && sample_eligible
+                        && want_pol
+                        && let Some((policy_idx, policy_prob)) =
+                            pack_top_policy_indices(&pos, &top_raw)
+                    {
+                        let pol_cp = blend_oracle_score_cp(
+                            probe.score_cp,
+                            static_cp,
+                            is_quiet,
+                            oracle_v_cp.map(|v| (oracle_sigma, v)),
+                            cfg.oracle_blend,
+                            cfg.oracle_max_sigma,
+                            cfg.td_scale_cp,
+                        );
+                        pol_samples.push(PendingPolicySample {
+                            pos,
+                            ply: ply as u16,
+                            score_cp: pol_cp.clamp(-30_000, 30_000) as i16,
+                            weight_q,
+                            policy_idx,
+                            policy_prob,
+                        });
+                    }
 
                     if should_save {
                         let mut flags = 0u8;
@@ -1854,15 +2203,6 @@ fn main() -> Result<(), String> {
                         if was_deep {
                             flags |= FLAG_DEEP;
                         }
-                        let surp_excess = ((probe.score_cp - static_cp).abs() - cfg.surprise_cp)
-                            .clamp(0, 300) as u16;
-                        let sigma_bonus = ((oracle_sigma - 0.25).clamp(0.0, 0.5) * 800.0) as u16;
-                        let weight_q: u16 = (1_000
-                            + if is_surprise { 400 } else { 0 }
-                            + if cross_disagree { 300 } else { 0 }
-                            + surp_excess
-                            + sigma_bonus)
-                            .min(2_200);
 
                         let sample_cp = blend_oracle_score_cp(
                             probe.score_cp,
@@ -1877,8 +2217,8 @@ fn main() -> Result<(), String> {
                             blended_cnt += 1;
                         }
 
-                        let top_moves = if want_pol {
-                            format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
+                        let top_moves = if emit_policy && want_pol {
+                            format_top_moves(&top_raw)
                         } else {
                             Vec::new()
                         };
@@ -1925,7 +2265,7 @@ fn main() -> Result<(), String> {
                             flags,
                             was_deep,
                             weight_q,
-                            if want_pol { Some(mv) } else { None },
+                            if emit_policy && want_pol { Some(mv) } else { None },
                             top_moves,
                             &mut feat_arena,
                             &mut tmp_w,
@@ -2022,83 +2362,120 @@ fn main() -> Result<(), String> {
                     }
                 }
 
-                if !samples.is_empty() {
-                    apply_td_lambda_backup(
-                        &mut samples,
-                        white_result,
-                        cfg.td_lambda,
-                        cfg.td_blunder_cp,
-                        cfg.td_scale_cp,
-                    );
-                    let n_s = samples.len() as u64;
-                    let n_surp = samples
-                        .iter()
-                        .filter(|s| (s.flags & FLAG_SURPRISE) != 0)
-                        .count() as u64;
-                    encode_game_records(
-                        &samples,
-                        &feat_arena,
-                        white_result,
-                        emit_fnsp,
-                        emit_npy,
-                        &mut enc_buf,
-                        &mut npy_batch,
-                        &mut pol_buf,
-                    );
-                    out_fnsp.extend_from_slice(&enc_buf);
-                    out_npy.extend_from_slice(&npy_batch);
-                    out_pol.push_str(&pol_buf);
+                if !pol_samples.is_empty() {
+                    let n_p = pol_samples.len() as u64;
+                    for ps in &pol_samples {
+                        let stm_res = if ps.pos.side == Color::White {
+                            white_result
+                        } else {
+                            -white_result
+                        };
+                        let (planes_bits, planes_tail) = pack_position_planes_bitpacked(&ps.pos);
+                        let wdl = compute_wdl_target(ps.score_cp, stm_res, cfg.td_scale_cp);
+                        let mlh = game_end_ply
+                            .saturating_sub(ps.ply as usize)
+                            .clamp(1, 128) as f32;
+                        out_pol_npy.push(PolicyNpyRecord {
+                            planes_bits,
+                            planes_tail,
+                            wdl,
+                            policy_idx: ps.policy_idx,
+                            policy_prob: ps.policy_prob,
+                            mlh,
+                            weight: f32::from(ps.weight_q) / 1000.0,
+                        });
+                    }
+                    saved_pol_positions.fetch_add(n_p, Ordering::Relaxed);
+                }
+
+                if !samples.is_empty() || !out_pol_npy.is_empty() {
+                    if !samples.is_empty() {
+                        apply_td_lambda_backup(
+                            &mut samples,
+                            white_result,
+                            cfg.td_lambda,
+                            cfg.td_blunder_cp,
+                            cfg.td_scale_cp,
+                        );
+                        let n_s = samples.len() as u64;
+                        let n_surp = samples
+                            .iter()
+                            .filter(|s| (s.flags & FLAG_SURPRISE) != 0)
+                            .count() as u64;
+                        encode_game_records(
+                            &samples,
+                            &feat_arena,
+                            white_result,
+                            emit_fnsp,
+                            emit_npy,
+                            &mut enc_buf,
+                            &mut npy_batch,
+                            &mut pol_buf,
+                        );
+                        out_fnsp.extend_from_slice(&enc_buf);
+                        out_npy.extend_from_slice(&npy_batch);
+                        out_pol.push_str(&pol_buf);
+
+                        let prev = saved_positions.fetch_add(n_s, Ordering::Relaxed);
+                        surprise_positions.fetch_add(n_surp, Ordering::Relaxed);
+                        oracle_blended.fetch_add(blended_cnt, Ordering::Relaxed);
+                        let g = games_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let now_saved = prev + n_s;
+                        if now_saved >= cfg.target_positions {
+                            stop.store(true, Ordering::Release);
+                        }
+                        if g % 250 == 0 || now_saved >= cfg.target_positions {
+                            let dt = start.elapsed().as_secs_f64().max(0.001);
+                            let nodes = total_nodes.load(Ordering::Relaxed);
+                            let surp = surprise_positions.load(Ordering::Relaxed);
+                            let blended = oracle_blended.load(Ordering::Relaxed);
+                            let pol_n = saved_pol_positions.load(Ordering::Relaxed);
+                            eprintln!(
+                                "[datagen] games={} pos={}/{} pol={} ({:.0} pos/s, surprise={:.1}%, blended={:.1}%) nps={:.2}M elapsed={:.1}s",
+                                g,
+                                now_saved,
+                                cfg.target_positions,
+                                pol_n,
+                                now_saved as f64 / dt,
+                                100.0 * (surp as f64) / (now_saved.max(1) as f64),
+                                100.0 * (blended as f64) / (now_saved.max(1) as f64),
+                                (nodes as f64) / (dt * 1e6),
+                                dt,
+                            );
+                        }
+                    }
 
                     if out_npy.len() >= WORKER_FLUSH_RECORDS
                         || out_fnsp.len() >= 262_144
                         || out_pol.len() >= 131_072
+                        || out_pol_npy.len() >= WORKER_POL_FLUSH
                     {
                         let pkt = IoPacket {
                             fnsp: std::mem::take(&mut out_fnsp),
                             npy: std::mem::take(&mut out_npy),
                             policy: std::mem::take(&mut out_pol),
+                            pol_npy: std::mem::take(&mut out_pol_npy),
                         };
                         if io_tx.send(pkt).is_err() {
                             stop.store(true, Ordering::Release);
                             break;
                         }
                         out_npy.reserve(WORKER_FLUSH_RECORDS + 256);
-                    }
-
-                    let prev = saved_positions.fetch_add(n_s, Ordering::Relaxed);
-                    surprise_positions.fetch_add(n_surp, Ordering::Relaxed);
-                    oracle_blended.fetch_add(blended_cnt, Ordering::Relaxed);
-                    let g = games_done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let now_saved = prev + n_s;
-                    if now_saved >= cfg.target_positions {
-                        stop.store(true, Ordering::Release);
-                    }
-                    if g % 250 == 0 || now_saved >= cfg.target_positions {
-                        let dt = start.elapsed().as_secs_f64().max(0.001);
-                        let nodes = total_nodes.load(Ordering::Relaxed);
-                        let surp = surprise_positions.load(Ordering::Relaxed);
-                        let blended = oracle_blended.load(Ordering::Relaxed);
-                        eprintln!(
-                            "[datagen] games={} pos={}/{} ({:.0} pos/s, surprise={:.1}%, blended={:.1}%) nps={:.2}M elapsed={:.1}s",
-                            g,
-                            now_saved,
-                            cfg.target_positions,
-                            now_saved as f64 / dt,
-                            100.0 * (surp as f64) / (now_saved.max(1) as f64),
-                            100.0 * (blended as f64) / (now_saved.max(1) as f64),
-                            (nodes as f64) / (dt * 1e6),
-                            dt,
-                        );
+                        out_pol_npy.reserve(WORKER_POL_FLUSH + 256);
                     }
                 }
             }
 
-            if (!out_fnsp.is_empty() || !out_npy.is_empty() || !out_pol.is_empty())
+            if (!out_fnsp.is_empty()
+                || !out_npy.is_empty()
+                || !out_pol.is_empty()
+                || !out_pol_npy.is_empty())
                 && io_tx
                     .send(IoPacket {
                         fnsp: out_fnsp,
                         npy: out_npy,
                         policy: out_pol,
+                        pol_npy: out_pol_npy,
                     })
                     .is_err()
             {
@@ -2115,30 +2492,34 @@ fn main() -> Result<(), String> {
     if let Some(h) = feeder_handle {
         h.join().map_err(|_| "oracle feeder panicked".to_string())?;
     }
-    let npy_shards = io_handle
+    let (npy_shards, pol_shards) = io_handle
         .join()
         .map_err(|_| "io writer thread panicked".to_string())??;
 
     let dt = start.elapsed().as_secs_f64().max(0.001);
     let saved = saved_positions.load(Ordering::Relaxed);
+    let saved_pol = saved_pol_positions.load(Ordering::Relaxed);
     let surp = surprise_positions.load(Ordering::Relaxed);
     let blended = oracle_blended.load(Ordering::Relaxed);
     let nodes = total_nodes.load(Ordering::Relaxed);
     let out_desc = cfg
         .npy_dir
         .as_ref()
+        .or(cfg.policy_npy_dir.as_ref())
         .or(cfg.out_path.as_ref())
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     println!(
-        "DATAGEN_DONE games={} positions={} surprise={} ({:.1}%) blended={} ({:.1}%) npy_shards={} pos_per_s={:.1} nps={:.2}M elapsed={:.1}s out={}",
+        "DATAGEN_DONE games={} positions={} pol_positions={} surprise={} ({:.1}%) blended={} ({:.1}%) npy_shards={} pol_shards={} pos_per_s={:.1} nps={:.2}M elapsed={:.1}s out={}",
         games_done.load(Ordering::Relaxed),
         saved,
+        saved_pol,
         surp,
         100.0 * (surp as f64) / (saved.max(1) as f64),
         blended,
         100.0 * (blended as f64) / (saved.max(1) as f64),
         npy_shards,
+        pol_shards,
         saved as f64 / dt,
         (nodes as f64) / (dt * 1e6),
         dt,
@@ -2669,5 +3050,86 @@ mod tests {
             blend_oracle_score_cp(40, 25, true, Some((0.40, 220)), 0.25, 0.30, 180.0),
             40
         );
+    }
+
+    #[test]
+    fn policy_npy_bitpack_wdl_and_shard_writer_parity() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 4 4",
+        ];
+        let mut records = Vec::new();
+        for fen in fens {
+            let pos = Position::from_fen(fen).expect("valid fen");
+            let mut raw = [0u8; PLANE_STRIDE];
+            encode_position_planes(std::slice::from_ref(&pos), &mut raw);
+            let (bits, tail) = pack_position_planes_bitpacked(&pos);
+            // Reference-oracle parity: unpack MSB-first bits and compare against raw planes.
+            for plane in 0..108 {
+                for sq in 0..64 {
+                    let b = bits[plane * 8 + (sq / 8)];
+                    let got = (b >> (7 - (sq % 8))) & 1;
+                    assert_eq!(got, raw[plane * 64 + sq] & 1, "plane={plane} sq={sq}");
+                }
+            }
+            assert_eq!(&tail[..], &raw[108 * 64..112 * 64]);
+
+            let wdl_win = compute_wdl_target(250, 1, 180.0);
+            let wdl_draw = compute_wdl_target(0, 0, 180.0);
+            let wdl_loss = compute_wdl_target(-250, -1, 180.0);
+            for w in [wdl_win, wdl_draw, wdl_loss] {
+                let s = w[0] + w[1] + w[2];
+                assert!((s - 1.0).abs() < 1e-5, "wdl sum={s}");
+                assert!(w[0] >= 0.0 && w[1] >= 0.0 && w[2] >= 0.0);
+            }
+            assert!(wdl_win[0] > wdl_draw[0] && wdl_draw[0] > wdl_loss[0]);
+
+            let mut legal = MoveList::new();
+            pos.generate_legal_moves(&mut legal);
+            let raw_top: Vec<(Move, u64)> = legal
+                .as_slice()
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, &m)| (m, (40 - i * 8) as u64))
+                .collect();
+            let (pidx, pprob) = pack_top_policy_indices(&pos, &raw_top).expect("packed policy");
+            let psum: f32 = pprob.iter().sum();
+            assert!((psum - 1.0).abs() < 1e-5, "policy prob sum={psum}");
+
+            records.push(PolicyNpyRecord {
+                planes_bits: bits,
+                planes_tail: tail,
+                wdl: wdl_draw,
+                policy_idx: pidx,
+                policy_prob: pprob,
+                mlh: 24.0,
+                weight: 1.4,
+            });
+        }
+
+        let tmp = std::env::temp_dir().join("finn_datagen_pol_npy_unit_test");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).expect("clean prior pol test dir");
+        }
+        let mut writer = PolicyNpyShardWriter::new(tmp.clone(), 1024, 99).unwrap();
+        writer.push_batch(&records).unwrap();
+        let shards = writer.finish().unwrap();
+        assert_eq!(shards, 1);
+        for suffix in [
+            "planes_bits",
+            "planes_tail",
+            "wdl",
+            "policy_idx",
+            "policy_prob",
+            "mlh",
+            "weight",
+        ] {
+            let bytes = fs::read(tmp.join(format!("pol_shard_00000_{suffix}.npy"))).unwrap();
+            assert_eq!(&bytes[..6], b"\x93NUMPY");
+            let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            assert_eq!((10 + hlen) % 64, 0, "unaligned header for {suffix}");
+        }
+        fs::remove_dir_all(&tmp).expect("cleanup pol test dir");
     }
 }
