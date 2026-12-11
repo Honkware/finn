@@ -5,7 +5,7 @@ use std::path::Path;
 use finn_core::{Color, Move, MoveKind, Piece, Position, Square};
 
 pub const L1_SIZE: usize = 512;
-pub const L1_MAX: usize = 2048;
+pub const L1_MAX: usize = 3072;
 pub const HALF_PS_FEATURES: usize = 2 * 6 * 64;
 pub const KING_BUCKETS: usize = 8;
 pub const THREAT_SQ_BUCKETS: usize = 8;
@@ -5030,7 +5030,7 @@ mod v3_tests {
             return;
         }
         // Cover widths divisible by 128 plus 16/32-element tails and full DELTA_BATCH_CAP batches.
-        for &n in &[16usize, 48, 128, 144, 256, 512, 2048] {
+        for &n in &[16usize, 48, 128, 144, 256, 512, 2048, 3072] {
             let src: Vec<i16> = (0..n).map(|i| ((i * 73 + 17) % 1024) as i16 - 512).collect();
             let sub_rows: Vec<Vec<i16>> = (0..DELTA_BATCH_CAP)
                 .map(|r| (0..n).map(|i| (((i + r * 19) * 31) % 256) as i16 - 128).collect())
@@ -5075,7 +5075,7 @@ mod v3_tests {
         // 1. Exact AVX2 vs scalar deep head parity across sparse, dense, zero, saturated, and odd-NNZ inputs.
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
-            for &l1 in &[256usize, 512, 2048] {
+            for &l1 in &[256usize, 512, 2048, 3072] {
                 let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5];
                 for w in &mut fc0_weights {
                     *w = ((next_u64() % 129) as i32 - 64) as i8;

@@ -20,7 +20,7 @@ from torch import Tensor, nn
 
 # Exact layout and quantization constants matching crates/finn-ab/src/nnue.rs.
 L1_SIZE = 512
-L1_MAX = 2048
+L1_MAX = 3072
 HALF_PS_FEATURES = 2 * 6 * 64
 KING_BUCKETS = 8
 THREAT_SQ_BUCKETS = 8
