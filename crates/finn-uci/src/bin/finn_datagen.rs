@@ -76,6 +76,8 @@ struct Config {
     policy_out: Option<PathBuf>,
     policy_npy_dir: Option<PathBuf>,
     reanalyze_fens: Option<PathBuf>,
+    ingest_tsv: Option<PathBuf>,
+    shard_prefix: String,
     nnue_mode: String,
     small_nnue_path: Option<PathBuf>,
     weights_path: Option<PathBuf>,
@@ -119,6 +121,8 @@ impl Default for Config {
             policy_out: None,
             policy_npy_dir: None,
             reanalyze_fens: None,
+            ingest_tsv: None,
+            shard_prefix: String::new(),
             nnue_mode: "bootstrap_fast".to_string(),
             small_nnue_path: None,
             weights_path: None,
@@ -241,6 +245,7 @@ struct IoPacket {
 
 struct NpyShardWriter {
     dir: PathBuf,
+    prefix: String,
     shard_size: usize,
     shard_idx: usize,
     ring: Vec<NpyRecord>,
@@ -249,9 +254,24 @@ struct NpyShardWriter {
 
 impl NpyShardWriter {
     fn new(dir: PathBuf, shard_size: usize, seed: u64) -> Result<Self, String> {
+        Self::with_prefix(dir, "", shard_size, seed)
+    }
+
+    fn with_prefix(
+        dir: PathBuf,
+        shard_prefix: &str,
+        shard_size: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("create npy dir {}: {e}", dir.display()))?;
+        let prefix = if shard_prefix.is_empty() {
+            "shard".to_string()
+        } else {
+            format!("{shard_prefix}_shard")
+        };
         Ok(Self {
             dir,
+            prefix,
             shard_size: shard_size.max(1024),
             shard_idx: 0,
             ring: Vec::with_capacity(shard_size.max(1024) + WORKER_FLUSH_RECORDS),
@@ -283,7 +303,7 @@ impl NpyShardWriter {
             perm.swap(i, j);
         }
         let slice = &self.ring[..count];
-        let prefix = format!("shard_{:05}", self.shard_idx);
+        let prefix = format!("{}_{:05}", self.prefix, self.shard_idx);
         self.shard_idx += 1;
 
         write_npy_2d_i16(
@@ -525,6 +545,18 @@ fn compute_wdl_target(score_cp: i16, stm_res_i8: i8, td_scale_cp: f32) -> [f32; 
     [win_p / sum, draw_p / sum, loss_p / sum]
 }
 
+/// Computes pure centipawn `(win, draw, loss)` probabilities when no game outcome is attached.
+fn compute_wdl_pure_cp(score_cp: i16, scale_cp: f32) -> [f32; 3] {
+    let scale = scale_cp.max(10.0);
+    let x = (f32::from(score_cp) / scale).clamp(-20.0, 20.0);
+    let val = 1.0 / (1.0 + (-x).exp());
+    let draw_p = (0.55 * (1.0 - (2.0 * val - 1.0).abs().powf(1.4))).max(0.02);
+    let win_p = (val - 0.5 * draw_p).max(0.0);
+    let loss_p = (1.0 - win_p - draw_p).max(0.0);
+    let sum = (win_p + draw_p + loss_p).max(1e-6);
+    [win_p / sum, draw_p / sum, loss_p / sum]
+}
+
 fn pack_top_policy_indices(
     pos: &Position,
     raw: &[(Move, u64)],
@@ -558,6 +590,7 @@ fn pack_top_policy_indices(
 
 struct PolicyNpyShardWriter {
     dir: PathBuf,
+    prefix: String,
     shard_size: usize,
     shard_idx: usize,
     ring: Vec<PolicyNpyRecord>,
@@ -566,11 +599,26 @@ struct PolicyNpyShardWriter {
 
 impl PolicyNpyShardWriter {
     fn new(dir: PathBuf, shard_size: usize, seed: u64) -> Result<Self, String> {
+        Self::with_prefix(dir, "", shard_size, seed)
+    }
+
+    fn with_prefix(
+        dir: PathBuf,
+        shard_prefix: &str,
+        shard_size: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create policy npy dir {}: {e}", dir.display()))?;
         let sz = shard_size.max(1024);
+        let prefix = if shard_prefix.is_empty() {
+            "pol_shard".to_string()
+        } else {
+            format!("{shard_prefix}_pol_shard")
+        };
         Ok(Self {
             dir,
+            prefix,
             shard_size: sz,
             shard_idx: 0,
             ring: Vec::with_capacity(sz + WORKER_POL_FLUSH),
@@ -601,7 +649,7 @@ impl PolicyNpyShardWriter {
             perm.swap(i, j);
         }
         let slice = &self.ring[..count];
-        let prefix = format!("pol_shard_{:05}", self.shard_idx);
+        let prefix = format!("{}_{:05}", self.prefix, self.shard_idx);
         self.shard_idx += 1;
 
         write_npy_bytes(
@@ -732,7 +780,12 @@ fn spawn_io_writer(
         None => None,
     };
     let mut npy_writer = match &cfg.npy_dir {
-        Some(dir) => Some(NpyShardWriter::new(dir.clone(), cfg.shard_size, cfg.seed)?),
+        Some(dir) => Some(NpyShardWriter::with_prefix(
+            dir.clone(),
+            &cfg.shard_prefix,
+            cfg.shard_size,
+            cfg.seed,
+        )?),
         None => None,
     };
     let mut policy_writer = match &cfg.policy_out {
@@ -748,8 +801,9 @@ fn spawn_io_writer(
         None => None,
     };
     let mut pol_npy_writer = match &cfg.policy_npy_dir {
-        Some(dir) => Some(PolicyNpyShardWriter::new(
+        Some(dir) => Some(PolicyNpyShardWriter::with_prefix(
             dir.clone(),
+            &cfg.shard_prefix,
             cfg.policy_shard_size,
             cfg.seed,
         )?),
@@ -840,6 +894,15 @@ fn parse_args() -> Result<Config, String> {
             "--reanalyze-fens" => {
                 let v = next(i)?;
                 cfg.reanalyze_fens = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+                i += 2;
+            }
+            "--ingest-tsv" => {
+                let v = next(i)?;
+                cfg.ingest_tsv = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+                i += 2;
+            }
+            "--shard-prefix" => {
+                cfg.shard_prefix = next(i)?.to_string();
                 i += 2;
             }
             "--nnue" => {
@@ -1881,8 +1944,257 @@ fn run_reanalyze_mode(
     Ok(())
 }
 
+fn parse_ingest_tsv_line(
+    line: &str,
+    emit_npy: bool,
+    emit_pol_npy: bool,
+    td_scale_cp: f32,
+    tmp_w: &mut Vec<u16>,
+    tmp_b: &mut Vec<u16>,
+) -> (Option<NpyRecord>, Option<PolicyNpyRecord>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let mut parts = trimmed.split('\t');
+    let fen = match parts.next() {
+        Some(f) if !f.is_empty() => f,
+        _ => return (None, None),
+    };
+    let cp_i32 = match parts.next().and_then(|s| s.parse::<i32>().ok()) {
+        Some(v) => v,
+        None => return (None, None),
+    };
+    let best_uci = parts.next().unwrap_or("").trim();
+    let mlh = parts
+        .next()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(30.0)
+        .clamp(1.0, 128.0);
+    let stm_res_opt = parts.next().and_then(|s| s.parse::<i8>().ok());
+
+    let Ok(pos) = Position::from_fen(fen) else {
+        return (None, None);
+    };
+    let best_mv = if !best_uci.is_empty() {
+        Move::from_uci(&pos, best_uci)
+    } else {
+        None
+    };
+
+    let cp_i16 = cp_i32.clamp(-30_000, 30_000) as i16;
+    let npy_rec = if emit_npy
+        && !pos.in_check()
+        && cp_i32.abs() < 2_500
+        && best_mv.is_none_or(|m| !m.is_capture() && !m.is_promotion())
+    {
+        extract_v5_features(&pos, Color::White, tmp_w);
+        extract_v5_features(&pos, Color::Black, tmp_b);
+        let (stm_src, ntm_src) = if pos.side == Color::White {
+            (tmp_w.as_slice(), tmp_b.as_slice())
+        } else {
+            (tmp_b.as_slice(), tmp_w.as_slice())
+        };
+        let mut stm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+        let mut ntm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+        for (i, &f) in stm_src.iter().take(NPY_MAX_FEATS).enumerate() {
+            stm_idx[i] = f as i16;
+        }
+        for (i, &f) in ntm_src.iter().take(NPY_MAX_FEATS).enumerate() {
+            ntm_idx[i] = f as i16;
+        }
+        Some(NpyRecord {
+            stm_idx,
+            ntm_idx,
+            cp: cp_i16,
+            res: stm_res_opt.unwrap_or(0).clamp(-1, 1),
+            weight_q: 1_000,
+            flags: FLAG_DEEP,
+            bucket: output_bucket_u8(pos.occupancy().count_ones()),
+        })
+    } else {
+        None
+    };
+
+    let pol_rec = if emit_pol_npy {
+        best_mv.and_then(|mv| {
+            let pidx = move_to_policy_idx(mv, pos.side) as usize;
+            if pidx >= POLICY_SIZE {
+                return None;
+            }
+            let (planes_bits, planes_tail) = pack_position_planes_bitpacked(&pos);
+            let wdl = match stm_res_opt {
+                Some(r) => compute_wdl_target(cp_i16, r.clamp(-1, 1), td_scale_cp),
+                None => compute_wdl_pure_cp(cp_i16, td_scale_cp),
+            };
+            Some(PolicyNpyRecord {
+                planes_bits,
+                planes_tail,
+                wdl,
+                policy_idx: [pidx as i16, 0, 0, 0],
+                policy_prob: [1.0, 0.0, 0.0, 0.0],
+                mlh,
+                weight: 1.0,
+            })
+        })
+    } else {
+        None
+    };
+
+    (npy_rec, pol_rec)
+}
+
+fn run_ingest_tsv_mode(
+    cfg: &Arc<Config>,
+    src: &Path,
+    io_tx: &SyncSender<IoPacket>,
+) -> Result<(), String> {
+    let emit_npy = cfg.npy_dir.is_some();
+    let emit_pol_npy = cfg.policy_npy_dir.is_some();
+    if !emit_npy && !emit_pol_npy {
+        return Err("--ingest-tsv requires --npy-dir and/or --policy-npy-dir".to_string());
+    }
+
+    let start = Instant::now();
+    let n_threads = cfg.threads.max(1);
+    let mut worker_txs = Vec::with_capacity(n_threads);
+    let mut workers = Vec::with_capacity(n_threads);
+    let saved_npy = Arc::new(AtomicU64::new(0));
+    let saved_pol = Arc::new(AtomicU64::new(0));
+    let seen_lines = Arc::new(AtomicU64::new(0));
+
+    for _ in 0..n_threads {
+        let (tx, rx) = mpsc::sync_channel::<Vec<String>>(4);
+        let io_tx_c = io_tx.clone();
+        let sn = Arc::clone(&saved_npy);
+        let sp = Arc::clone(&saved_pol);
+        let td_scale = cfg.td_scale_cp;
+        let h = thread::spawn(move || -> Result<(), String> {
+            let mut tmp_w = Vec::with_capacity(64);
+            let mut tmp_b = Vec::with_capacity(64);
+            let mut npy_buf = Vec::with_capacity(WORKER_FLUSH_RECORDS);
+            let mut pol_buf = Vec::with_capacity(WORKER_POL_FLUSH);
+            while let Ok(chunk) = rx.recv() {
+                for line in &chunk {
+                    let (nr, pr) = parse_ingest_tsv_line(
+                        line,
+                        emit_npy,
+                        emit_pol_npy,
+                        td_scale,
+                        &mut tmp_w,
+                        &mut tmp_b,
+                    );
+                    if let Some(rec) = nr {
+                        npy_buf.push(rec);
+                    }
+                    if let Some(rec) = pr {
+                        pol_buf.push(rec);
+                    }
+                    if npy_buf.len() >= WORKER_FLUSH_RECORDS || pol_buf.len() >= WORKER_POL_FLUSH {
+                        sn.fetch_add(npy_buf.len() as u64, Ordering::Relaxed);
+                        sp.fetch_add(pol_buf.len() as u64, Ordering::Relaxed);
+                        io_tx_c
+                            .send(IoPacket {
+                                fnsp: Vec::new(),
+                                npy: std::mem::take(&mut npy_buf),
+                                policy: String::new(),
+                                pol_npy: std::mem::take(&mut pol_buf),
+                            })
+                            .map_err(|_| "io writer closed".to_string())?;
+                    }
+                }
+            }
+            if !npy_buf.is_empty() || !pol_buf.is_empty() {
+                sn.fetch_add(npy_buf.len() as u64, Ordering::Relaxed);
+                sp.fetch_add(pol_buf.len() as u64, Ordering::Relaxed);
+                io_tx_c
+                    .send(IoPacket {
+                        fnsp: Vec::new(),
+                        npy: npy_buf,
+                        policy: String::new(),
+                        pol_npy: pol_buf,
+                    })
+                    .map_err(|_| "io writer closed".to_string())?;
+            }
+            Ok(())
+        });
+        worker_txs.push(tx);
+        workers.push(h);
+    }
+
+    let reader: Box<dyn BufRead> = if src.as_os_str() == "-" {
+        Box::new(BufReader::with_capacity(4 << 20, std::io::stdin().lock()))
+    } else {
+        let f = File::open(src).map_err(|e| format!("open ingest tsv {}: {e}", src.display()))?;
+        Box::new(BufReader::with_capacity(4 << 20, f))
+    };
+
+    let mut chunk = Vec::with_capacity(4096);
+    let mut rr = 0usize;
+    let limit = if cfg.target_positions > 0 && cfg.target_positions != 1_000_000 {
+        cfg.target_positions
+    } else {
+        u64::MAX
+    };
+    let mut total_in = 0u64;
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| format!("read tsv line: {e}"))?;
+        if line.is_empty() {
+            continue;
+        }
+        chunk.push(line);
+        total_in += 1;
+        if chunk.len() >= 4096 {
+            let batch = std::mem::replace(&mut chunk, Vec::with_capacity(4096));
+            worker_txs[rr % n_threads]
+                .send(batch)
+                .map_err(|_| "ingest worker closed".to_string())?;
+            rr += 1;
+            seen_lines.store(total_in, Ordering::Relaxed);
+            if saved_npy.load(Ordering::Relaxed) >= limit
+                || (emit_pol_npy && !emit_npy && saved_pol.load(Ordering::Relaxed) >= limit)
+            {
+                break;
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        worker_txs[rr % n_threads]
+            .send(chunk)
+            .map_err(|_| "ingest worker closed".to_string())?;
+    }
+    drop(worker_txs);
+    for h in workers {
+        h.join().map_err(|_| "ingest worker panicked".to_string())??;
+    }
+
+    let dt = start.elapsed().as_secs_f64().max(1e-6);
+    let n_npy = saved_npy.load(Ordering::Relaxed);
+    let n_pol = saved_pol.load(Ordering::Relaxed);
+    println!(
+        "INGEST_TSV_DONE lines={} nnue_positions={} pol_positions={} pos_per_s={:.1} elapsed={:.1}s",
+        total_in,
+        n_npy,
+        n_pol,
+        (n_npy.max(n_pol) as f64) / dt,
+        dt,
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let cfg = Arc::new(parse_args()?);
+    if let Some(ref tsv_path) = cfg.ingest_tsv {
+        let (io_tx, io_handle) = spawn_io_writer(&cfg)?;
+        run_ingest_tsv_mode(&cfg, tsv_path, &io_tx)?;
+        drop(io_tx);
+        let (shards, pol_shards) = io_handle
+            .join()
+            .map_err(|_| "io writer thread panicked".to_string())??;
+        eprintln!("[ingest-tsv] flushed {shards} .npy shards, {pol_shards} policy shards");
+        return Ok(());
+    }
     let weights = match cfg.nnue_mode.as_str() {
         "bootstrap_fast" | "" => Arc::new(NnueWeights::bootstrap_fast()),
         "bootstrap" => Arc::new(NnueWeights::bootstrap()),
@@ -3131,5 +3443,101 @@ mod tests {
             assert_eq!((10 + hlen) % 64, 0, "unaligned header for {suffix}");
         }
         fs::remove_dir_all(&tmp).expect("cleanup pol test dir");
+    }
+
+    #[test]
+    fn ingest_tsv_matches_v5_and_bitpack_oracle() {
+        let quiet_white = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let quiet_black = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        let capture_pos = "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2";
+        let check_pos = "rnbqkbnr/ppppp1pp/8/5p1Q/4P3/8/PPPP1PPP/RNB1KBNR b KQkq - 1 2";
+
+        let mut tw = Vec::new();
+        let mut tb = Vec::new();
+
+        // Quiet white startpos: emitted to both NNUE and Policy with pure-cp WDL.
+        let (nr_w, pr_w) = parse_ingest_tsv_line(
+            &format!("{quiet_white}\t28\te2e4\t42.0"),
+            true,
+            true,
+            400.0,
+            &mut tw,
+            &mut tb,
+        );
+        let nr_w = nr_w.expect("quiet white must emit NNUE record");
+        let pr_w = pr_w.expect("quiet white must emit policy record");
+        assert_eq!(nr_w.cp, 28);
+        assert_eq!(nr_w.weight_q, 1_000);
+        assert_eq!(nr_w.bucket, output_bucket_u8(32));
+        let pos_w = Position::from_fen(quiet_white).unwrap();
+        let mut ref_w = Vec::new();
+        let mut ref_b = Vec::new();
+        extract_v5_features(&pos_w, Color::White, &mut ref_w);
+        extract_v5_features(&pos_w, Color::Black, &mut ref_b);
+        for (i, &f) in ref_w.iter().enumerate() {
+            assert_eq!(nr_w.stm_idx[i], f as i16);
+        }
+        assert_eq!(nr_w.stm_idx[ref_w.len()], V5_PAD_IDX);
+        let (ref_bits, ref_tail) = pack_position_planes_bitpacked(&pos_w);
+        assert_eq!(pr_w.planes_bits, ref_bits);
+        assert_eq!(pr_w.planes_tail, ref_tail);
+        assert_eq!(pr_w.policy_prob[0], 1.0);
+        assert!((pr_w.mlh - 42.0).abs() < 1e-5);
+
+        // Quiet black-to-move: stm_idx must match Black perspective features.
+        let (nr_b, pr_b) = parse_ingest_tsv_line(
+            &format!("{quiet_black}\t-15\tc7c5\t38.0"),
+            true,
+            true,
+            400.0,
+            &mut tw,
+            &mut tb,
+        );
+        let nr_b = nr_b.expect("quiet black must emit NNUE record");
+        assert!(pr_b.is_some());
+        let pos_b = Position::from_fen(quiet_black).unwrap();
+        extract_v5_features(&pos_b, Color::Black, &mut ref_b);
+        for (i, &f) in ref_b.iter().enumerate() {
+            assert_eq!(nr_b.stm_idx[i], f as i16);
+        }
+
+        // Capture best move and in-check position: excluded from quiet NNUE, included in Policy.
+        let (nr_cap, pr_cap) = parse_ingest_tsv_line(
+            &format!("{capture_pos}\t45\te4d5\t30.0"),
+            true,
+            true,
+            400.0,
+            &mut tw,
+            &mut tb,
+        );
+        assert!(nr_cap.is_none(), "capture best move must be filtered from quiet NNUE");
+        assert!(pr_cap.is_some(), "capture best move must be kept for Policy");
+
+        let (nr_chk, pr_chk) = parse_ingest_tsv_line(
+            &format!("{check_pos}\t-120\tg7g6\t25.0"),
+            true,
+            true,
+            400.0,
+            &mut tw,
+            &mut tb,
+        );
+        assert!(nr_chk.is_none(), "in-check position must be filtered from quiet NNUE");
+        assert!(pr_chk.is_some(), "in-check position must be kept for Policy");
+
+        // Custom shard prefix writes collision-free filenames.
+        let tmp = std::env::temp_dir().join("finn_datagen_ingest_prefix_test");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).expect("clean prior prefix test dir");
+        }
+        let mut nw = NpyShardWriter::with_prefix(tmp.clone(), "li07", 1024, 11).unwrap();
+        nw.push_batch(&[nr_w]).unwrap();
+        assert_eq!(nw.finish().unwrap(), 1);
+        assert!(tmp.join("li07_shard_00000_stm_idx.npy").is_file());
+
+        let mut pw = PolicyNpyShardWriter::with_prefix(tmp.clone(), "li07", 1024, 11).unwrap();
+        pw.push_batch(&[pr_w]).unwrap();
+        assert_eq!(pw.finish().unwrap(), 1);
+        assert!(tmp.join("li07_pol_shard_00000_planes_bits.npy").is_file());
+        fs::remove_dir_all(&tmp).expect("cleanup prefix test dir");
     }
 }
