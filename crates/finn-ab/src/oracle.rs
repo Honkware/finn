@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn oracle_sharded_drain_disjoint_and_complete() {
         let oracle = InteriorOracle::new(1);
-        let mut root = Position::startpos();
+        let root = Position::startpos();
         let mut moves = MoveList::new();
         root.generate_legal_moves(&mut moves);
         let slice = moves.as_slice();

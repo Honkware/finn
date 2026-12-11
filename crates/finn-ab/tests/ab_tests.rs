@@ -689,6 +689,7 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
         out_biases: [0; finn_ab::nnue::OUTPUT_BUCKETS],
         threat_v5: false,
         deep_head: None,
+        psqt_weights: None,
     };
 
     let mut finny_v4 = FinnyTable::new();

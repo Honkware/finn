@@ -30,13 +30,17 @@ NUM_FEATURES_V3 = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEATURES
 
 KING_BUCKETS_V5 = 12
 KING_ZONES_V5 = 3
+KING_BUCKETS_V6 = 32
+KING_ZONES_V6 = 8
 THREAT_TYPES_V5 = 2 * 6 * 4
 THREAT_FEATURES_V5 = THREAT_TYPES_V5 * 64
 NUM_FEATURES_V5 = KING_BUCKETS_V5 * HALF_PS_FEATURES + THREAT_FEATURES_V5
+NUM_FEATURES_V6 = KING_BUCKETS_V6 * HALF_PS_FEATURES + THREAT_FEATURES_V5
 L2_SIZE_V5 = 16
 L3_SIZE_V5 = 32
 Q_ACT_V5 = 127
 Q_L_V5 = 64
+PSQT_SCALE_V6 = 64
 
 FLAG_SURPRISE = 1
 FLAG_DISAGREE = 2
@@ -52,6 +56,7 @@ MAGIC_V2 = b"FNNUE002"
 MAGIC_V3 = b"FNNUE003"
 MAGIC_V4 = b"FNNUE004"
 MAGIC_V5 = b"FNNUE005"
+MAGIC_V6 = b"FNNUE006"
 HEADER_LEN = 24
 PAYLOAD_LEN = L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4
 FILE_LEN = HEADER_LEN + PAYLOAD_LEN + 4
@@ -150,6 +155,29 @@ def king_bucket_and_mirror_v5_osq(osq: int) -> tuple[int, bool]:
     else:
         bucket = 10 + (mf >> 1)
     return bucket, mirror
+
+
+def king_bucket_and_mirror_v6_osq(osq: int) -> tuple[int, bool]:
+    file_idx = osq & 7
+    rank = osq >> 3
+    mirror = file_idx >= 4
+    mf = (7 - file_idx) if mirror else file_idx
+    return rank * 4 + mf, mirror
+
+
+def v6_to_v5_king_bucket(kb_v6: int) -> int:
+    """Exact parent V5 king bucket (0..11) covering a V6 mirrored king bucket (0..31)."""
+    rank = kb_v6 >> 2
+    mf = kb_v6 & 3
+    if rank == 0:
+        return mf
+    if rank == 1:
+        return 4 + (mf >> 1)
+    if rank in (2, 3):
+        return 6 + (mf >> 1)
+    if rank in (4, 5):
+        return 8 + (mf >> 1)
+    return 10 + (mf >> 1)
 
 
 def remap_v1_features_to_v3(feats: Sequence[int]) -> list[int]:
@@ -360,16 +388,14 @@ def extract_fen_features(fen: str) -> tuple[list[int], list[int], int]:
     return white_feats, black_feats, stm
 
 
-def extract_fen_features_v5(fen: str) -> tuple[list[int], list[int], int]:
-    """Parse a FEN string into FNNUE005 (white_features, black_features, stm) matching finn-ab."""
+def _extract_fen_features_threat(fen: str, king_buckets: int) -> tuple[list[int], list[int], int]:
     color_bb, piece_bb, threats, pawn_threats, stm = _parse_fen_state(fen)
     wk_bb = color_bb[WHITE] & piece_bb[KING]
     bk_bb = color_bb[BLACK] & piece_bb[KING]
-    w_kb, w_mir = king_bucket_and_mirror_v5_osq((wk_bb & -wk_bb).bit_length() - 1) if wk_bb else (0, False)
-    b_kb, b_mir = (
-        king_bucket_and_mirror_v5_osq(((bk_bb & -bk_bb).bit_length() - 1) ^ 56) if bk_bb else (0, False)
-    )
-    threat_base = KING_BUCKETS_V5 * HALF_PS_FEATURES
+    kb_fn = king_bucket_and_mirror_v6_osq if king_buckets == KING_BUCKETS_V6 else king_bucket_and_mirror_v5_osq
+    w_kb, w_mir = kb_fn((wk_bb & -wk_bb).bit_length() - 1) if wk_bb else (0, False)
+    b_kb, b_mir = kb_fn(((bk_bb & -bk_bb).bit_length() - 1) ^ 56) if bk_bb else (0, False)
+    threat_base = king_buckets * HALF_PS_FEATURES
 
     white_feats: list[int] = []
     black_feats: list[int] = []
@@ -413,6 +439,16 @@ def extract_fen_features_v5(fen: str) -> tuple[list[int], list[int], int]:
                     m ^= lsb
 
     return white_feats, black_feats, stm
+
+
+def extract_fen_features_v5(fen: str) -> tuple[list[int], list[int], int]:
+    """Parse a FEN string into FNNUE005 (white_features, black_features, stm) matching finn-ab."""
+    return _extract_fen_features_threat(fen, KING_BUCKETS_V5)
+
+
+def extract_fen_features_v6(fen: str) -> tuple[list[int], list[int], int]:
+    """Parse a FEN string into FNNUE006 (32 king buckets + threats) matching finn-ab."""
+    return _extract_fen_features_threat(fen, KING_BUCKETS_V6)
 
 
 @dataclass(slots=True, frozen=True)
@@ -639,36 +675,44 @@ def _ste_round_clamp(x: Tensor, scale: float, q_min: float, q_max: float) -> Ten
 
 
 class DeepThreatNnue(nn.Module):
-    """FNNUE005 deep NNUE with 3-Tier Hierarchical Virtual Factorizer and L1 -> 16 (15+skip) -> 32 -> 1 head."""
+    """FNNUE005/FNNUE006 deep NNUE with 3-Tier Virtual Factorizer, optional PSQT bypass, and L1 -> 16 -> 32 -> 1 head."""
 
     def __init__(
         self,
         l1_size: int = 1024,
         num_buckets: int = OUTPUT_BUCKETS,
         *,
+        king_buckets: int = KING_BUCKETS_V5,
+        use_psqt: bool = False,
         use_factorizer: bool = True,
         bf16_ft: bool = False,
     ) -> None:
         super().__init__()
         if l1_size < 64 or l1_size > L1_MAX or l1_size % 64 != 0:
-            raise ValueError(f"FNNUE005 l1_size must be a multiple of 64 in [64, {L1_MAX}], got {l1_size}")
+            raise ValueError(f"FNNUE005/006 l1_size must be a multiple of 64 in [64, {L1_MAX}], got {l1_size}")
         if num_buckets != OUTPUT_BUCKETS:
-            raise ValueError(f"FNNUE005 requires num_buckets == {OUTPUT_BUCKETS}, got {num_buckets}")
-        self.king_buckets = KING_BUCKETS_V5
-        self.ps_limit = KING_BUCKETS_V5 * HALF_PS_FEATURES
-        self.num_features = NUM_FEATURES_V5
+            raise ValueError(f"FNNUE005/006 requires num_buckets == {OUTPUT_BUCKETS}, got {num_buckets}")
+        if king_buckets not in (KING_BUCKETS_V5, KING_BUCKETS_V6):
+            raise ValueError(
+                f"FNNUE005/006 requires king_buckets in ({KING_BUCKETS_V5}, {KING_BUCKETS_V6}), got {king_buckets}"
+            )
+        self.king_buckets = int(king_buckets)
+        self.king_zones = KING_ZONES_V6 if self.king_buckets == KING_BUCKETS_V6 else KING_ZONES_V5
+        self.ps_limit = self.king_buckets * HALF_PS_FEATURES
+        self.num_features = self.ps_limit + THREAT_FEATURES_V5
         self.l1_size = l1_size
         self.num_buckets = num_buckets
         self.pairwise = True
+        self.use_psqt = bool(use_psqt or self.king_buckets == KING_BUCKETS_V6)
         self.use_factorizer = bool(use_factorizer)
         self.bf16_ft = bool(bf16_ft)
 
         # Extra zeroed padding row at index `padding_idx` eliminates 201 MB/step torch.cat copies.
         self.ft = nn.EmbeddingBag(
-            NUM_FEATURES_V5 + 1,
+            self.num_features + 1,
             l1_size,
             mode="sum",
-            padding_idx=NUM_FEATURES_V5,
+            padding_idx=self.num_features,
             include_last_offset=True,
         )
         # Tier 1: Global Piece-Square factorizer (768 -> L1), ignores king bucket.
@@ -679,12 +723,12 @@ class DeepThreatNnue(nn.Module):
             padding_idx=HALF_PS_FEATURES,
             include_last_offset=True,
         )
-        # Tier 2: King-Zone factorizer (3 * 768 -> L1), groups 12 king buckets into 3 zones (0..3, 4..7, 8..11).
+        # Tier 2: King-Zone factorizer (king_zones * 768 -> L1), groups every 4 buckets into one zone.
         self.ft_virtual_kz = nn.EmbeddingBag(
-            KING_ZONES_V5 * HALF_PS_FEATURES + 1,
+            self.king_zones * HALF_PS_FEATURES + 1,
             l1_size,
             mode="sum",
-            padding_idx=KING_ZONES_V5 * HALF_PS_FEATURES,
+            padding_idx=self.king_zones * HALF_PS_FEATURES,
             include_last_offset=True,
         )
         # Tier 3: Threat-Type factorizer (2 * 6 * 4 = 48 -> L1), ignores square.
@@ -695,6 +739,42 @@ class DeepThreatNnue(nn.Module):
             padding_idx=THREAT_TYPES_V5,
             include_last_offset=True,
         )
+        if self.use_psqt:
+            # Direct incremental PSQT bypass in EVAL_SCALE units (quantized by EVAL_SCALE * PSQT_SCALE_V6 at export).
+            self.psqt: nn.EmbeddingBag | None = nn.EmbeddingBag(
+                self.num_features + 1,
+                OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=self.num_features,
+                include_last_offset=True,
+            )
+            self.psqt_virtual_ps: nn.EmbeddingBag | None = nn.EmbeddingBag(
+                HALF_PS_FEATURES + 1,
+                OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=HALF_PS_FEATURES,
+                include_last_offset=True,
+            )
+            self.psqt_virtual_kz: nn.EmbeddingBag | None = nn.EmbeddingBag(
+                self.king_zones * HALF_PS_FEATURES + 1,
+                OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=self.king_zones * HALF_PS_FEATURES,
+                include_last_offset=True,
+            )
+            self.psqt_virtual_threat: nn.EmbeddingBag | None = nn.EmbeddingBag(
+                THREAT_TYPES_V5 + 1,
+                OUTPUT_BUCKETS,
+                mode="sum",
+                padding_idx=THREAT_TYPES_V5,
+                include_last_offset=True,
+            )
+        else:
+            self.psqt = None
+            self.psqt_virtual_ps = None
+            self.psqt_virtual_kz = None
+            self.psqt_virtual_threat = None
+
         self.ft_bias = nn.Parameter(torch.zeros(l1_size))
         self.fc0_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, l1_size, L2_SIZE_V5))
         self.fc0_bias = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, L2_SIZE_V5))
@@ -716,10 +796,24 @@ class DeepThreatNnue(nn.Module):
             self.ft_virtual_ps.weight.requires_grad_(False)
             self.ft_virtual_kz.weight.requires_grad_(False)
             self.ft_virtual_threat.weight.requires_grad_(False)
+        if self.use_psqt:
+            assert self.psqt is not None
+            assert self.psqt_virtual_ps is not None
+            assert self.psqt_virtual_kz is not None
+            assert self.psqt_virtual_threat is not None
+            with torch.no_grad():
+                self.psqt.weight.zero_()
+                self.psqt_virtual_ps.weight.zero_()
+                self.psqt_virtual_kz.weight.zero_()
+                self.psqt_virtual_threat.weight.zero_()
+            if not self.use_factorizer:
+                self.psqt_virtual_ps.weight.requires_grad_(False)
+                self.psqt_virtual_kz.weight.requires_grad_(False)
+                self.psqt_virtual_threat.weight.requires_grad_(False)
         with torch.no_grad():
-            self.ft.weight[NUM_FEATURES_V5].zero_()
+            self.ft.weight[self.num_features].zero_()
             self.ft_virtual_ps.weight[HALF_PS_FEATURES].zero_()
-            self.ft_virtual_kz.weight[KING_ZONES_V5 * HALF_PS_FEATURES].zero_()
+            self.ft_virtual_kz.weight[self.king_zones * HALF_PS_FEATURES].zero_()
             self.ft_virtual_threat.weight[THREAT_TYPES_V5].zero_()
         nn.init.normal_(self.fc0_weight, mean=0.0, std=0.05)
         nn.init.normal_(self.fc1_weight, mean=0.0, std=0.05)
@@ -736,10 +830,10 @@ class DeepThreatNnue(nn.Module):
         _unexpected_keys: list[str],
         _error_msgs: list[str],
     ) -> None:
-        _pad_embedding_row_if_needed(state_dict, f"{prefix}ft.weight", NUM_FEATURES_V5 + 1)
+        _pad_embedding_row_if_needed(state_dict, f"{prefix}ft.weight", self.num_features + 1)
         _pad_embedding_row_if_needed(state_dict, f"{prefix}ft_virtual_ps.weight", HALF_PS_FEATURES + 1)
         _pad_embedding_row_if_needed(
-            state_dict, f"{prefix}ft_virtual_kz.weight", KING_ZONES_V5 * HALF_PS_FEATURES + 1
+            state_dict, f"{prefix}ft_virtual_kz.weight", self.king_zones * HALF_PS_FEATURES + 1
         )
         _pad_embedding_row_if_needed(
             state_dict, f"{prefix}ft_virtual_threat.weight", THREAT_TYPES_V5 + 1
@@ -749,9 +843,18 @@ class DeepThreatNnue(nn.Module):
             kz_key = f"{prefix}ft_virtual_kz.weight"
             th_key = f"{prefix}ft_virtual_threat.weight"
             if kz_key not in state_dict:
-                state_dict[kz_key] = ref.new_zeros((KING_ZONES_V5 * HALF_PS_FEATURES + 1, self.l1_size))
+                state_dict[kz_key] = ref.new_zeros((self.king_zones * HALF_PS_FEATURES + 1, self.l1_size))
             if th_key not in state_dict:
                 state_dict[th_key] = ref.new_zeros((THREAT_TYPES_V5 + 1, self.l1_size))
+            if self.use_psqt:
+                for p_key, rows in (
+                    (f"{prefix}psqt.weight", self.num_features + 1),
+                    (f"{prefix}psqt_virtual_ps.weight", HALF_PS_FEATURES + 1),
+                    (f"{prefix}psqt_virtual_kz.weight", self.king_zones * HALF_PS_FEATURES + 1),
+                    (f"{prefix}psqt_virtual_threat.weight", THREAT_TYPES_V5 + 1),
+                ):
+                    if p_key not in state_dict:
+                        state_dict[p_key] = ref.new_zeros((rows, OUTPUT_BUCKETS))
 
     def _virtual_indices(self, idx: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         is_ps = idx < self.ps_limit
@@ -761,7 +864,7 @@ class DeepThreatNnue(nn.Module):
         kz_idx = (idx // zone_size) * HALF_PS_FEATURES + ps_mod
         th_idx = (idx - self.ps_limit) // 64
         v_ps = torch.where(is_ps, ps_mod, HALF_PS_FEATURES)
-        v_kz = torch.where(is_ps, kz_idx, KING_ZONES_V5 * HALF_PS_FEATURES)
+        v_kz = torch.where(is_ps, kz_idx, self.king_zones * HALF_PS_FEATURES)
         v_th = torch.where(is_threat, th_idx, THREAT_TYPES_V5)
         return v_ps, v_kz, v_th
 
@@ -781,21 +884,47 @@ class DeepThreatNnue(nn.Module):
         if not self.use_factorizer:
             return self.ft.weight.to(dtype) if dtype is not None else self.ft.weight
         ps_limit = self.ps_limit
+        nf = self.num_features
         l1 = self.l1_size
         ps_part = (
-            self.ft.weight[:ps_limit].view(KING_ZONES_V5, 4, HALF_PS_FEATURES, l1)
+            self.ft.weight[:ps_limit].view(self.king_zones, 4, HALF_PS_FEATURES, l1)
             + self.ft_virtual_ps.weight[:HALF_PS_FEATURES].view(1, 1, HALF_PS_FEATURES, l1)
-            + self.ft_virtual_kz.weight[: KING_ZONES_V5 * HALF_PS_FEATURES].view(
-                KING_ZONES_V5, 1, HALF_PS_FEATURES, l1
+            + self.ft_virtual_kz.weight[: self.king_zones * HALF_PS_FEATURES].view(
+                self.king_zones, 1, HALF_PS_FEATURES, l1
             )
         ).reshape(ps_limit, l1)
         th_part = (
-            self.ft.weight[ps_limit:NUM_FEATURES_V5].view(THREAT_TYPES_V5, 64, l1)
+            self.ft.weight[ps_limit:nf].view(THREAT_TYPES_V5, 64, l1)
             + self.ft_virtual_threat.weight[:THREAT_TYPES_V5].view(THREAT_TYPES_V5, 1, l1)
-        ).reshape(NUM_FEATURES_V5 - ps_limit, l1)
-        pad_row = self.ft.weight[NUM_FEATURES_V5 : NUM_FEATURES_V5 + 1]
+        ).reshape(nf - ps_limit, l1)
+        pad_row = self.ft.weight[nf : nf + 1]
         if dtype is not None:
             return torch.cat((ps_part.to(dtype), th_part.to(dtype), pad_row.to(dtype)), dim=0)
+        return torch.cat((ps_part, th_part, pad_row), dim=0)
+
+    def _effective_psqt_table(self) -> Tensor | None:
+        if not self.use_psqt or self.psqt is None:
+            return None
+        if not self.use_factorizer:
+            return self.psqt.weight
+        assert self.psqt_virtual_ps is not None
+        assert self.psqt_virtual_kz is not None
+        assert self.psqt_virtual_threat is not None
+        ps_limit = self.ps_limit
+        nf = self.num_features
+        b = OUTPUT_BUCKETS
+        ps_part = (
+            self.psqt.weight[:ps_limit].view(self.king_zones, 4, HALF_PS_FEATURES, b)
+            + self.psqt_virtual_ps.weight[:HALF_PS_FEATURES].view(1, 1, HALF_PS_FEATURES, b)
+            + self.psqt_virtual_kz.weight[: self.king_zones * HALF_PS_FEATURES].view(
+                self.king_zones, 1, HALF_PS_FEATURES, b
+            )
+        ).reshape(ps_limit, b)
+        th_part = (
+            self.psqt.weight[ps_limit:nf].view(THREAT_TYPES_V5, 64, b)
+            + self.psqt_virtual_threat.weight[:THREAT_TYPES_V5].view(THREAT_TYPES_V5, 1, b)
+        ).reshape(nf - ps_limit, b)
+        pad_row = self.psqt.weight[nf : nf + 1]
         return torch.cat((ps_part, th_part, pad_row), dim=0)
 
     def _accumulate_pair_padded(
@@ -806,22 +935,38 @@ class DeepThreatNnue(nn.Module):
         bf16_ft: bool | None = None,
     ) -> tuple[Tensor, Tensor]:
         use_bf16_ft = self.bf16_ft if bf16_ft is None else bool(bf16_ft)
-        # Cast effective FT table to BF16 (50.3 MB at L1=2048) to stay L2-resident on Blackwell.
         eff = self._effective_ft_table(dtype=torch.bfloat16 if use_bf16_ft else None)
         if stm_pad.shape[1] == ntm_pad.shape[1]:
             both = torch.cat((stm_pad, ntm_pad), dim=0)
-            acc_both = F.embedding_bag(both, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
+            acc_both = F.embedding_bag(both, eff, mode="sum", padding_idx=self.num_features)
             if use_bf16_ft:
                 acc_both = acc_both.float()
             acc_both = acc_both + self.ft_bias
             acc_stm, acc_ntm = acc_both.chunk(2, dim=0)
             return acc_stm, acc_ntm
-        acc_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
-        acc_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=NUM_FEATURES_V5)
+        acc_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=self.num_features)
+        acc_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=self.num_features)
         if use_bf16_ft:
             acc_stm = acc_stm.float()
             acc_ntm = acc_ntm.float()
         return acc_stm + self.ft_bias, acc_ntm + self.ft_bias
+
+    def _accumulate_psqt_pair_padded(
+        self,
+        stm_pad: Tensor,
+        ntm_pad: Tensor,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        eff = self._effective_psqt_table()
+        if eff is None:
+            return None, None
+        if stm_pad.shape[1] == ntm_pad.shape[1]:
+            both = torch.cat((stm_pad, ntm_pad), dim=0)
+            p_both = F.embedding_bag(both, eff, mode="sum", padding_idx=self.num_features)
+            p_stm, p_ntm = p_both.chunk(2, dim=0)
+            return p_stm, p_ntm
+        p_stm = F.embedding_bag(stm_pad, eff, mode="sum", padding_idx=self.num_features)
+        p_ntm = F.embedding_bag(ntm_pad, eff, mode="sum", padding_idx=self.num_features)
+        return p_stm, p_ntm
 
     def _accumulate_csr(self, idx: Tensor, offsets: Tensor) -> Tensor:
         acc = self.ft(idx, offsets) + self.ft_bias
@@ -835,12 +980,31 @@ class DeepThreatNnue(nn.Module):
             )
         return acc
 
+    def _accumulate_psqt_csr(self, idx: Tensor, offsets: Tensor) -> Tensor | None:
+        if not self.use_psqt or self.psqt is None:
+            return None
+        acc = self.psqt(idx, offsets)
+        if self.use_factorizer:
+            assert self.psqt_virtual_ps is not None
+            assert self.psqt_virtual_kz is not None
+            assert self.psqt_virtual_threat is not None
+            v_ps, v_kz, v_th = self._virtual_indices(idx)
+            acc = (
+                acc
+                + self.psqt_virtual_ps(v_ps, offsets)
+                + self.psqt_virtual_kz(v_kz, offsets)
+                + self.psqt_virtual_threat(v_th, offsets)
+            )
+        return acc
+
     def _forward_acc(
         self,
         acc_stm: Tensor,
         acc_ntm: Tensor,
         buckets: Tensor,
         *,
+        psqt_stm: Tensor | None = None,
+        psqt_ntm: Tensor | None = None,
         use_bf16: bool = False,
         return_ft_out: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
@@ -897,6 +1061,9 @@ class DeepThreatNnue(nn.Module):
             fc2_mm = torch.matmul(h2, fc2_w_q.transpose(0, 1))
         fc2 = fc2_mm[row_idx, buckets] + fc2_b_q[buckets]
         out_cp = (fc2 + skip) * float(EVAL_SCALE)
+        if psqt_stm is not None and psqt_ntm is not None:
+            psqt_diff = 0.5 * (psqt_stm[row_idx, buckets].float() - psqt_ntm[row_idx, buckets].float())
+            out_cp = out_cp + psqt_diff * float(EVAL_SCALE)
         if return_ft_out:
             return out_cp, ft_out
         return out_cp
@@ -911,6 +1078,8 @@ class DeepThreatNnue(nn.Module):
     ) -> Tensor:
         acc_stm = self._accumulate_csr(stm_indices, stm_offsets)
         acc_ntm = self._accumulate_csr(ntm_indices, ntm_offsets)
+        psqt_stm = self._accumulate_psqt_csr(stm_indices, stm_offsets)
+        psqt_ntm = self._accumulate_psqt_csr(ntm_indices, ntm_offsets)
         if buckets is None:
             n = acc_stm.shape[0]
             counts = torch.empty(n, dtype=torch.long, device=stm_indices.device)
@@ -918,36 +1087,80 @@ class DeepThreatNnue(nn.Module):
                 seg = stm_indices[int(stm_offsets[i]) : int(stm_offsets[i + 1])]
                 counts[i] = (seg < self.ps_limit).sum()
             buckets = torch.clamp((counts - 2) // 4, 0, self.num_buckets - 1)
-        out = self._forward_acc(acc_stm, acc_ntm, buckets, use_bf16=False, return_ft_out=False)
+        out = self._forward_acc(
+            acc_stm,
+            acc_ntm,
+            buckets,
+            psqt_stm=psqt_stm,
+            psqt_ntm=psqt_ntm,
+            use_bf16=False,
+            return_ft_out=False,
+        )
         assert isinstance(out, Tensor)
         return out
 
     @torch.no_grad()
     def folded_ft_weight(self, dtype: torch.dtype = torch.float64) -> Tensor:
-        """Mathematically fold all 3 virtual factorizer tables into a standard [12288, L1] FT matrix."""
-        eff = self.ft.weight[:NUM_FEATURES_V5].detach().to(dtype=dtype).clone()
+        """Mathematically fold all 3 virtual factorizer tables into [num_features, L1]."""
+        nf = self.num_features
+        eff = self.ft.weight[:nf].detach().to(dtype=dtype).clone()
         if self.use_factorizer:
             ps_limit = self.ps_limit
             l1 = self.l1_size
             vps = self.ft_virtual_ps.weight[:HALF_PS_FEATURES].detach().to(dtype=dtype)
-            vkz = self.ft_virtual_kz.weight[: KING_ZONES_V5 * HALF_PS_FEATURES].detach().to(dtype=dtype)
+            vkz = self.ft_virtual_kz.weight[: self.king_zones * HALF_PS_FEATURES].detach().to(dtype=dtype)
             vth = self.ft_virtual_threat.weight[:THREAT_TYPES_V5].detach().to(dtype=dtype)
-            eff[:ps_limit].view(KING_BUCKETS_V5, HALF_PS_FEATURES, l1).add_(vps.unsqueeze(0))
-            eff[:ps_limit].view(KING_ZONES_V5, 4, HALF_PS_FEATURES, l1).add_(
-                vkz.view(KING_ZONES_V5, 1, HALF_PS_FEATURES, l1)
+            eff[:ps_limit].view(self.king_buckets, HALF_PS_FEATURES, l1).add_(vps.unsqueeze(0))
+            eff[:ps_limit].view(self.king_zones, 4, HALF_PS_FEATURES, l1).add_(
+                vkz.view(self.king_zones, 1, HALF_PS_FEATURES, l1)
             )
-            eff[ps_limit:NUM_FEATURES_V5].view(THREAT_TYPES_V5, 64, l1).add_(vth.unsqueeze(1))
+            eff[ps_limit:nf].view(THREAT_TYPES_V5, 64, l1).add_(vth.unsqueeze(1))
+        return eff
+
+    @torch.no_grad()
+    def folded_psqt_weight(self, dtype: torch.dtype = torch.float64) -> Tensor | None:
+        """Mathematically fold all 3 virtual PSQT factorizers into [num_features, OUTPUT_BUCKETS]."""
+        if not self.use_psqt or self.psqt is None:
+            return None
+        nf = self.num_features
+        eff = self.psqt.weight[:nf].detach().to(dtype=dtype).clone()
+        if self.use_factorizer:
+            assert self.psqt_virtual_ps is not None
+            assert self.psqt_virtual_kz is not None
+            assert self.psqt_virtual_threat is not None
+            ps_limit = self.ps_limit
+            b = OUTPUT_BUCKETS
+            vps = self.psqt_virtual_ps.weight[:HALF_PS_FEATURES].detach().to(dtype=dtype)
+            vkz = self.psqt_virtual_kz.weight[: self.king_zones * HALF_PS_FEATURES].detach().to(dtype=dtype)
+            vth = self.psqt_virtual_threat.weight[:THREAT_TYPES_V5].detach().to(dtype=dtype)
+            eff[:ps_limit].view(self.king_buckets, HALF_PS_FEATURES, b).add_(vps.unsqueeze(0))
+            eff[:ps_limit].view(self.king_zones, 4, HALF_PS_FEATURES, b).add_(
+                vkz.view(self.king_zones, 1, HALF_PS_FEATURES, b)
+            )
+            eff[ps_limit:nf].view(THREAT_TYPES_V5, 64, b).add_(vth.unsqueeze(1))
         return eff
 
     @torch.no_grad()
     def fold_factorizers_(self) -> DeepThreatNnue:
-        """Fold virtual factorizers in-place into ft.weight[:12288] and zero the virtual tables."""
+        """Fold virtual factorizers in-place into ft.weight[:num_features] (and psqt) and zero virtual tables."""
+        nf = self.num_features
         eff = self.folded_ft_weight(dtype=self.ft.weight.dtype)
-        self.ft.weight[:NUM_FEATURES_V5].copy_(eff)
-        self.ft.weight[NUM_FEATURES_V5].zero_()
+        self.ft.weight[:nf].copy_(eff)
+        self.ft.weight[nf].zero_()
         self.ft_virtual_ps.weight.zero_()
         self.ft_virtual_kz.weight.zero_()
         self.ft_virtual_threat.weight.zero_()
+        if self.use_psqt and self.psqt is not None:
+            eff_p = self.folded_psqt_weight(dtype=self.psqt.weight.dtype)
+            assert eff_p is not None
+            self.psqt.weight[:nf].copy_(eff_p)
+            self.psqt.weight[nf].zero_()
+            assert self.psqt_virtual_ps is not None
+            assert self.psqt_virtual_kz is not None
+            assert self.psqt_virtual_threat is not None
+            self.psqt_virtual_ps.weight.zero_()
+            self.psqt_virtual_kz.weight.zero_()
+            self.psqt_virtual_threat.weight.zero_()
         return self
 
     @torch.no_grad()
@@ -955,14 +1168,28 @@ class DeepThreatNnue(nn.Module):
         ft_lim = 32767.0 / float(QA)
         virt_lim = 0.33 * ft_lim
         dense_lim = 127.0 / float(Q_L_V5)
+        nf = self.num_features
         self.ft.weight.clamp_(-ft_lim, ft_lim)
-        self.ft.weight[NUM_FEATURES_V5].zero_()
+        self.ft.weight[nf].zero_()
         self.ft_virtual_ps.weight.clamp_(-virt_lim, virt_lim)
         self.ft_virtual_ps.weight[HALF_PS_FEATURES].zero_()
         self.ft_virtual_kz.weight.clamp_(-virt_lim, virt_lim)
-        self.ft_virtual_kz.weight[KING_ZONES_V5 * HALF_PS_FEATURES].zero_()
+        self.ft_virtual_kz.weight[self.king_zones * HALF_PS_FEATURES].zero_()
         self.ft_virtual_threat.weight.clamp_(-virt_lim, virt_lim)
         self.ft_virtual_threat.weight[THREAT_TYPES_V5].zero_()
+        if self.use_psqt and self.psqt is not None:
+            psqt_lim = 25.0
+            self.psqt.weight.clamp_(-psqt_lim, psqt_lim)
+            self.psqt.weight[nf].zero_()
+            assert self.psqt_virtual_ps is not None
+            assert self.psqt_virtual_kz is not None
+            assert self.psqt_virtual_threat is not None
+            self.psqt_virtual_ps.weight.clamp_(-psqt_lim, psqt_lim)
+            self.psqt_virtual_ps.weight[HALF_PS_FEATURES].zero_()
+            self.psqt_virtual_kz.weight.clamp_(-psqt_lim, psqt_lim)
+            self.psqt_virtual_kz.weight[self.king_zones * HALF_PS_FEATURES].zero_()
+            self.psqt_virtual_threat.weight.clamp_(-psqt_lim, psqt_lim)
+            self.psqt_virtual_threat.weight[THREAT_TYPES_V5].zero_()
         self.ft_bias.clamp_(-ft_lim, ft_lim)
         self.fc0_weight.clamp_(-dense_lim, dense_lim)
         self.fc1_weight.clamp_(-dense_lim, dense_lim)
@@ -977,10 +1204,19 @@ class DeepThreatNnue(nn.Module):
         use_bf16: bool = False,
     ) -> tuple[Tensor, Tensor]:
         acc_stm, acc_ntm = self._accumulate_pair_padded(stm_pad, ntm_pad)
+        psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(stm_pad, ntm_pad)
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
-        out = self._forward_acc(acc_stm, acc_ntm, buckets, use_bf16=use_bf16, return_ft_out=True)
+        out = self._forward_acc(
+            acc_stm,
+            acc_ntm,
+            buckets,
+            psqt_stm=psqt_stm,
+            psqt_ntm=psqt_ntm,
+            use_bf16=use_bf16,
+            return_ft_out=True,
+        )
         assert isinstance(out, tuple)
         return out
 
@@ -993,16 +1229,29 @@ class DeepThreatNnue(nn.Module):
         use_bf16: bool = False,
     ) -> Tensor:
         acc_stm, acc_ntm = self._accumulate_pair_padded(stm_pad, ntm_pad)
+        psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(stm_pad, ntm_pad)
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
-        out = self._forward_acc(acc_stm, acc_ntm, buckets, use_bf16=use_bf16, return_ft_out=False)
+        out = self._forward_acc(
+            acc_stm,
+            acc_ntm,
+            buckets,
+            psqt_stm=psqt_stm,
+            psqt_ntm=psqt_ntm,
+            use_bf16=use_bf16,
+            return_ft_out=False,
+        )
         assert isinstance(out, Tensor)
         return out
 
     @torch.no_grad()
     def evaluate_fen_cp(self, fen: str, device: torch.device) -> float:
-        wf, bf, stm = extract_fen_features_v5(fen)
+        wf, bf, stm = (
+            extract_fen_features_v6(fen)
+            if self.king_buckets == KING_BUCKETS_V6
+            else extract_fen_features_v5(fen)
+        )
         sf, nf = (wf, bf) if stm == WHITE else (bf, wf)
         s_t = torch.tensor([sf], dtype=torch.int32, device=device)
         n_t = torch.tensor([nf], dtype=torch.int32, device=device)
@@ -1016,16 +1265,16 @@ def verify_factorizer_folding(
     n_samples: int = 16,
     seed: int = 0,
 ) -> float:
-    """Verify exact mathematical parity (< 1e-5) between unfolded 3-tier factorizer and folded FT."""
+    """Verify exact mathematical parity (< 1e-5) between unfolded 3-tier factorizer and folded FT/PSQT."""
     device = model.ft.weight.device
+    nf = model.num_features
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    # Build mixed PS (0..9215), Threat (9216..12287), and padding (12288) feature rows.
     stm_ps = torch.randint(0, model.ps_limit, (n_samples, 24), generator=gen, dtype=torch.int32)
-    stm_th = torch.randint(model.ps_limit, NUM_FEATURES_V5, (n_samples, 8), generator=gen, dtype=torch.int32)
-    pad_t = torch.full((n_samples, 4), NUM_FEATURES_V5, dtype=torch.int32)
+    stm_th = torch.randint(model.ps_limit, nf, (n_samples, 8), generator=gen, dtype=torch.int32)
+    pad_t = torch.full((n_samples, 4), nf, dtype=torch.int32)
     stm = torch.cat((stm_ps, stm_th, pad_t), dim=1).to(device)
     ntm_ps = torch.randint(0, model.ps_limit, (n_samples, 24), generator=gen, dtype=torch.int32)
-    ntm_th = torch.randint(model.ps_limit, NUM_FEATURES_V5, (n_samples, 8), generator=gen, dtype=torch.int32)
+    ntm_th = torch.randint(model.ps_limit, nf, (n_samples, 8), generator=gen, dtype=torch.int32)
     ntm = torch.cat((ntm_ps, ntm_th, pad_t), dim=1).to(device)
 
     acc_unfolded_s = model._accumulate_padded(stm)
@@ -1033,14 +1282,26 @@ def verify_factorizer_folding(
 
     folded_w = model.folded_ft_weight(dtype=torch.float32)
     folded_pad = torch.cat((folded_w, folded_w.new_zeros((1, model.l1_size))), dim=0)
-    acc_folded_s = torch.nn.functional.embedding_bag(stm, folded_pad, mode="sum", padding_idx=NUM_FEATURES_V5) + model.ft_bias
-    acc_folded_n = torch.nn.functional.embedding_bag(ntm, folded_pad, mode="sum", padding_idx=NUM_FEATURES_V5) + model.ft_bias
+    acc_folded_s = torch.nn.functional.embedding_bag(stm, folded_pad, mode="sum", padding_idx=nf) + model.ft_bias
+    acc_folded_n = torch.nn.functional.embedding_bag(ntm, folded_pad, mode="sum", padding_idx=nf) + model.ft_bias
     max_diff = float(
         max(
             (acc_unfolded_s - acc_folded_s).abs().max().item(),
             (acc_unfolded_n - acc_folded_n).abs().max().item(),
         )
     )
+    if model.use_psqt:
+        p_unf_s, p_unf_n = model._accumulate_psqt_pair_padded(stm, ntm)
+        folded_p = model.folded_psqt_weight(dtype=torch.float32)
+        assert p_unf_s is not None and p_unf_n is not None and folded_p is not None
+        folded_p_pad = torch.cat((folded_p, folded_p.new_zeros((1, OUTPUT_BUCKETS))), dim=0)
+        p_fold_s = torch.nn.functional.embedding_bag(stm, folded_p_pad, mode="sum", padding_idx=nf)
+        p_fold_n = torch.nn.functional.embedding_bag(ntm, folded_p_pad, mode="sum", padding_idx=nf)
+        max_diff = max(
+            max_diff,
+            float((p_unf_s - p_fold_s).abs().max().item()),
+            float((p_unf_n - p_fold_n).abs().max().item()),
+        )
     return max_diff
 
 
@@ -1061,25 +1322,57 @@ def _split_quantized_tensor(w: Tensor, mult: int, scale: float) -> list[Tensor]:
     return parts
 
 
+def _expand_v5_rows_to_v6(rows_v5: Tensor) -> Tensor:
+    """Losslessly expand a [NUM_FEATURES_V5, D] feature table to [NUM_FEATURES_V6, D] via exact king-bucket mapping."""
+    d = rows_v5.shape[1]
+    out = rows_v5.new_empty((NUM_FEATURES_V6, d))
+    ps_v5 = KING_BUCKETS_V5 * HALF_PS_FEATURES
+    ps_v6 = KING_BUCKETS_V6 * HALF_PS_FEATURES
+    for kb6 in range(KING_BUCKETS_V6):
+        kb5 = v6_to_v5_king_bucket(kb6)
+        out[kb6 * HALF_PS_FEATURES : (kb6 + 1) * HALF_PS_FEATURES].copy_(
+            rows_v5[kb5 * HALF_PS_FEATURES : (kb5 + 1) * HALF_PS_FEATURES]
+        )
+    out[ps_v6:NUM_FEATURES_V6].copy_(rows_v5[ps_v5:NUM_FEATURES_V5])
+    return out
+
+
 @torch.no_grad()
 def load_fnnue_v5_model(
     path: Path | str,
     *,
     target_l1: int | None = None,
+    target_king_buckets: int | None = None,
+    use_psqt: bool | None = None,
     use_factorizer: bool = True,
     noise_std: float = 1e-5,
     seed: int = 42,
 ) -> DeepThreatNnue:
-    """Load an FNNUE005 .fnnue file into DeepThreatNnue with optional lossless Pairwise-SCReLU Net2WiderNet."""
+    """Load an FNNUE005/FNNUE006 .fnnue file with optional lossless V5->V6 bucket expansion and Net2WiderNet."""
     p = Path(path)
     raw = p.read_bytes()
     if len(raw) < HEADER_LEN + 4:
-        raise ValueError(f"{p}: FNNUE005 file too short ({len(raw)} bytes)")
+        raise ValueError(f"{p}: FNNUE005/006 file too short ({len(raw)} bytes)")
     magic, num_feats, old_l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:HEADER_LEN])
-    if magic != MAGIC_V5:
-        raise ValueError(f"{p}: expected {MAGIC_V5!r}, got {magic!r}")
+    if magic == MAGIC_V5:
+        is_file_v6 = False
+        old_kb = KING_BUCKETS_V5
+        expected_feats = NUM_FEATURES_V5
+    elif magic == MAGIC_V6:
+        is_file_v6 = True
+        if num_feats == NUM_FEATURES_V6:
+            old_kb = KING_BUCKETS_V6
+            expected_feats = NUM_FEATURES_V6
+        elif num_feats == NUM_FEATURES_V5:
+            old_kb = KING_BUCKETS_V5
+            expected_feats = NUM_FEATURES_V5
+        else:
+            raise ValueError(f"{p}: unsupported FNNUE006 num_feats={num_feats}")
+    else:
+        raise ValueError(f"{p}: expected {MAGIC_V5!r} or {MAGIC_V6!r}, got {magic!r}")
+
     if (
-        num_feats != NUM_FEATURES_V5
+        num_feats != expected_feats
         or old_l1 < 64
         or old_l1 > L1_MAX
         or old_l1 % 64 != 0
@@ -1089,7 +1382,7 @@ def load_fnnue_v5_model(
         or buckets != OUTPUT_BUCKETS
     ):
         raise ValueError(
-            f"{p}: incompatible FNNUE005 header (feats={num_feats}, l1={old_l1}, qa={qa}, qb={qb}, scale={scale}, buckets={buckets})"
+            f"{p}: incompatible FNNUE005/006 header (feats={num_feats}, l1={old_l1}, qa={qa}, qb={qb}, scale={scale}, buckets={buckets})"
         )
     stored_crc = struct.unpack("<I", raw[-4:])[0]
     actual_crc = zlib.crc32(raw[:-4]) & 0xFFFF_FFFF
@@ -1100,12 +1393,22 @@ def load_fnnue_v5_model(
     ft_biases_np = np.frombuffer(raw, dtype="<i2", count=old_l1, offset=off).astype(np.float32) / float(QA)
     off += old_l1 * 2
     ft_weights_np = (
-        np.frombuffer(raw, dtype="<i2", count=NUM_FEATURES_V5 * old_l1, offset=off)
-        .reshape(NUM_FEATURES_V5, old_l1)
+        np.frombuffer(raw, dtype="<i2", count=expected_feats * old_l1, offset=off)
+        .reshape(expected_feats, old_l1)
         .astype(np.float32)
         / float(QA)
     )
-    off += NUM_FEATURES_V5 * old_l1 * 2
+    off += expected_feats * old_l1 * 2
+
+    psqt_weights_np: np.ndarray | None = None
+    if is_file_v6:
+        psqt_weights_np = (
+            np.frombuffer(raw, dtype="<i4", count=expected_feats * OUTPUT_BUCKETS, offset=off)
+            .reshape(expected_feats, OUTPUT_BUCKETS)
+            .astype(np.float32)
+            / float(EVAL_SCALE * PSQT_SCALE_V6)
+        )
+        off += expected_feats * OUTPUT_BUCKETS * 4
 
     fc0_w_np = np.empty((OUTPUT_BUCKETS, old_l1, L2_SIZE_V5), dtype=np.float32)
     fc0_b_np = np.empty((OUTPUT_BUCKETS, L2_SIZE_V5), dtype=np.float32)
@@ -1149,7 +1452,19 @@ def load_fnnue_v5_model(
     if new_l1 > L1_MAX or new_l1 % 64 != 0:
         raise ValueError(f"target_l1 must be a multiple of 64 in [{old_l1}, {L1_MAX}], got {new_l1}")
 
-    net = DeepThreatNnue(l1_size=new_l1, num_buckets=OUTPUT_BUCKETS, use_factorizer=use_factorizer)
+    new_kb = old_kb if target_king_buckets is None else int(target_king_buckets)
+    if new_kb < old_kb or new_kb not in (KING_BUCKETS_V5, KING_BUCKETS_V6):
+        raise ValueError(f"cannot map king_buckets {old_kb} -> {new_kb}")
+    want_psqt = bool(is_file_v6 or new_kb == KING_BUCKETS_V6) if use_psqt is None else bool(use_psqt)
+
+    net = DeepThreatNnue(
+        l1_size=new_l1,
+        num_buckets=OUTPUT_BUCKETS,
+        king_buckets=new_kb,
+        use_psqt=want_psqt,
+        use_factorizer=use_factorizer,
+    )
+    nf_new = net.num_features
     # Weights loaded from .fnnue are already folded, so start virtual factorizer residuals at 0.
     net.ft_virtual_ps.weight.zero_()
     net.ft_virtual_kz.weight.zero_()
@@ -1161,12 +1476,23 @@ def load_fnnue_v5_model(
     net.fc2_bias.copy_(torch.from_numpy(fc2_b_np))
 
     ft_w_old = torch.from_numpy(ft_weights_np)
+    if old_kb == KING_BUCKETS_V5 and new_kb == KING_BUCKETS_V6:
+        ft_w_old = _expand_v5_rows_to_v6(ft_w_old)
     ft_b_old = torch.from_numpy(ft_biases_np)
     fc0_w_old = torch.from_numpy(fc0_w_np)
 
+    if net.use_psqt and net.psqt is not None:
+        net.psqt.weight.zero_()
+        if psqt_weights_np is not None:
+            psqt_old = torch.from_numpy(psqt_weights_np)
+            if old_kb == KING_BUCKETS_V5 and new_kb == KING_BUCKETS_V6:
+                psqt_old = _expand_v5_rows_to_v6(psqt_old)
+            net.psqt.weight[:nf_new].copy_(psqt_old)
+            net.psqt.weight[nf_new].zero_()
+
     if new_l1 == old_l1:
-        net.ft.weight[:NUM_FEATURES_V5].copy_(ft_w_old)
-        net.ft.weight[NUM_FEATURES_V5].zero_()
+        net.ft.weight[:nf_new].copy_(ft_w_old)
+        net.ft.weight[nf_new].zero_()
         net.ft_bias.copy_(ft_b_old)
         net.fc0_weight.copy_(fc0_w_old)
         return net
@@ -1198,20 +1524,20 @@ def load_fnnue_v5_model(
         stm_splits = _split_quantized_tensor(fc0_w_old[:, p_idx, :], mult, float(Q_L_V5))
         ntm_splits = _split_quantized_tensor(fc0_w_old[:, p_idx + old_half, :], mult, float(Q_L_V5))
         for copy_i, dst_j in enumerate(dests):
-            net.ft.weight[:NUM_FEATURES_V5, dst_j].copy_(ft_w_old[:, p_idx])
-            net.ft.weight[:NUM_FEATURES_V5, dst_j + new_half].copy_(ft_w_old[:, p_idx + old_half])
+            net.ft.weight[:nf_new, dst_j].copy_(ft_w_old[:, p_idx])
+            net.ft.weight[:nf_new, dst_j + new_half].copy_(ft_w_old[:, p_idx + old_half])
             net.ft_bias[dst_j] = ft_b_old[p_idx]
             net.ft_bias[dst_j + new_half] = ft_b_old[p_idx + old_half]
             if copy_i > 0 and noise_std > 0.0:
                 # Tiny symmetry-breaking noise well below 0.5/QA keeps initial output function-preserving.
-                n_a = torch.randn((NUM_FEATURES_V5,), generator=gen, dtype=torch.float32) * float(noise_std)
-                n_b = torch.randn((NUM_FEATURES_V5,), generator=gen, dtype=torch.float32) * float(noise_std)
-                net.ft.weight[:NUM_FEATURES_V5, dst_j].add_(n_a)
-                net.ft.weight[:NUM_FEATURES_V5, dst_j + new_half].add_(n_b)
+                n_a = torch.randn((nf_new,), generator=gen, dtype=torch.float32) * float(noise_std)
+                n_b = torch.randn((nf_new,), generator=gen, dtype=torch.float32) * float(noise_std)
+                net.ft.weight[:nf_new, dst_j].add_(n_a)
+                net.ft.weight[:nf_new, dst_j + new_half].add_(n_b)
             net.fc0_weight[:, dst_j, :].copy_(stm_splits[copy_i])
             net.fc0_weight[:, dst_j + new_half, :].copy_(ntm_splits[copy_i])
 
-    net.ft.weight[NUM_FEATURES_V5].zero_()
+    net.ft.weight[nf_new].zero_()
     return net
 
 
@@ -1219,14 +1545,18 @@ def widen_fnnue_v5(
     path: Path | str,
     target_l1: int,
     *,
+    target_king_buckets: int | None = None,
+    use_psqt: bool | None = None,
     use_factorizer: bool = True,
     noise_std: float = 1e-5,
     seed: int = 42,
 ) -> DeepThreatNnue:
-    """Alias for lossless Pairwise-SCReLU Net2WiderNet widening from an existing FNNUE005 file."""
+    """Alias for lossless Pairwise-SCReLU Net2WiderNet widening (and optional V5->V6 upgrade)."""
     return load_fnnue_v5_model(
         path,
         target_l1=target_l1,
+        target_king_buckets=target_king_buckets,
+        use_psqt=use_psqt,
         use_factorizer=use_factorizer,
         noise_std=noise_std,
         seed=seed,
@@ -1247,6 +1577,7 @@ def adversarial_hot_split(
 ) -> int:
     """Recycle dormant pairwise neurons by function-preservingly splitting top-surprise active pairs."""
     half = model.l1_size // 2
+    nf = model.num_features
     device = model.ft.weight.device
     fr = fire_rate.detach().to(device=device, dtype=torch.float32).reshape(half)
     se = surprise_energy.detach().to(device=device, dtype=torch.float32).reshape(half)
@@ -1289,8 +1620,8 @@ def adversarial_hot_split(
         reset_cols.extend((p_j, d_j, p_b, d_b))
 
         # Copy FT + virtual factorizer weights & biases from hot parent -> dormant child.
-        model.ft.weight[:NUM_FEATURES_V5, d_j].copy_(model.ft.weight[:NUM_FEATURES_V5, p_j])
-        model.ft.weight[:NUM_FEATURES_V5, d_b].copy_(model.ft.weight[:NUM_FEATURES_V5, p_b])
+        model.ft.weight[:nf, d_j].copy_(model.ft.weight[:nf, p_j])
+        model.ft.weight[:nf, d_b].copy_(model.ft.weight[:nf, p_b])
         if model.use_factorizer:
             for vt in virt_tables:
                 n_rows = vt.weight.shape[0] - 1
@@ -1300,10 +1631,10 @@ def adversarial_hot_split(
         model.ft_bias[d_b] = model.ft_bias[p_b]
 
         if noise_std > 0.0:
-            n1 = torch.randn((NUM_FEATURES_V5,), generator=gen, device=device, dtype=model.ft.weight.dtype) * float(noise_std)
-            n2 = torch.randn((NUM_FEATURES_V5,), generator=gen, device=device, dtype=model.ft.weight.dtype) * float(noise_std)
-            model.ft.weight[:NUM_FEATURES_V5, d_j].add_(n1)
-            model.ft.weight[:NUM_FEATURES_V5, d_b].add_(n2)
+            n1 = torch.randn((nf,), generator=gen, device=device, dtype=model.ft.weight.dtype) * float(noise_std)
+            n2 = torch.randn((nf,), generator=gen, device=device, dtype=model.ft.weight.dtype) * float(noise_std)
+            model.ft.weight[:nf, d_j].add_(n1)
+            model.ft.weight[:nf, d_b].add_(n2)
 
         # Function-preserving quantized split of fc0 columns (STM & NTM perspectives).
         stm_p, stm_d = _split_quantized_tensor(model.fc0_weight[:, p_j, :], 2, float(Q_L_V5))
@@ -1337,7 +1668,7 @@ def adversarial_hot_split(
                 if isinstance(buf, Tensor) and buf.ndim == 3:
                     buf[:, col_t, :] = 0.0
 
-    model.ft.weight[NUM_FEATURES_V5].zero_()
+    model.ft.weight[nf].zero_()
     return k
 
 
@@ -1388,6 +1719,7 @@ def _make_nnue_optimizer(
         lower = name.lower()
         is_sparse_or_bias = (
             lower.startswith("ft")
+            or lower.startswith("psqt")
             or "virtual" in lower
             or "bias" in lower
             or param.ndim < 2
@@ -1492,7 +1824,9 @@ def _compile_forward_padded(
 def sample_from_fen(
     fen: str, wdl_target: float, weight: float = 1.0, king_buckets: int = 1
 ) -> NnueSample:
-    if king_buckets == KING_BUCKETS_V5:
+    if king_buckets == KING_BUCKETS_V6:
+        white_feats, black_feats, stm = extract_fen_features_v6(fen)
+    elif king_buckets == KING_BUCKETS_V5:
         white_feats, black_feats, stm = extract_fen_features_v5(fen)
     else:
         white_feats, black_feats, stm = extract_fen_features(fen)
@@ -1613,16 +1947,24 @@ def train_nnue(
 
 
 def pack_fnnue_v5_bytes(model: DeepThreatNnue) -> bytes:
-    """Fold 3-tier virtual factorizers cleanly into FT weights and serialize DeepThreatNnue to FNNUE005 bytes."""
+    """Fold 3-tier virtual factorizers cleanly into FT/PSQT weights and serialize to FNNUE005 or FNNUE006 bytes."""
     l1 = model.l1_size
     if l1 < 64 or l1 > L1_MAX or l1 % 64 != 0:
-        raise ValueError(f"unsupported FNNUE005 l1_size={l1}")
+        raise ValueError(f"unsupported FNNUE005/006 l1_size={l1}")
     if model.num_buckets != OUTPUT_BUCKETS:
-        raise ValueError(f"FNNUE005 requires num_buckets == {OUTPUT_BUCKETS}, got {model.num_buckets}")
+        raise ValueError(f"FNNUE005/006 requires num_buckets == {OUTPUT_BUCKETS}, got {model.num_buckets}")
+    is_v6 = bool(model.use_psqt or model.king_buckets == KING_BUCKETS_V6)
+    num_feats = model.num_features
 
     with torch.no_grad():
         ft_biases_f = model.ft_bias.detach().cpu().to(torch.float64).numpy()
         eff_ft = model.folded_ft_weight(dtype=torch.float64).cpu().numpy()
+        eff_psqt_t = model.folded_psqt_weight(dtype=torch.float64) if is_v6 else None
+        eff_psqt = (
+            eff_psqt_t.cpu().numpy()
+            if eff_psqt_t is not None
+            else (np.zeros((num_feats, OUTPUT_BUCKETS), dtype=np.float64) if is_v6 else None)
+        )
         fc0_w_f = model.fc0_weight.detach().cpu().to(torch.float64).numpy()
         fc0_b_f = model.fc0_bias.detach().cpu().to(torch.float64).numpy()
         fc1_w_f = model.fc1_weight.detach().cpu().to(torch.float64).numpy()
@@ -1652,14 +1994,25 @@ def pack_fnnue_v5_bytes(model: DeepThreatNnue) -> bytes:
         np.rint(fc2_b_f * Q_ACT_V5 * Q_L_V5), -2_147_483_648, 2_147_483_647
     ).astype("<i4")
 
+    magic = MAGIC_V6 if is_v6 else MAGIC_V5
     header = struct.pack(
-        "<8sIIHHHH", MAGIC_V5, NUM_FEATURES_V5, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
+        "<8sIIHHHH", magic, num_feats, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
     )
     parts: list[bytes] = [
         header,
         ft_biases_i16.tobytes(order="C"),
         ft_weights_i16.tobytes(order="C"),
     ]
+    psqt_bytes = 0
+    if is_v6:
+        assert eff_psqt is not None
+        psqt_i32 = np.clip(
+            np.rint(eff_psqt * float(EVAL_SCALE * PSQT_SCALE_V6)),
+            -2_147_483_648,
+            2_147_483_647,
+        ).astype("<i4")
+        parts.append(psqt_i32.tobytes(order="C"))
+        psqt_bytes = num_feats * OUTPUT_BUCKETS * 4
     for b in range(OUTPUT_BUCKETS):
         parts.extend(
             (
@@ -1673,11 +2026,11 @@ def pack_fnnue_v5_bytes(model: DeepThreatNnue) -> bytes:
         )
     body = b"".join(parts)
     per_bucket = l1 * L2_SIZE_V5 + L2_SIZE_V5 * 4 + L3_SIZE_V5 * 32 + L3_SIZE_V5 * 4 + L3_SIZE_V5 + 4
-    expected_len = HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4
+    expected_len = HEADER_LEN + l1 * 2 + num_feats * l1 * 2 + psqt_bytes + OUTPUT_BUCKETS * per_bucket + 4
     crc = zlib.crc32(body) & 0xFFFF_FFFF
     blob = body + struct.pack("<I", crc)
     if len(blob) != expected_len:
-        raise ValueError(f"internal FNNUE005 packing size mismatch: {len(blob)} != {expected_len}")
+        raise ValueError(f"internal {magic!r} packing size mismatch: {len(blob)} != {expected_len}")
     return blob
 
 
@@ -2366,10 +2719,19 @@ def _compute_gpu_blended_wdl(cp_i16: Tensor, res_i8: Tensor, blend: float, scale
     return float(blend) * wdl_cp + (1.0 - float(blend)) * wdl_res
 
 
-def _load_lwf_teacher(config: NnueTrainConfig, device: torch.device) -> DeepThreatNnue | None:
+def _load_lwf_teacher(
+    config: NnueTrainConfig,
+    device: torch.device,
+    *,
+    target_king_buckets: int | None = None,
+) -> DeepThreatNnue | None:
     if config.lwf_teacher_path is None or config.lwf_alpha <= 0.0:
         return None
-    teacher = load_fnnue_v5_model(config.lwf_teacher_path, use_factorizer=False).to(device)
+    teacher = load_fnnue_v5_model(
+        config.lwf_teacher_path,
+        target_king_buckets=target_king_buckets,
+        use_factorizer=False,
+    ).to(device)
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
@@ -2467,8 +2829,10 @@ def train_nnue_npy_dir(
     model: DeepThreatNnue | None = None,
     val_frac: float = 0.02,
     l1_size: int = 1024,
+    king_buckets: int = KING_BUCKETS_V5,
+    use_psqt: bool = False,
 ) -> tuple[DeepThreatNnue, list[float]]:
-    """Train FNNUE005 directly on zero-copy finn-datagen `.npy` shards with full VRAM residency."""
+    """Train FNNUE005/FNNUE006 directly on zero-copy finn-datagen `.npy` shards with full VRAM residency."""
     shard_list = discover_npy_shards_with_weights(npy_paths, dir_weights=config.dir_weights)
     if not shard_list:
         raise ValueError(f"no finn-datagen *_stm_idx.npy shards found in {list(npy_paths)}")
@@ -2519,11 +2883,13 @@ def train_nnue_npy_dir(
         net = DeepThreatNnue(
             l1_size=l1_size,
             num_buckets=OUTPUT_BUCKETS,
+            king_buckets=king_buckets,
+            use_psqt=use_psqt,
             use_factorizer=config.use_factorizer,
             bf16_ft=bf16_ft_active,
         ).to(device)
 
-    teacher = _load_lwf_teacher(config, device)
+    teacher = _load_lwf_teacher(config, device, target_king_buckets=net.king_buckets)
     optimizer = _make_nnue_optimizer(
         net, lr=config.lr, weight_decay=config.weight_decay, device=device
     )
@@ -2534,7 +2900,7 @@ def train_nnue_npy_dir(
     global_step = 0
     last_ema_step = 0
 
-    bytes_per_sample = max_cols * 2 * 2 + 2 + 1 + 2 + 1 + 1  # ~263 B/sample for 64-wide V5
+    bytes_per_sample = max_cols * 2 * 2 + 2 + 1 + 2 + 1 + 1  # ~263 B/sample for 64-wide V5/V6
     total_bytes = total_n * bytes_per_sample
     vram_budget = _gpu_vram_budget_bytes(device, max_frac=0.80)
     # Resident mode loads all shards into VRAM (on CUDA when within 80% free VRAM) or RAM (on CPU for small datasets).
@@ -2559,8 +2925,9 @@ def train_nnue_npy_dir(
     bucket_weights_t: Tensor | None = None
 
     if resident_all:
-        stm_np = np.full((total_n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
-        ntm_np = np.full((total_n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
+        pad_fill = int(net.num_features)
+        stm_np = np.full((total_n, max_cols), pad_fill, dtype=np.int16)
+        ntm_np = np.full((total_n, max_cols), pad_fill, dtype=np.int16)
         cp_np = np.empty(total_n, dtype=np.int16)
         res_np = np.empty(total_n, dtype=np.int8)
         wt_np = np.empty(total_n, dtype=np.int16)
@@ -3618,9 +3985,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--widen-from",
         type=Path,
         default=None,
-        help="Optional smaller FNNUE005 .fnnue file for lossless Pairwise-SCReLU Net2WiderNet initialization",
+        help="Optional FNNUE005/006 .fnnue file for lossless Pairwise-SCReLU Net2WiderNet (and V5->V6 upgrade) init",
     )
-    parser.add_argument("--arch", type=str, choices=("v4", "v5"), default="v4")
+    parser.add_argument("--arch", type=str, choices=("v4", "v5", "v6"), default="v4")
+    parser.add_argument(
+        "--psqt",
+        action="store_true",
+        default=False,
+        help="Enable direct incremental PSQT bypass head (outputs FNNUE006; auto-enabled for --arch v6)",
+    )
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument(
@@ -3651,7 +4024,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--factorizer",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable 3-Tier Hierarchical Virtual Factorizer (PS + King-Zone + Threat-Type) for V5 (default=enabled)",
+        help="Enable 3-Tier Hierarchical Virtual Factorizer (PS + King-Zone + Threat-Type) for V5/V6 (default=enabled)",
     )
     parser.add_argument(
         "--wdl-scale",
@@ -3738,7 +4111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--lwf-teacher",
         type=Path,
         default=None,
-        help="Optional previous FNNUE005 .fnnue teacher path for Learning-without-Forgetting (LwF)",
+        help="Optional previous FNNUE005/006 .fnnue teacher path for Learning-without-Forgetting (LwF)",
     )
     parser.add_argument(
         "--lwf-alpha",
@@ -3801,7 +4174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         blend_end = float(args.wdl_blend_end) if args.wdl_blend_end is not None else 0.55
 
     eff_batch = args.batch_size if args.batch_size is not None else (16384 if is_npy_mode else 256)
-    arch = "v5" if is_npy_mode else args.arch
+    if is_npy_mode:
+        if args.arch == "v6":
+            arch = "v6"
+        else:
+            # Auto-detect V6 shards (pad_idx == 27648 > 12288) if --arch was omitted.
+            sample_mm = np.load(npy_shards[0]["stm_idx"], mmap_mode="r")
+            max_idx = int(sample_mm[: min(1024, sample_mm.shape[0])].max()) if sample_mm.shape[0] > 0 else 0
+            arch = "v6" if max_idx > NUM_FEATURES_V5 else "v5"
+    else:
+        arch = args.arch
 
     cfg = NnueTrainConfig(
         steps=args.steps,
@@ -3836,9 +4218,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         flags_mask=args.flags_mask,
         bf16_ft=args.bf16_ft,
     )
-    if arch == "v5":
+    use_psqt = bool(args.psqt or arch == "v6")
+    if arch in ("v5", "v6"):
         l1_size = args.l1_size if args.l1_size is not None else 1024
-        king_buckets = KING_BUCKETS_V5
+        king_buckets = KING_BUCKETS_V6 if arch == "v6" else KING_BUCKETS_V5
         num_buckets = OUTPUT_BUCKETS
         pairwise = True
     else:
@@ -3849,27 +4232,36 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     warm_model: DeepThreatNnue | None = None
     if args.widen_from is not None:
-        if arch != "v5":
-            raise ValueError("--widen-from requires --arch v5 (or .npy V5 shards)")
+        if arch not in ("v5", "v6"):
+            raise ValueError("--widen-from requires --arch v5/v6 (or .npy V5/V6 shards)")
         warm_model = load_fnnue_v5_model(
             args.widen_from,
             target_l1=l1_size,
+            target_king_buckets=king_buckets,
+            use_psqt=use_psqt,
             use_factorizer=args.factorizer,
             seed=args.seed,
         )
         warm_model.clamp_quant_ranges()
     elif args.init_ckpt is not None:
-        if arch != "v5":
-            raise ValueError("--init-ckpt currently requires --arch v5")
+        if arch not in ("v5", "v6"):
+            raise ValueError("--init-ckpt currently requires --arch v5/v6")
         ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=True)
         ckpt_l1 = int(ckpt["l1_size"])
         ckpt_buckets = int(ckpt["num_buckets"])
-        if ckpt_l1 != l1_size or ckpt_buckets != num_buckets:
+        ckpt_kb = int(ckpt.get("king_buckets", KING_BUCKETS_V5))
+        ckpt_psqt = bool(ckpt.get("use_psqt", ckpt_kb == KING_BUCKETS_V6))
+        if ckpt_l1 != l1_size or ckpt_buckets != num_buckets or ckpt_kb != king_buckets:
             raise ValueError(
-                f"--init-ckpt shape mismatch: got l1={ckpt_l1}, buckets={ckpt_buckets}, expected l1={l1_size}, buckets={num_buckets}"
+                f"--init-ckpt shape mismatch: got l1={ckpt_l1}, kb={ckpt_kb}, buckets={ckpt_buckets}, "
+                f"expected l1={l1_size}, kb={king_buckets}, buckets={num_buckets}"
             )
         warm_model = DeepThreatNnue(
-            l1_size=ckpt_l1, num_buckets=ckpt_buckets, use_factorizer=args.factorizer
+            l1_size=ckpt_l1,
+            num_buckets=ckpt_buckets,
+            king_buckets=ckpt_kb,
+            use_psqt=bool(use_psqt or ckpt_psqt),
+            use_factorizer=args.factorizer,
         )
         warm_model.load_state_dict(ckpt["model"], strict=True)
         warm_model.clamp_quant_ranges()
@@ -3882,10 +4274,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=warm_model,
             val_frac=args.val_frac,
             l1_size=l1_size,
+            king_buckets=king_buckets,
+            use_psqt=use_psqt,
         )
         sample_label = (
             f"{len(npy_shards)} zero-copy npy shard(s) x {args.epochs} epochs "
-            f"(arch=v5, l1={l1_size}, factorizer={args.factorizer}, bf16={args.bf16})"
+            f"(arch={arch}, kb={king_buckets}, psqt={use_psqt}, l1={l1_size}, factorizer={args.factorizer}, bf16={args.bf16})"
         )
     elif all(p.suffix == ".npz" for p in all_inputs):
         model, losses = train_nnue_packed_npz(
@@ -3912,9 +4306,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if warm_model is not None
             else (
                 DeepThreatNnue(
-                    l1_size=l1_size, num_buckets=num_buckets, use_factorizer=args.factorizer
+                    l1_size=l1_size,
+                    num_buckets=num_buckets,
+                    king_buckets=king_buckets,
+                    use_psqt=use_psqt,
+                    use_factorizer=args.factorizer,
                 )
-                if arch == "v5"
+                if arch in ("v5", "v6")
                 else ThreatNnue(
                     l1_size=l1_size,
                     num_buckets=num_buckets,
@@ -3926,7 +4324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model, losses = train_nnue(samples, cfg, model=init_model)
         sample_label = (
             f"{len(samples)} JSONL samples x {cfg.steps} steps "
-            f"(arch={arch}, l1={l1_size}, pairwise={pairwise}, king_buckets={king_buckets}, buckets={num_buckets})"
+            f"(arch={arch}, kb={king_buckets}, psqt={use_psqt}, l1={l1_size}, pairwise={pairwise}, buckets={num_buckets})"
         )
 
     if args.save_ckpt is not None:
@@ -3939,6 +4337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "l1_size": l1_size,
                 "king_buckets": king_buckets,
                 "num_buckets": num_buckets,
+                "use_psqt": getattr(model, "use_psqt", False),
                 "use_factorizer": getattr(model, "use_factorizer", False),
             },
             tmp_ckpt,

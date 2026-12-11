@@ -27,8 +27,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use finn_ab::{
-    InteriorOracle, MATE_THRESHOLD, NnueWeights, TacticalSearcher, TranspositionTable,
-    extract_v5_features, load_nnue_file, wdl_q_to_cp,
+    InteriorOracle, MATE_THRESHOLD, NUM_FEATURES_V6, NnueWeights, TacticalSearcher,
+    TranspositionTable, extract_v5_features, extract_v6_features, load_nnue_file, wdl_q_to_cp,
 };
 use finn_core::{
     Color, Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome,
@@ -44,11 +44,26 @@ const FLAG_DEEP: u8 = 8;
 
 const NPY_MAX_FEATS: usize = 64;
 const V5_PAD_IDX: i16 = 12_288; // NUM_FEATURES_V5 (12 * 768 + 3072)
+const V6_PAD_IDX: i16 = NUM_FEATURES_V6 as i16; // 27_648 (32 * 768 + 3072)
 const WORKER_FLUSH_RECORDS: usize = 4_096;
 const POL_BITS_LEN: usize = 108 * 8;
 const POL_TAIL_LEN: usize = 4 * 64;
 const POL_TOP_K: usize = 4;
 const WORKER_POL_FLUSH: usize = 2_048;
+
+#[inline]
+fn arch_pad_idx(use_v6: bool) -> i16 {
+    if use_v6 { V6_PAD_IDX } else { V5_PAD_IDX }
+}
+
+#[inline]
+fn extract_arch_features(pos: &Position, persp: Color, use_v6: bool, out: &mut Vec<u16>) {
+    if use_v6 {
+        extract_v6_features(pos, persp, out);
+    } else {
+        extract_v5_features(pos, persp, out);
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn pin_thread_to_cpu(cpu_idx: usize) {
@@ -78,6 +93,7 @@ struct Config {
     reanalyze_fens: Option<PathBuf>,
     ingest_tsv: Option<PathBuf>,
     shard_prefix: String,
+    use_v6: bool,
     nnue_mode: String,
     small_nnue_path: Option<PathBuf>,
     weights_path: Option<PathBuf>,
@@ -123,6 +139,7 @@ impl Default for Config {
             reanalyze_fens: None,
             ingest_tsv: None,
             shard_prefix: String::new(),
+            use_v6: false,
             nnue_mode: "bootstrap_fast".to_string(),
             small_nnue_path: None,
             weights_path: None,
@@ -905,6 +922,15 @@ fn parse_args() -> Result<Config, String> {
                 cfg.shard_prefix = next(i)?.to_string();
                 i += 2;
             }
+            "--arch" => {
+                let v = next(i)?;
+                cfg.use_v6 = match v {
+                    "v5" | "V5" => false,
+                    "v6" | "V6" => true,
+                    other => return Err(format!("invalid --arch '{other}' (expected v5 or v6)")),
+                };
+                i += 2;
+            }
             "--nnue" => {
                 cfg.nnue_mode = next(i)?.to_string();
                 i += 2;
@@ -1331,6 +1357,7 @@ fn encode_game_records(
     white_result: i8,
     emit_fnsp: bool,
     emit_npy: bool,
+    pad_idx: i16,
     buf: &mut Vec<u8>,
     npy_batch: &mut Vec<NpyRecord>,
     policy_lines: &mut String,
@@ -1374,8 +1401,8 @@ fn encode_game_records(
             } else {
                 (b_slice, w_slice)
             };
-            let mut stm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
-            let mut ntm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+            let mut stm_idx = [pad_idx; NPY_MAX_FEATS];
+            let mut ntm_idx = [pad_idx; NPY_MAX_FEATS];
             for (i, &f) in stm_src.iter().take(NPY_MAX_FEATS).enumerate() {
                 stm_idx[i] = f as i16;
             }
@@ -1823,8 +1850,8 @@ fn run_reanalyze_mode(
                         chunk_blended += 1;
                     }
 
-                    extract_v5_features(&pos, Color::White, &mut tmp_w);
-                    extract_v5_features(&pos, Color::Black, &mut tmp_b);
+                    extract_arch_features(&pos, Color::White, cfg.use_v6, &mut tmp_w);
+                    extract_arch_features(&pos, Color::Black, cfg.use_v6, &mut tmp_b);
                     let w_off = feat_arena.len() as u32;
                     let w_len = tmp_w.len().min(NPY_MAX_FEATS) as u8;
                     feat_arena.extend_from_slice(&tmp_w[..w_len as usize]);
@@ -1861,6 +1888,7 @@ fn run_reanalyze_mode(
                 }
 
                 if !samples.is_empty() {
+                    let pad_idx = arch_pad_idx(cfg.use_v6);
                     for (s, &wr) in samples.iter().zip(results_white.iter()) {
                         encode_game_records(
                             std::slice::from_ref(s),
@@ -1868,6 +1896,7 @@ fn run_reanalyze_mode(
                             wr,
                             emit_fnsp,
                             emit_npy,
+                            pad_idx,
                             &mut enc_buf,
                             &mut npy_batch,
                             &mut pol_buf,
@@ -1948,6 +1977,7 @@ fn parse_ingest_tsv_line(
     line: &str,
     emit_npy: bool,
     emit_pol_npy: bool,
+    use_v6: bool,
     td_scale_cp: f32,
     tmp_w: &mut Vec<u16>,
     tmp_b: &mut Vec<u16>,
@@ -1989,15 +2019,16 @@ fn parse_ingest_tsv_line(
         && cp_i32.abs() < 2_500
         && best_mv.is_none_or(|m| !m.is_capture() && !m.is_promotion())
     {
-        extract_v5_features(&pos, Color::White, tmp_w);
-        extract_v5_features(&pos, Color::Black, tmp_b);
+        extract_arch_features(&pos, Color::White, use_v6, tmp_w);
+        extract_arch_features(&pos, Color::Black, use_v6, tmp_b);
         let (stm_src, ntm_src) = if pos.side == Color::White {
             (tmp_w.as_slice(), tmp_b.as_slice())
         } else {
             (tmp_b.as_slice(), tmp_w.as_slice())
         };
-        let mut stm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
-        let mut ntm_idx = [V5_PAD_IDX; NPY_MAX_FEATS];
+        let pad_idx = arch_pad_idx(use_v6);
+        let mut stm_idx = [pad_idx; NPY_MAX_FEATS];
+        let mut ntm_idx = [pad_idx; NPY_MAX_FEATS];
         for (i, &f) in stm_src.iter().take(NPY_MAX_FEATS).enumerate() {
             stm_idx[i] = f as i16;
         }
@@ -2070,6 +2101,7 @@ fn run_ingest_tsv_mode(
         let sn = Arc::clone(&saved_npy);
         let sp = Arc::clone(&saved_pol);
         let td_scale = cfg.td_scale_cp;
+        let use_v6 = cfg.use_v6;
         let h = thread::spawn(move || -> Result<(), String> {
             let mut tmp_w = Vec::with_capacity(64);
             let mut tmp_b = Vec::with_capacity(64);
@@ -2081,6 +2113,7 @@ fn run_ingest_tsv_mode(
                         line,
                         emit_npy,
                         emit_pol_npy,
+                        use_v6,
                         td_scale,
                         &mut tmp_w,
                         &mut tmp_b,
@@ -2546,8 +2579,8 @@ fn main() -> Result<(), String> {
                                         tw: &mut Vec<u16>,
                                         tb_f: &mut Vec<u16>,
                                         out_s: &mut Vec<PendingSample>| {
-                            extract_v5_features(p, Color::White, tw);
-                            extract_v5_features(p, Color::Black, tb_f);
+                            extract_arch_features(p, Color::White, cfg.use_v6, tw);
+                            extract_arch_features(p, Color::Black, cfg.use_v6, tb_f);
                             let w_off = arena.len() as u32;
                             let w_len = tw.len().min(NPY_MAX_FEATS) as u8;
                             arena.extend_from_slice(&tw[..w_len as usize]);
@@ -2720,6 +2753,7 @@ fn main() -> Result<(), String> {
                             white_result,
                             emit_fnsp,
                             emit_npy,
+                            arch_pad_idx(cfg.use_v6),
                             &mut enc_buf,
                             &mut npy_batch,
                             &mut pol_buf,
@@ -2882,6 +2916,7 @@ mod tests {
             1,
             true,
             true,
+            V5_PAD_IDX,
             &mut buf,
             &mut npy_batch,
             &mut pol,
@@ -3460,6 +3495,7 @@ mod tests {
             &format!("{quiet_white}\t28\te2e4\t42.0"),
             true,
             true,
+            false,
             400.0,
             &mut tw,
             &mut tb,
@@ -3478,6 +3514,25 @@ mod tests {
             assert_eq!(nr_w.stm_idx[i], f as i16);
         }
         assert_eq!(nr_w.stm_idx[ref_w.len()], V5_PAD_IDX);
+
+        // V6 mode emits 32-bucket feature indices and V6_PAD_IDX padding.
+        let (nr_v6, _) = parse_ingest_tsv_line(
+            &format!("{quiet_white}\t28\te2e4\t42.0"),
+            true,
+            false,
+            true,
+            400.0,
+            &mut tw,
+            &mut tb,
+        );
+        let nr_v6 = nr_v6.expect("V6 quiet white must emit NNUE record");
+        let mut ref_w6 = Vec::new();
+        extract_v6_features(&pos_w, Color::White, &mut ref_w6);
+        for (i, &f) in ref_w6.iter().enumerate() {
+            assert_eq!(nr_v6.stm_idx[i], f as i16);
+        }
+        assert_eq!(nr_v6.stm_idx[ref_w6.len()], V6_PAD_IDX);
+
         let (ref_bits, ref_tail) = pack_position_planes_bitpacked(&pos_w);
         assert_eq!(pr_w.planes_bits, ref_bits);
         assert_eq!(pr_w.planes_tail, ref_tail);
@@ -3489,6 +3544,7 @@ mod tests {
             &format!("{quiet_black}\t-15\tc7c5\t38.0"),
             true,
             true,
+            false,
             400.0,
             &mut tw,
             &mut tb,
@@ -3506,6 +3562,7 @@ mod tests {
             &format!("{capture_pos}\t45\te4d5\t30.0"),
             true,
             true,
+            false,
             400.0,
             &mut tw,
             &mut tb,
@@ -3517,6 +3574,7 @@ mod tests {
             &format!("{check_pos}\t-120\tg7g6\t25.0"),
             true,
             true,
+            false,
             400.0,
             &mut tw,
             &mut tb,

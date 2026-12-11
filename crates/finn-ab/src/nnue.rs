@@ -14,12 +14,15 @@ pub const NUM_FEATURES: usize = HALF_PS_FEATURES + THREAT_FEATURES;
 pub const NUM_FEATURES_V3: usize = KING_BUCKETS * HALF_PS_FEATURES + THREAT_FEATURES;
 
 pub const KING_BUCKETS_V5: usize = 12;
+pub const KING_BUCKETS_V6: usize = 32;
 pub const THREAT_FEATURES_V5: usize = 2 * 6 * 4 * 64;
 pub const NUM_FEATURES_V5: usize = KING_BUCKETS_V5 * HALF_PS_FEATURES + THREAT_FEATURES_V5;
+pub const NUM_FEATURES_V6: usize = KING_BUCKETS_V6 * HALF_PS_FEATURES + THREAT_FEATURES_V5;
 pub const L2_SIZE_V5: usize = 16;
 pub const L3_SIZE_V5: usize = 32;
 pub const Q_ACT_V5: i32 = 127;
 pub const Q_L_V5: i32 = 64;
+pub const PSQT_SCALE_V6: i32 = 64;
 
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
@@ -31,6 +34,7 @@ pub const MAGIC_V2: &[u8; 8] = b"FNNUE002";
 pub const MAGIC_V3: &[u8; 8] = b"FNNUE003";
 pub const MAGIC_V4: &[u8; 8] = b"FNNUE004";
 pub const MAGIC_V5: &[u8; 8] = b"FNNUE005";
+pub const MAGIC_V6: &[u8; 8] = b"FNNUE006";
 const HEADER_LEN: usize = 24;
 const PAYLOAD_LEN: usize =
     L1_SIZE * 2 + NUM_FEATURES * L1_SIZE * 2 + 2 * L1_SIZE + 4;
@@ -102,6 +106,17 @@ pub const fn king_bucket_and_mirror_v5(persp: Color, king_sq: Square) -> (usize,
     (bucket, mirror)
 }
 
+/// Maps a perspective's king square to a full 32-bucket horizontally-mirrored HalfKA slot in `0..32`.
+#[inline]
+pub const fn king_bucket_and_mirror_v6(persp: Color, king_sq: Square) -> (usize, bool) {
+    let osq = orient_square(persp, king_sq);
+    let file = osq & 7;
+    let rank = osq >> 3;
+    let mirror = file >= 4;
+    let mf = if mirror { 7 - file } else { file };
+    (rank * 4 + mf, mirror)
+}
+
 #[inline]
 pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (usize, bool) {
     if king_buckets <= 1 {
@@ -112,7 +127,9 @@ pub fn side_king_state(pos: &Position, persp: Color, king_buckets: usize) -> (us
         return (0, false);
     }
     let ksq = Square(kbb.trailing_zeros() as u8);
-    if king_buckets == KING_BUCKETS_V5 {
+    if king_buckets == KING_BUCKETS_V6 {
+        king_bucket_and_mirror_v6(persp, ksq)
+    } else if king_buckets == KING_BUCKETS_V5 {
         king_bucket_and_mirror_v5(persp, ksq)
     } else {
         king_bucket_and_mirror(persp, ksq)
@@ -199,19 +216,22 @@ pub struct NnueWeights {
     pub out_biases: [i32; OUTPUT_BUCKETS],
     pub threat_v5: bool,
     pub deep_head: Option<Box<DeepHeadV5>>,
+    pub psqt_weights: Option<Box<[i32]>>,
 }
 
-/// Perspective-split L1 accumulator refreshed from scratch or incrementally per move.
+/// Perspective-split L1 accumulator + incremental PSQT bypass refreshed or updated per move.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accumulator {
     pub sides: [[i16; L1_MAX]; 2],
+    pub psqt: [[i32; OUTPUT_BUCKETS]; 2],
 }
 
 impl Default for Accumulator {
     fn default() -> Self {
         Self {
             sides: [[0; L1_MAX]; 2],
+            psqt: [[0; OUTPUT_BUCKETS]; 2],
         }
     }
 }
@@ -323,12 +343,10 @@ pub const fn threat_feature_v5(
     threat_base + (((rel_owner * 6 + victim_piece.index()) * 4 + kind) * 64) + osq
 }
 
-/// Extract exact FNNUE005 (12 king buckets + exact-square threat) active feature indices
-/// for one perspective into `out`, guaranteed bit-identical to `Accumulator::refresh_side`.
-pub fn extract_v5_features(pos: &Position, persp: Color, out: &mut Vec<u16>) {
+fn extract_threat_features(pos: &Position, persp: Color, king_buckets: usize, out: &mut Vec<u16>) {
     out.clear();
-    let (kb, mirror) = side_king_state(pos, persp, KING_BUCKETS_V5);
-    let threat_base = KING_BUCKETS_V5 * HALF_PS_FEATURES;
+    let (kb, mirror) = side_king_state(pos, persp, king_buckets);
+    let threat_base = king_buckets * HALF_PS_FEATURES;
     let pawn_threats = [
         pawn_attacks_bb(
             Color::White,
@@ -380,12 +398,27 @@ pub fn extract_v5_features(pos: &Position, persp: Color, out: &mut Vec<u16>) {
     }
 }
 
-/// Per-(perspective, king_bucket, mirror) cached L1 accumulator ("Finny Table") that
+/// Extract exact FNNUE005 (12 king buckets + exact-square threat) active feature indices
+/// for one perspective into `out`, guaranteed bit-identical to `Accumulator::refresh_side`.
+pub fn extract_v5_features(pos: &Position, persp: Color, out: &mut Vec<u16>) {
+    extract_threat_features(pos, persp, KING_BUCKETS_V5, out);
+}
+
+/// Extract exact FNNUE006 (32 mirrored king buckets + exact-square threat) active feature indices
+/// for one perspective into `out`, guaranteed bit-identical to `Accumulator::refresh_side`.
+pub fn extract_v6_features(pos: &Position, persp: Color, out: &mut Vec<u16>) {
+    extract_threat_features(pos, persp, KING_BUCKETS_V6, out);
+}
+
+const ZERO_PSQT: [i32; OUTPUT_BUCKETS] = [0; OUTPUT_BUCKETS];
+
+/// Per-(perspective, king_bucket, mirror) cached L1 + PSQT accumulator ("Finny Table") that
 /// converts full board refreshes into incremental bitboard-diff updates.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct FinnyEntry {
     acc: [i16; L1_MAX],
+    psqt: [i32; OUTPUT_BUCKETS],
     color_bb: [u64; 2],
     piece_bb: [u64; 6],
     threats: [u64; 2],
@@ -398,6 +431,7 @@ impl Default for FinnyEntry {
     fn default() -> Self {
         Self {
             acc: [0; L1_MAX],
+            psqt: [0; OUTPUT_BUCKETS],
             color_bb: [0; 2],
             piece_bb: [0; 6],
             threats: [0; 2],
@@ -409,7 +443,7 @@ impl Default for FinnyEntry {
 }
 
 pub struct FinnyTable {
-    entries: [[[FinnyEntry; 2]; KING_BUCKETS_V5]; 2],
+    entries: Box<[FinnyEntry]>,
 }
 
 impl Default for FinnyTable {
@@ -421,17 +455,18 @@ impl Default for FinnyTable {
 impl FinnyTable {
     pub fn new() -> Self {
         Self {
-            entries: [[[FinnyEntry::default(); 2]; KING_BUCKETS_V5]; 2],
+            entries: vec![FinnyEntry::default(); 2 * KING_BUCKETS_V6 * 2].into_boxed_slice(),
         }
     }
 
+    #[inline]
+    fn entry_mut(&mut self, pi: usize, kb: usize, mirror: bool) -> &mut FinnyEntry {
+        &mut self.entries[(pi * KING_BUCKETS_V6 + kb) * 2 + usize::from(mirror)]
+    }
+
     pub fn clear(&mut self) {
-        for side in &mut self.entries {
-            for bucket in side {
-                for entry in bucket {
-                    entry.initialized = false;
-                }
-            }
+        for entry in self.entries.iter_mut() {
+            entry.initialized = false;
         }
     }
 }
@@ -445,7 +480,9 @@ impl Accumulator {
         let mut adds = [0usize; DELTA_BATCH_CAP];
         let mut n_add = 0usize;
         let mut src_init: Option<&[i16]> = Some(&weights.ft_biases[..l1]);
+        let mut psqt_init: Option<&[i32; OUTPUT_BUCKETS]> = Some(&ZERO_PSQT);
         let dst = &mut self.sides[pi][..l1];
+        let psqt_dst = &mut self.psqt[pi];
         let pawn_threats = if weights.threat_v5 {
             [
                 pawn_attacks_bb(
@@ -475,7 +512,7 @@ impl Accumulator {
                     adds[n_add] = half_k_ps_feature(persp, kb, mirror, c, piece, sq);
                     n_add += 1;
                     if n_add == DELTA_BATCH_CAP {
-                        apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                        apply_feature_deltas(dst, src_init.take(), psqt_dst, psqt_init.take(), &[], &adds[..n_add], weights);
                         n_add = 0;
                     }
                     bb &= bb - 1;
@@ -507,6 +544,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     dst,
                                     src_init.take(),
+                                    psqt_dst,
+                                    psqt_init.take(),
                                     &[],
                                     &adds[..n_add],
                                     weights,
@@ -524,7 +563,7 @@ impl Accumulator {
                             threat_feature_with_offset(threat_base, persp, c, piece, sq, false);
                         n_add += 1;
                         if n_add == DELTA_BATCH_CAP {
-                            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                            apply_feature_deltas(dst, src_init.take(), psqt_dst, psqt_init.take(), &[], &adds[..n_add], weights);
                             n_add = 0;
                         }
                         hanging &= hanging - 1;
@@ -537,7 +576,7 @@ impl Accumulator {
                             threat_feature_with_offset(threat_base, persp, c, piece, sq, true);
                         n_add += 1;
                         if n_add == DELTA_BATCH_CAP {
-                            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+                            apply_feature_deltas(dst, src_init.take(), psqt_dst, psqt_init.take(), &[], &adds[..n_add], weights);
                             n_add = 0;
                         }
                         defended &= defended - 1;
@@ -547,7 +586,7 @@ impl Accumulator {
         }
 
         if src_init.is_some() || n_add > 0 {
-            apply_feature_deltas(dst, src_init.take(), &[], &adds[..n_add], weights);
+            apply_feature_deltas(dst, src_init.take(), psqt_dst, psqt_init.take(), &[], &adds[..n_add], weights);
         }
     }
 
@@ -563,7 +602,7 @@ impl Accumulator {
         let l1 = weights.l1_size;
         let (kb, mirror) = side_king_state(pos, persp, weights.king_buckets);
         let threat_base = weights.threat_offset();
-        let entry = &mut finny.entries[pi][kb][mirror as usize];
+        let entry = finny.entry_mut(pi, kb, mirror);
 
         let new_pawn_threats = if weights.threat_v5 {
             [
@@ -580,17 +619,18 @@ impl Accumulator {
             [0, 0]
         };
 
-        let mut src_init: Option<&[i16]> = if !entry.initialized {
-            entry.color_bb = [0; 2];
-            entry.piece_bb = [0; 6];
-            entry.threats = [0; 2];
-            entry.pawn_threats = [0; 2];
-            entry.board = [12; 64];
-            entry.initialized = true;
-            Some(&weights.ft_biases[..l1])
-        } else {
-            None
-        };
+        let (mut src_init, mut psqt_init): (Option<&[i16]>, Option<&[i32; OUTPUT_BUCKETS]>) =
+            if !entry.initialized {
+                entry.color_bb = [0; 2];
+                entry.piece_bb = [0; 6];
+                entry.threats = [0; 2];
+                entry.pawn_threats = [0; 2];
+                entry.board = [12; 64];
+                entry.initialized = true;
+                (Some(&weights.ft_biases[..l1]), Some(&ZERO_PSQT))
+            } else {
+                (None, None)
+            };
 
         let piece_changed = (entry.piece_bb[0] ^ pos.piece_bb[0])
             | (entry.piece_bb[1] ^ pos.piece_bb[1])
@@ -600,6 +640,7 @@ impl Accumulator {
             | (entry.piece_bb[5] ^ pos.piece_bb[5]);
 
         let acc = &mut entry.acc[..l1];
+        let psqt_dst = &mut entry.psqt;
         let mut subs = [0usize; DELTA_BATCH_CAP];
         let mut adds = [0usize; DELTA_BATCH_CAP];
         let mut n_sub = 0usize;
@@ -636,7 +677,7 @@ impl Accumulator {
                         subs[n_sub] = half_k_ps_feature(persp, kb, mirror, c, piece, rsq);
                         n_sub += 1;
                         if n_sub == DELTA_BATCH_CAP {
-                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                             n_sub = 0;
                             n_add = 0;
                         }
@@ -648,7 +689,7 @@ impl Accumulator {
                         adds[n_add] = half_k_ps_feature(persp, kb, mirror, c, piece, asq);
                         n_add += 1;
                         if n_add == DELTA_BATCH_CAP {
-                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                             n_sub = 0;
                             n_add = 0;
                         }
@@ -667,7 +708,7 @@ impl Accumulator {
                                 subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, false);
                                 n_sub += 1;
                                 if n_sub == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                                     n_sub = 0;
                                     n_add = 0;
                                 }
@@ -679,7 +720,7 @@ impl Accumulator {
                                 adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, false);
                                 n_add += 1;
                                 if n_add == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                                     n_sub = 0;
                                     n_add = 0;
                                 }
@@ -698,7 +739,7 @@ impl Accumulator {
                                 subs[n_sub] = threat_feature_with_offset(threat_base, persp, c, piece, rsq, true);
                                 n_sub += 1;
                                 if n_sub == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                                     n_sub = 0;
                                     n_add = 0;
                                 }
@@ -710,7 +751,7 @@ impl Accumulator {
                                 adds[n_add] = threat_feature_with_offset(threat_base, persp, c, piece, asq, true);
                                 n_add += 1;
                                 if n_add == DELTA_BATCH_CAP {
-                                    apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                                    apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                                     n_sub = 0;
                                     n_add = 0;
                                 }
@@ -754,7 +795,7 @@ impl Accumulator {
                         );
                         n_sub += 1;
                         if n_sub == DELTA_BATCH_CAP {
-                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                             n_sub = 0;
                             n_add = 0;
                         }
@@ -776,7 +817,7 @@ impl Accumulator {
                         );
                         n_add += 1;
                         if n_add == DELTA_BATCH_CAP {
-                            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+                            apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
                             n_sub = 0;
                             n_add = 0;
                         }
@@ -787,7 +828,7 @@ impl Accumulator {
         }
 
         if src_init.is_some() || n_sub > 0 || n_add > 0 {
-            apply_feature_deltas(acc, src_init.take(), &subs[..n_sub], &adds[..n_add], weights);
+            apply_feature_deltas(acc, src_init.take(), psqt_dst, psqt_init.take(), &subs[..n_sub], &adds[..n_add], weights);
         }
 
         entry.color_bb = pos.color_bb;
@@ -796,6 +837,7 @@ impl Accumulator {
         entry.pawn_threats = new_pawn_threats;
         entry.board = pos.board;
         self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
+        self.psqt[pi] = entry.psqt;
     }
 
     pub fn refresh(&mut self, pos: &Position, weights: &NnueWeights) {
@@ -808,11 +850,12 @@ impl Accumulator {
         self.refresh_side_cached(Color::Black, pos, weights, finny);
     }
 
-    /// Copies only the active `..l1` accumulator lanes from `src`.
+    /// Copies only the active `..l1` accumulator lanes and PSQT bypass from `src`.
     #[inline]
     pub fn copy_active_from(&mut self, src: &Accumulator, l1: usize) {
         self.sides[0][..l1].copy_from_slice(&src.sides[0][..l1]);
         self.sides[1][..l1].copy_from_slice(&src.sides[1][..l1]);
+        self.psqt = src.psqt;
     }
 
     /// Computes both perspective accumulators from `src` across a legal move in a fused pass.
@@ -975,12 +1018,14 @@ impl Accumulator {
         let mut wn_sub = 0usize;
         let mut wn_add = 0usize;
         let mut w_src = src.map(|s| &s.sides[0][..l1]);
+        let mut w_psqt_src = src.map(|s| &s.psqt[0]);
 
         let mut b_subs = [0usize; DELTA_BATCH_CAP];
         let mut b_adds = [0usize; DELTA_BATCH_CAP];
         let mut bn_sub = 0usize;
         let mut bn_add = 0usize;
         let mut b_src = src.map(|s| &s.sides[1][..l1]);
+        let mut b_psqt_src = src.map(|s| &s.psqt[1]);
 
         if !refresh_w {
             w_subs[wn_sub] = half_k_ps_feature(Color::White, w_kb_next, w_mir_next, us, mover, from);
@@ -1146,6 +1191,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1170,6 +1217,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1203,6 +1252,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1227,6 +1278,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1264,6 +1317,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1280,6 +1335,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1301,6 +1358,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1317,6 +1376,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1348,6 +1409,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1364,6 +1427,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1385,6 +1450,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[0][..l1],
                                     w_src.take(),
+                                    &mut self.psqt[0],
+                                    w_psqt_src.take(),
                                     &w_subs[..wn_sub],
                                     &w_adds[..wn_add],
                                     weights,
@@ -1401,6 +1468,8 @@ impl Accumulator {
                                 apply_feature_deltas(
                                     &mut self.sides[1][..l1],
                                     b_src.take(),
+                                    &mut self.psqt[1],
+                                    b_psqt_src.take(),
                                     &b_subs[..bn_sub],
                                     &b_adds[..bn_add],
                                     weights,
@@ -1419,6 +1488,8 @@ impl Accumulator {
             apply_feature_deltas(
                 &mut self.sides[0][..l1],
                 w_src.take(),
+                &mut self.psqt[0],
+                w_psqt_src.take(),
                 &w_subs[..wn_sub],
                 &w_adds[..wn_add],
                 weights,
@@ -1428,6 +1499,8 @@ impl Accumulator {
             apply_feature_deltas(
                 &mut self.sides[1][..l1],
                 b_src.take(),
+                &mut self.psqt[1],
+                b_psqt_src.take(),
                 &b_subs[..bn_sub],
                 &b_adds[..bn_add],
                 weights,
@@ -1484,12 +1557,18 @@ impl NnueWeights {
         let ntm_idx = stm.flip().index();
         let l1 = self.l1_size;
         if let Some(head) = self.deep_head.as_deref() {
-            return eval_deep_v5_dispatch(
+            let pos_cp = eval_deep_v5_dispatch(
                 &acc.sides[stm_idx][..l1],
                 &acc.sides[ntm_idx][..l1],
                 head,
                 bucket,
             );
+            if self.psqt_weights.is_some() {
+                let psqt_cp = (acc.psqt[stm_idx][bucket] - acc.psqt[ntm_idx][bucket])
+                    / (2 * PSQT_SCALE_V6);
+                return pos_cp + psqt_cp;
+            }
+            return pos_cp;
         }
         let sum = if self.pairwise {
             pairwise_screlu_dot_dispatch(
@@ -1534,6 +1613,7 @@ impl NnueWeights {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
             deep_head: None,
+            psqt_weights: None,
         };
 
         // Operating point b0 = 124 with W = 21 yields 4 * 124 * 21 / 10404 = 1.00115 cp/unit.
@@ -1822,6 +1902,7 @@ impl NnueWeights {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
             deep_head: None,
+            psqt_weights: None,
         };
 
         const B0: i16 = 124;
@@ -2902,18 +2983,50 @@ unsafe fn apply_deltas_avx512(
     }
 }
 
+#[inline]
+fn apply_psqt_deltas(
+    psqt_dst: &mut [i32; OUTPUT_BUCKETS],
+    psqt_src: Option<&[i32; OUTPUT_BUCKETS]>,
+    subs: &[usize],
+    adds: &[usize],
+    weights: &NnueWeights,
+) {
+    let Some(psqt_w) = weights.psqt_weights.as_deref() else {
+        return;
+    };
+    if let Some(s) = psqt_src {
+        *psqt_dst = *s;
+    }
+    for &feat in subs {
+        let row = &psqt_w[feat * OUTPUT_BUCKETS..(feat + 1) * OUTPUT_BUCKETS];
+        for b in 0..OUTPUT_BUCKETS {
+            psqt_dst[b] -= row[b];
+        }
+    }
+    for &feat in adds {
+        let row = &psqt_w[feat * OUTPUT_BUCKETS..(feat + 1) * OUTPUT_BUCKETS];
+        for b in 0..OUTPUT_BUCKETS {
+            psqt_dst[b] += row[b];
+        }
+    }
+}
+
 /// Applies up to `DELTA_BATCH_CAP` feature subtractions and additions to `dst` (initialized from
-/// `src` when `Some`, or in-place when `None`) in a single register-resident pass.
+/// `src` when `Some`, or in-place when `None`) in a single register-resident pass, plus optional
+/// 8-bucket PSQT bypass deltas for FNNUE006.
 #[inline]
 fn apply_feature_deltas(
     dst: &mut [i16],
     src: Option<&[i16]>,
+    psqt_dst: &mut [i32; OUTPUT_BUCKETS],
+    psqt_src: Option<&[i32; OUTPUT_BUCKETS]>,
     subs: &[usize],
     adds: &[usize],
     weights: &NnueWeights,
 ) {
     debug_assert!(subs.len() <= DELTA_BATCH_CAP);
     debug_assert!(adds.len() <= DELTA_BATCH_CAP);
+    apply_psqt_deltas(psqt_dst, psqt_src, subs, adds, weights);
     let n = dst.len();
     #[cfg(target_arch = "x86_64")]
     {
@@ -4002,18 +4115,29 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Result<()> {
     let l1 = weights.l1_size;
     if let Some(head) = weights.deep_head.as_deref() {
+        let is_v6 = weights.psqt_weights.is_some() || weights.king_buckets == KING_BUCKETS_V6;
+        let expected_features = match weights.king_buckets {
+            KING_BUCKETS_V5 => NUM_FEATURES_V5,
+            KING_BUCKETS_V6 if is_v6 => NUM_FEATURES_V6,
+            _ => 0,
+        };
         if !weights.threat_v5
             || !weights.pairwise
-            || weights.king_buckets != KING_BUCKETS_V5
+            || expected_features == 0
             || !(64..=L1_MAX).contains(&l1)
             || !l1.is_multiple_of(64)
             || weights.ft_biases.len() != l1
-            || weights.ft_weights.len() != NUM_FEATURES_V5 * l1
+            || weights.ft_weights.len() != expected_features * l1
             || head.fc0_weights.len() != OUTPUT_BUCKETS * l1 * L2_SIZE_V5
+            || (is_v6
+                && weights
+                    .psqt_weights
+                    .as_ref()
+                    .is_some_and(|p| p.len() != expected_features * OUTPUT_BUCKETS))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid FNNUE005 weight dimensions",
+                "invalid FNNUE005/FNNUE006 weight dimensions",
             ));
         }
         let per_bucket = l1 * L2_SIZE_V5
@@ -4022,11 +4146,20 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
             + L3_SIZE_V5 * 4
             + L3_SIZE_V5
             + 4;
-        let expected_len =
-            HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4;
+        let psqt_bytes = if is_v6 {
+            expected_features * OUTPUT_BUCKETS * 4
+        } else {
+            0
+        };
+        let expected_len = HEADER_LEN
+            + l1 * 2
+            + expected_features * l1 * 2
+            + psqt_bytes
+            + OUTPUT_BUCKETS * per_bucket
+            + 4;
         let mut buf = Vec::with_capacity(expected_len);
-        buf.extend_from_slice(MAGIC_V5);
-        buf.extend_from_slice(&(NUM_FEATURES_V5 as u32).to_le_bytes());
+        buf.extend_from_slice(if is_v6 { MAGIC_V6 } else { MAGIC_V5 });
+        buf.extend_from_slice(&(expected_features as u32).to_le_bytes());
         buf.extend_from_slice(&(l1 as u32).to_le_bytes());
         buf.extend_from_slice(&(QA as u16).to_le_bytes());
         buf.extend_from_slice(&(Q_L_V5 as u16).to_le_bytes());
@@ -4038,6 +4171,15 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
         }
         for &v in weights.ft_weights.iter() {
             buf.extend_from_slice(&v.to_le_bytes());
+        }
+        if is_v6 {
+            if let Some(psqt_w) = weights.psqt_weights.as_deref() {
+                for &v in psqt_w.iter() {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                buf.resize(buf.len() + psqt_bytes, 0);
+            }
         }
         for b in 0..OUTPUT_BUCKETS {
             for &v in head.fc0_bucket(b, l1) {
@@ -4127,7 +4269,20 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     }
 
-    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V5 {
+    let num_features = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    let (format_ver, expected_features, king_buckets, pairwise) = if &buf[0..8] == MAGIC_V6 {
+        let kb = if num_features == NUM_FEATURES_V6 {
+            KING_BUCKETS_V6
+        } else if num_features == NUM_FEATURES_V5 {
+            KING_BUCKETS_V5
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported FNNUE006 num_features={num_features}"),
+            ));
+        };
+        (6u8, num_features, kb, true)
+    } else if &buf[0..8] == MAGIC_V5 {
         (5u8, NUM_FEATURES_V5, KING_BUCKETS_V5, true)
     } else if &buf[0..8] == MAGIC_V4 {
         (4u8, NUM_FEATURES_V3, KING_BUCKETS, true)
@@ -4144,7 +4299,6 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         ));
     };
 
-    let num_features = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     let l1_size = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
     let qa = u16::from_le_bytes(buf[16..18].try_into().unwrap()) as i32;
     let qb = u16::from_le_bytes(buf[18..20].try_into().unwrap()) as i32;
@@ -4156,7 +4310,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     } else {
         l1_size == L1_SIZE
     };
-    let expected_qb = if format_ver == 5 { Q_L_V5 } else { QB };
+    let expected_qb = if format_ver >= 5 { Q_L_V5 } else { QB };
     if num_features != expected_features
         || !valid_l1
         || qa != QA
@@ -4182,7 +4336,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
                 + OUTPUT_BUCKETS * (2 * out_width + 4)
                 + 4
         }
-        _ => {
+        5 => {
             let per_bucket = l1_size * L2_SIZE_V5
                 + L2_SIZE_V5 * 4
                 + L3_SIZE_V5 * 32
@@ -4190,6 +4344,20 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
                 + L3_SIZE_V5
                 + 4;
             HEADER_LEN + l1_size * 2 + expected_features * l1_size * 2 + OUTPUT_BUCKETS * per_bucket + 4
+        }
+        _ => {
+            let per_bucket = l1_size * L2_SIZE_V5
+                + L2_SIZE_V5 * 4
+                + L3_SIZE_V5 * 32
+                + L3_SIZE_V5 * 4
+                + L3_SIZE_V5
+                + 4;
+            HEADER_LEN
+                + l1_size * 2
+                + expected_features * l1_size * 2
+                + expected_features * OUTPUT_BUCKETS * 4
+                + OUTPUT_BUCKETS * per_bucket
+                + 4
         }
     };
 
@@ -4223,7 +4391,17 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         off += 2;
     }
 
-    if format_ver == 5 {
+    if format_ver >= 5 {
+        let psqt_weights = if format_ver == 6 {
+            let mut pw = vec![0i32; expected_features * OUTPUT_BUCKETS].into_boxed_slice();
+            for v in pw.iter_mut() {
+                *v = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                off += 4;
+            }
+            Some(pw)
+        } else {
+            None
+        };
         let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1_size * L2_SIZE_V5].into_boxed_slice();
         let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
         let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
@@ -4274,6 +4452,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
                 fc2_weights,
                 fc2_biases,
             })),
+            psqt_weights,
         });
     }
 
@@ -4287,6 +4466,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         out_biases: [0; OUTPUT_BUCKETS],
         threat_v5: false,
         deep_head: None,
+        psqt_weights: None,
     };
 
     if format_ver >= 2 {
@@ -4404,6 +4584,7 @@ mod v3_tests {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
             deep_head: None,
+            psqt_weights: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 7) % 61) as i16 - 30;
@@ -4482,6 +4663,7 @@ mod v3_tests {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
             deep_head: None,
+            psqt_weights: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 11) % 83) as i16 - 20;
@@ -4555,6 +4737,7 @@ mod v3_tests {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
             deep_head: None,
+            psqt_weights: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             *v = ((i * 13) % 79) as i16 - 35;
@@ -4701,6 +4884,7 @@ mod v3_tests {
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: true,
             deep_head: Some(head),
+            psqt_weights: None,
         };
         for (i, v) in weights.ft_biases.iter_mut().enumerate() {
             // Mix positive and negative biases so pairwise outputs cover both zero and active chunks.
@@ -5164,6 +5348,7 @@ mod v3_tests {
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
             out_biases: [0i32; OUTPUT_BUCKETS],
             deep_head: None,
+            psqt_weights: None,
         };
 
         let fens = [
@@ -5222,6 +5407,140 @@ mod v3_tests {
             }
         }
         assert!(checked_moves >= 400, "expected >=400 moves checked, got {checked_moves}");
+    }
+
+    #[test]
+    fn fnnue_v6_roundtrip_and_incremental_psqt_parity() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state
+        };
+
+        let l1 = 256usize;
+        let mut ft_biases = vec![0i16; l1].into_boxed_slice();
+        for v in ft_biases.iter_mut() {
+            *v = ((next_u64() % 181) as i16) - 90;
+        }
+        let mut ft_weights = vec![0i16; NUM_FEATURES_V6 * l1].into_boxed_slice();
+        for v in ft_weights.iter_mut() {
+            *v = ((next_u64() % 101) as i16) - 50;
+        }
+        let mut psqt_weights = vec![0i32; NUM_FEATURES_V6 * OUTPUT_BUCKETS].into_boxed_slice();
+        for v in psqt_weights.iter_mut() {
+            *v = ((next_u64() % 8001) as i32) - 4000;
+        }
+        let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5].into_boxed_slice();
+        for v in fc0_weights.iter_mut() {
+            *v = ((next_u64() % 65) as i32 - 32) as i8;
+        }
+        let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+        let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+        for b in 0..OUTPUT_BUCKETS {
+            for j in 0..L2_SIZE_V5 {
+                fc0_biases[b][j] = ((next_u64() % 2048) as i32) - 1024;
+            }
+            for m in 0..L3_SIZE_V5 {
+                fc1_biases[b][m] = ((next_u64() % 1024) as i32) - 512;
+                fc2_weights[b][m] = ((next_u64() % 65) as i32 - 32) as i8;
+                for k in 0..30 {
+                    fc1_weights[b][m][k] = ((next_u64() % 65) as i32 - 32) as i8;
+                }
+            }
+            fc2_biases[b] = ((next_u64() % 1024) as i32) - 512;
+        }
+
+        let weights = NnueWeights {
+            l1_size: l1,
+            king_buckets: KING_BUCKETS_V6,
+            pairwise: true,
+            ft_biases,
+            ft_weights,
+            out_weights: Box::new([]),
+            out_biases: [0; OUTPUT_BUCKETS],
+            threat_v5: true,
+            deep_head: Some(Box::new(DeepHeadV5 {
+                fc0_weights,
+                fc0_biases,
+                fc1_weights,
+                fc1_biases,
+                fc2_weights,
+                fc2_biases,
+            })),
+            psqt_weights: Some(psqt_weights),
+        };
+
+        let tmp = std::env::temp_dir().join("finn_test_v6_roundtrip.fnnue");
+        write_nnue_file(&tmp, &weights).expect("write FNNUE006");
+        let loaded = load_nnue_file(&tmp).expect("load FNNUE006");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.king_buckets, KING_BUCKETS_V6);
+        assert_eq!(loaded, weights);
+
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "rnbqkb1r/pp1p1ppp/2p5/4P3/2B5/8/PPP1NnPP/RNBQK2R w KQkq - 0 6",
+        ];
+        let mut finny = Box::new(FinnyTable::new());
+        let mut feat_buf = Vec::new();
+        for fen in fens {
+            let mut pos = Position::from_fen(fen).expect("valid fen");
+            let mut acc_inc = Accumulator::default();
+            acc_inc.refresh_cached(&pos, &loaded, &mut finny);
+
+            // Verify extract_v6_features matches Accumulator::refresh bit-for-bit on PSQT and L1.
+            let mut exact = Accumulator::default();
+            exact.refresh(&pos, &loaded);
+            assert_eq!(&acc_inc.sides[0][..l1], &exact.sides[0][..l1]);
+            assert_eq!(&acc_inc.sides[1][..l1], &exact.sides[1][..l1]);
+            assert_eq!(acc_inc.psqt, exact.psqt);
+            for persp in [Color::White, Color::Black] {
+                extract_v6_features(&pos, persp, &mut feat_buf);
+                let mut ref_psqt = [0i32; OUTPUT_BUCKETS];
+                let pw = loaded.psqt_weights.as_deref().unwrap();
+                for &f in &feat_buf {
+                    let row = &pw[(f as usize) * OUTPUT_BUCKETS..(f as usize + 1) * OUTPUT_BUCKETS];
+                    for b in 0..OUTPUT_BUCKETS {
+                        ref_psqt[b] += row[b];
+                    }
+                }
+                assert_eq!(exact.psqt[persp.index()], ref_psqt, "extract_v6_features PSQT mismatch");
+            }
+
+            for _ in 0..8 {
+                let mut list = finn_core::MoveList::new();
+                pos.generate_legal_moves(&mut list);
+                if list.is_empty() {
+                    break;
+                }
+                for &mv in list.as_slice() {
+                    let mut next = pos;
+                    next.make_move(mv);
+                    let mut child_inc = Accumulator::default();
+                    child_inc.update_from_cached(&acc_inc, &pos, mv, &next, &loaded, &mut finny);
+                    let mut child_ref = Accumulator::default();
+                    child_ref.refresh(&next, &loaded);
+                    assert_eq!(&child_inc.sides[0][..l1], &child_ref.sides[0][..l1]);
+                    assert_eq!(&child_inc.sides[1][..l1], &child_ref.sides[1][..l1]);
+                    assert_eq!(child_inc.psqt, child_ref.psqt, "incremental V6 PSQT mismatch on {}", mv.to_uci());
+                    let pc = next.occupancy().count_ones();
+                    assert_eq!(
+                        loaded.evaluate_bucket(&child_inc, next.side, pc),
+                        loaded.evaluate_bucket(&child_ref, next.side, pc),
+                    );
+                }
+                let mv = list.as_slice()[(next_u64() as usize) % list.len()];
+                let prev = pos;
+                pos.make_move(mv);
+                let mut next_acc = Accumulator::default();
+                next_acc.update_from_cached(&acc_inc, &prev, mv, &pos, &loaded, &mut finny);
+                acc_inc = next_acc;
+            }
+        }
     }
 }
 

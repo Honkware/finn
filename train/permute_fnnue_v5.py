@@ -16,16 +16,21 @@ from train.train_nnue import (
     EVAL_SCALE,
     HEADER_LEN,
     KING_BUCKETS_V5,
+    KING_BUCKETS_V6,
     L1_MAX,
     L2_SIZE_V5,
     L3_SIZE_V5,
     MAGIC_V5,
+    MAGIC_V6,
     NUM_FEATURES_V5,
+    NUM_FEATURES_V6,
     OUTPUT_BUCKETS,
+    PSQT_SCALE_V6,
     QA,
     Q_ACT_V5,
     Q_L_V5,
     extract_fen_features_v5,
+    extract_fen_features_v6,
 )
 
 _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(65536)], dtype=np.uint8)
@@ -38,15 +43,29 @@ def _bit_popcount_rows(bits_u64: np.ndarray) -> np.ndarray:
 
 
 def load_fnnue_v5(path: Path) -> dict[str, object]:
-    """Load and CRC-verify an FNNUE005 binary weight file."""
+    """Load and CRC-verify an FNNUE005 or FNNUE006 binary weight file."""
     raw = path.read_bytes()
     if len(raw) < HEADER_LEN + 4:
         raise ValueError(f"{path}: file too short ({len(raw)} bytes)")
     magic, num_feats, l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:HEADER_LEN])
-    if magic != MAGIC_V5:
-        raise ValueError(f"{path}: expected {MAGIC_V5!r}, got {magic!r}")
+    if magic == MAGIC_V5:
+        is_v6 = False
+        expected_feats = NUM_FEATURES_V5
+        king_buckets = KING_BUCKETS_V5
+    elif magic == MAGIC_V6:
+        is_v6 = True
+        if num_feats == NUM_FEATURES_V6:
+            expected_feats = NUM_FEATURES_V6
+            king_buckets = KING_BUCKETS_V6
+        elif num_feats == NUM_FEATURES_V5:
+            expected_feats = NUM_FEATURES_V5
+            king_buckets = KING_BUCKETS_V5
+        else:
+            raise ValueError(f"{path}: unsupported FNNUE006 num_feats={num_feats}")
+    else:
+        raise ValueError(f"{path}: expected {MAGIC_V5!r} or {MAGIC_V6!r}, got {magic!r}")
     if (
-        num_feats != NUM_FEATURES_V5
+        num_feats != expected_feats
         or l1 < 64
         or l1 > L1_MAX
         or l1 % 64 != 0
@@ -56,7 +75,7 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
         or buckets != OUTPUT_BUCKETS
     ):
         raise ValueError(
-            f"{path}: incompatible FNNUE005 parameters "
+            f"{path}: incompatible FNNUE005/006 parameters "
             f"(feats={num_feats}, l1={l1}, qa={qa}, qb={qb}, scale={scale}, buckets={buckets})"
         )
 
@@ -68,7 +87,8 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
         + L3_SIZE_V5
         + 4
     )
-    expected_len = HEADER_LEN + l1 * 2 + NUM_FEATURES_V5 * l1 * 2 + OUTPUT_BUCKETS * per_bucket + 4
+    psqt_bytes = expected_feats * OUTPUT_BUCKETS * 4 if is_v6 else 0
+    expected_len = HEADER_LEN + l1 * 2 + expected_feats * l1 * 2 + psqt_bytes + OUTPUT_BUCKETS * per_bucket + 4
     if len(raw) != expected_len:
         raise ValueError(f"{path}: invalid file size {len(raw)} != {expected_len}")
 
@@ -81,11 +101,19 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
     ft_biases = np.frombuffer(raw, dtype="<i2", count=l1, offset=off).copy()
     off += l1 * 2
     ft_weights = (
-        np.frombuffer(raw, dtype="<i2", count=NUM_FEATURES_V5 * l1, offset=off)
-        .reshape(NUM_FEATURES_V5, l1)
+        np.frombuffer(raw, dtype="<i2", count=expected_feats * l1, offset=off)
+        .reshape(expected_feats, l1)
         .copy()
     )
-    off += NUM_FEATURES_V5 * l1 * 2
+    off += expected_feats * l1 * 2
+    psqt_weights: np.ndarray | None = None
+    if is_v6:
+        psqt_weights = (
+            np.frombuffer(raw, dtype="<i4", count=expected_feats * OUTPUT_BUCKETS, offset=off)
+            .reshape(expected_feats, OUTPUT_BUCKETS)
+            .copy()
+        )
+        off += psqt_bytes
 
     fc0_list = []
     bucket_tails: list[bytes] = []
@@ -105,24 +133,31 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
         off += tail_len
 
     return {
+        "magic": magic,
+        "num_feats": expected_feats,
+        "king_buckets": king_buckets,
         "l1": l1,
         "ft_biases": ft_biases,
         "ft_weights": ft_weights,
+        "psqt_weights": psqt_weights,
         "fc0_weights": np.stack(fc0_list, axis=0),
         "bucket_tails": bucket_tails,
     }
 
 
 def save_fnnue_v5(path: Path, state: dict[str, object]) -> None:
-    """Serialize FNNUE005 arrays in NNZ-SIMD order with IEEE CRC32."""
+    """Serialize FNNUE005/FNNUE006 arrays in NNZ-SIMD order with IEEE CRC32."""
+    magic: bytes = state.get("magic", MAGIC_V5)  # type: ignore[assignment]
+    num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
     l1 = int(state["l1"])  # type: ignore[arg-type]
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
     ft_weights: np.ndarray = state["ft_weights"]  # type: ignore[assignment]
+    psqt_weights: np.ndarray | None = state.get("psqt_weights")  # type: ignore[assignment]
     fc0_weights: np.ndarray = state["fc0_weights"]  # type: ignore[assignment]
     bucket_tails: list[bytes] = state["bucket_tails"]  # type: ignore[assignment]
 
     header = struct.pack(
-        "<8sIIHHHH", MAGIC_V5, NUM_FEATURES_V5, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
+        "<8sIIHHHH", magic, num_feats, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
     )
     fc0_simd = fc0_weights.reshape(OUTPUT_BUCKETS, l1 // 4, 4, L2_SIZE_V5).transpose(0, 1, 3, 2)
     parts: list[bytes] = [
@@ -130,6 +165,9 @@ def save_fnnue_v5(path: Path, state: dict[str, object]) -> None:
         ft_biases.astype("<i2", copy=False).tobytes(order="C"),
         ft_weights.astype("<i2", copy=False).tobytes(order="C"),
     ]
+    if magic == MAGIC_V6:
+        pw = psqt_weights if psqt_weights is not None else np.zeros((num_feats, OUTPUT_BUCKETS), dtype="<i4")
+        parts.append(pw.astype("<i4", copy=False).tobytes(order="C"))
     for b in range(OUTPUT_BUCKETS):
         parts.append(fc0_simd[b].astype("<i1", copy=False).tobytes(order="C"))
         parts.append(bucket_tails[b])
@@ -148,20 +186,23 @@ def _eval_v5_exact_cp_features(
     ntm_feats: Sequence[int] | np.ndarray,
     bucket: int | None = None,
 ) -> int:
+    num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
+    king_buckets = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
     l1 = int(state["l1"])  # type: ignore[arg-type]
     half = l1 // 2
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
     ft_weights: np.ndarray = state["ft_weights"]  # type: ignore[assignment]
+    psqt_weights: np.ndarray | None = state.get("psqt_weights")  # type: ignore[assignment]
     fc0_weights: np.ndarray = state["fc0_weights"]  # type: ignore[assignment]
     bucket_tails: list[bytes] = state["bucket_tails"]  # type: ignore[assignment]
 
     sf = np.asarray(stm_feats, dtype=np.int64)
     nf = np.asarray(ntm_feats, dtype=np.int64)
-    sf = sf[(sf >= 0) & (sf < NUM_FEATURES_V5)]
-    nf = nf[(nf >= 0) & (nf < NUM_FEATURES_V5)]
+    sf = sf[(sf >= 0) & (sf < num_feats)]
+    nf = nf[(nf >= 0) & (nf < num_feats)]
 
     if bucket is None:
-        ps_limit = KING_BUCKETS_V5 * 768
+        ps_limit = king_buckets * 768
         piece_count = int((sf < ps_limit).sum())
         bucket = min(OUTPUT_BUCKETS - 1, max(0, (piece_count - 2) // 4))
 
@@ -209,13 +250,21 @@ def _eval_v5_exact_cp_features(
     denom = Q_ACT_V5 * Q_L_V5
     scaled = total * EVAL_SCALE
     half_d = denom // 2
-    if scaled >= 0:
-        return int((scaled + half_d) // denom)
-    return int(-((-scaled + half_d) // denom))
+    pos_cp = int((scaled + half_d) // denom) if scaled >= 0 else int(-((-scaled + half_d) // denom))
+    if psqt_weights is not None:
+        b_i = int(bucket)
+        psqt_diff = int(psqt_weights[sf, b_i].sum(dtype=np.int64) - psqt_weights[nf, b_i].sum(dtype=np.int64))
+        psqt_div = 2 * PSQT_SCALE_V6
+        psqt_cp = int(psqt_diff // psqt_div) if psqt_diff >= 0 else -int((-psqt_diff) // psqt_div)
+        return pos_cp + psqt_cp
+    return pos_cp
 
 
 def _eval_v5_exact_cp(state: dict[str, object], fen: str) -> int:
-    wf, bf, stm = extract_fen_features_v5(fen)
+    king_buckets = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
+    wf, bf, stm = (
+        extract_fen_features_v6(fen) if king_buckets == KING_BUCKETS_V6 else extract_fen_features_v5(fen)
+    )
     sf, nf = (wf, bf) if stm == 0 else (bf, wf)
     return _eval_v5_exact_cp_features(state, sf, nf)
 
@@ -258,6 +307,8 @@ def _load_padded_from_npy_shards(
     shard_pairs: Sequence[tuple[Path, Path, Path | None]],
     max_positions: int,
     seed: int,
+    *,
+    pad_idx: int = NUM_FEATURES_V5,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     counts: list[int] = []
     max_cols = 1
@@ -310,9 +361,9 @@ def _load_padded_from_npy_shards(
                 else None
             )
         if s_arr.shape[1] < max_cols:
-            s_arr = np.pad(s_arr, ((0, 0), (0, max_cols - s_arr.shape[1])), constant_values=NUM_FEATURES_V5)
+            s_arr = np.pad(s_arr, ((0, 0), (0, max_cols - s_arr.shape[1])), constant_values=pad_idx)
         if n_arr.shape[1] < max_cols:
-            n_arr = np.pad(n_arr, ((0, 0), (0, max_cols - n_arr.shape[1])), constant_values=NUM_FEATURES_V5)
+            n_arr = np.pad(n_arr, ((0, 0), (0, max_cols - n_arr.shape[1])), constant_values=pad_idx)
         stm_parts.append(s_arr)
         ntm_parts.append(n_arr)
         if b_arr is not None:
@@ -414,19 +465,25 @@ def _load_fens(paths: Sequence[Path], max_positions: int, seed: int) -> list[str
     return fens
 
 
-def _fens_to_padded_v5(fens: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+def _fens_to_padded_v5(
+    fens: Sequence[str],
+    *,
+    king_buckets: int = KING_BUCKETS_V5,
+) -> tuple[np.ndarray, np.ndarray]:
+    use_v6 = king_buckets == KING_BUCKETS_V6
+    pad_idx = NUM_FEATURES_V6 if use_v6 else NUM_FEATURES_V5
     s_lists: list[list[int]] = []
     n_lists: list[list[int]] = []
     max_cols = 1
     for fen in fens:
-        wf, bf, stm = extract_fen_features_v5(fen)
+        wf, bf, stm = extract_fen_features_v6(fen) if use_v6 else extract_fen_features_v5(fen)
         sf, nf = (wf, bf) if stm == 0 else (bf, wf)
         s_lists.append(sf)
         n_lists.append(nf)
         max_cols = max(max_cols, len(sf), len(nf))
     n = len(fens)
-    stm_pad = np.full((n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
-    ntm_pad = np.full((n, max_cols), NUM_FEATURES_V5, dtype=np.int16)
+    stm_pad = np.full((n, max_cols), pad_idx, dtype=np.int16)
+    ntm_pad = np.full((n, max_cols), pad_idx, dtype=np.int16)
     for i, (sf, nf) in enumerate(zip(s_lists, n_lists, strict=True)):
         stm_pad[i, : len(sf)] = sf
         ntm_pad[i, : len(nf)] = nf
@@ -440,7 +497,8 @@ def _compute_active_matrix_padded(
     *,
     batch_size: int = 8192,
 ) -> np.ndarray:
-    """Compute exact FNNUE005 binary pairwise activation matrix (2*N, L1//2) using batched PyTorch."""
+    """Compute exact FNNUE005/006 binary pairwise activation matrix (2*N, L1//2) using batched PyTorch."""
+    num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
     l1 = int(state["l1"])  # type: ignore[arg-type]
     half = l1 // 2
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
@@ -454,8 +512,8 @@ def _compute_active_matrix_padded(
         import torch.nn.functional as F
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        w_pad = np.zeros((NUM_FEATURES_V5 + 1, l1), dtype=np.float32)
-        w_pad[:NUM_FEATURES_V5] = ft_weights.astype(np.float32, copy=False)
+        w_pad = np.zeros((num_feats + 1, l1), dtype=np.float32)
+        w_pad[:num_feats] = ft_weights.astype(np.float32, copy=False)
         w_t = torch.from_numpy(w_pad).to(device)
         b_t = torch.from_numpy(ft_biases.astype(np.float32, copy=False)).to(device)
 
@@ -470,8 +528,8 @@ def _compute_active_matrix_padded(
                 n_idx = torch.from_numpy(np.ascontiguousarray(ntm_pad[start:stop])).to(
                     device, dtype=torch.int32, non_blocking=True
                 )
-                acc_s = (F.embedding_bag(s_idx, w_t, mode="sum", padding_idx=NUM_FEATURES_V5) + b_t).round().to(torch.int32)
-                acc_n = (F.embedding_bag(n_idx, w_t, mode="sum", padding_idx=NUM_FEATURES_V5) + b_t).round().to(torch.int32)
+                acc_s = (F.embedding_bag(s_idx, w_t, mode="sum", padding_idx=num_feats) + b_t).round().to(torch.int32)
+                acc_n = (F.embedding_bag(n_idx, w_t, mode="sum", padding_idx=num_feats) + b_t).round().to(torch.int32)
                 s0 = acc_s[:, :half].clamp_(0, QA)
                 s1 = acc_s[:, half:].clamp_(0, QA)
                 n0 = acc_n[:, :half].clamp_(0, QA)
@@ -482,8 +540,8 @@ def _compute_active_matrix_padded(
                 active[2 * start + 1 : 2 * stop : 2] = act_n
         return active
     except ImportError:
-        w_pad_i32 = np.zeros((NUM_FEATURES_V5 + 1, l1), dtype=np.int32)
-        w_pad_i32[:NUM_FEATURES_V5] = ft_weights.astype(np.int32, copy=False)
+        w_pad_i32 = np.zeros((num_feats + 1, l1), dtype=np.int32)
+        w_pad_i32[:num_feats] = ft_weights.astype(np.int32, copy=False)
         b_i32 = ft_biases.astype(np.int32, copy=False)
         active = np.empty((2 * n, half), dtype=np.uint8)
         for start in range(0, n, 1024):
@@ -498,7 +556,8 @@ def _compute_active_matrix_padded(
 
 
 def _compute_active_matrix(state: dict[str, object], fens: Sequence[str]) -> np.ndarray:
-    stm_pad, ntm_pad = _fens_to_padded_v5(fens)
+    kb = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
+    stm_pad, ntm_pad = _fens_to_padded_v5(fens, king_buckets=kb)
     return _compute_active_matrix_padded(state, stm_pad, ntm_pad)
 
 
@@ -724,6 +783,8 @@ def permute_fnnue_v5_file(
     """Losslessly permute FNNUE005 FT neuron pairs to maximize all-zero 4-byte SIMD chunks."""
     state = load_fnnue_v5(input_path)
     l1 = int(state["l1"])  # type: ignore[arg-type]
+    num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
+    king_buckets = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
     half = l1 // 2
 
     all_inputs = list(position_paths)
@@ -736,7 +797,7 @@ def permute_fnnue_v5_file(
 
     if npy_pairs:
         stm_pad, ntm_pad, verify_buckets = _load_padded_from_npy_shards(
-            npy_pairs, max_positions=max_positions, seed=seed
+            npy_pairs, max_positions=max_positions, seed=seed, pad_idx=num_feats
         )
         n_positions = int(stm_pad.shape[0])
         active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
@@ -748,7 +809,7 @@ def permute_fnnue_v5_file(
         active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
     else:
         fens = _load_fens(all_inputs, max_positions=max_positions, seed=seed)
-        stm_pad, ntm_pad = _fens_to_padded_v5(fens)
+        stm_pad, ntm_pad = _fens_to_padded_v5(fens, king_buckets=king_buckets)
         n_positions = len(fens)
         active = _compute_active_matrix_padded(state, stm_pad, ntm_pad)
 
@@ -765,10 +826,15 @@ def permute_fnnue_v5_file(
     rate_after = _zero_chunk_rate(active, best_order)
 
     full_perm = np.concatenate((best_order, best_order + half))
+    psqt_w: np.ndarray | None = state.get("psqt_weights")  # type: ignore[assignment]
     new_state: dict[str, object] = {
+        "magic": state.get("magic", MAGIC_V5),
+        "num_feats": num_feats,
+        "king_buckets": king_buckets,
         "l1": l1,
         "ft_biases": state["ft_biases"][full_perm].copy(),  # type: ignore[index]
         "ft_weights": state["ft_weights"][:, full_perm].copy(),  # type: ignore[index]
+        "psqt_weights": psqt_w.copy() if psqt_w is not None else None,
         "fc0_weights": state["fc0_weights"][:, full_perm, :].copy(),  # type: ignore[index]
         "bucket_tails": list(state["bucket_tails"]),  # type: ignore[arg-type]
     }
