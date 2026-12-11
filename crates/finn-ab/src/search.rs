@@ -268,6 +268,7 @@ pub struct TacticalSearcher {
     root_move_nodes: Box<[u64; 4096]>,
     root_node_frac_sink: Option<Arc<AtomicU16>>,
     small_net_threshold: i32,
+    optimism: [i32; 2],
     params: SearchParams,
 }
 
@@ -371,6 +372,7 @@ impl TacticalSearcher {
                 .expect("root_move_nodes size"),
             root_node_frac_sink: None,
             small_net_threshold: 310,
+            optimism: [0, 0],
             params: SearchParams::from_env(),
         }
     }
@@ -558,6 +560,7 @@ impl TacticalSearcher {
 
     /// Clears per-game search heuristic tables once between independent self-play games.
     pub fn clear_game_state(&mut self) {
+        self.optimism = [0, 0];
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         for r in self.countermoves.iter_mut() {
             r.fill(Move::NONE);
@@ -790,6 +793,7 @@ impl TacticalSearcher {
     pub fn quiescence_filter(&mut self, pos: &Position, max_nodes: u64) -> QsResult {
         let mut board = *pos;
         self.nodes = 0;
+        self.optimism = [0, 0];
         self.node_limit = max_nodes.max(1);
         self.aborted = false;
         self.qs_best_move = Move::NONE;
@@ -1182,6 +1186,7 @@ impl TacticalSearcher {
         self.small_acc_valid[0] = false;
 
         let target_depth = depth.max(1);
+        self.optimism = [0, 0];
         let mut best_score = 0i32;
         let mut avg_score = 0i32;
         let mut best_move = root_moves.as_slice()[0];
@@ -1250,6 +1255,11 @@ impl TacticalSearcher {
             } else {
                 (avg_score + iter_score) / 2
             };
+            let opt_a = avg_score.clamp(-1000, 1000);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
+            let rs = board.side.index();
+            self.optimism[rs] = opt;
+            self.optimism[1 - rs] = -opt;
             best_score = iter_score;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
@@ -1357,6 +1367,7 @@ impl TacticalSearcher {
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
         let mut best_score = 0i32;
         let mut avg_score = 0i32;
+        self.optimism = [0, 0];
         let mut best_move = root_moves.as_slice()[0];
         let mut completed_depth = 0u8;
 
@@ -1441,6 +1452,11 @@ impl TacticalSearcher {
             } else {
                 (avg_score + iter_score) / 2
             };
+            let opt_a = avg_score.clamp(-1000, 1000);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
+            let rs = board.side.index();
+            self.optimism[rs] = opt;
+            self.optimism[1 - rs] = -opt;
             best_score = iter_score;
             if self.root_best_move != Move::NONE {
                 best_move = self.root_best_move;
@@ -1851,7 +1867,9 @@ impl TacticalSearcher {
         let scaled_static = if in_check {
             EVAL_NONE
         } else {
-            let mat_scaled = (raw_static_eval * (224 + material_units(pos))) / 280;
+            let mat_u = material_units(pos);
+            let mat_scaled = (raw_static_eval * (224 + mat_u)) / 280
+                + (self.optimism[side_i] * (64 + mat_u)) / 256;
             (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200
         };
         let mut corr_abs = 0i32;
@@ -3301,7 +3319,9 @@ impl TacticalSearcher {
             let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
             let major_idx = major_corr_idx(pos, pos.side);
             let minor_idx = minor_corr_idx(pos, pos.side);
-            let mat_scaled = (raw_stand_pat * (224 + material_units(pos))) / 280;
+            let mat_u = material_units(pos);
+            let mat_scaled = (raw_stand_pat * (224 + mat_u)) / 280
+                + (self.optimism[side_i] * (64 + mat_u)) / 256;
             let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
             let cont_c = if self.move_piece12[ply] < 12 {
                 (self.cont_corr[self.move_piece12[ply] as usize][self.move_to[ply] as usize] as i32)
@@ -4160,13 +4180,17 @@ fn non_pawn_corr_idx(pos: &Position, color: Color) -> usize {
 
 #[inline]
 fn major_corr_idx(pos: &Position, color: Color) -> usize {
-    let cbb = pos.color_bb[color.index()];
-    let r = cbb & pos.piece_bb[Piece::Rook.index()];
-    let q = cbb & pos.piece_bb[Piece::Queen.index()];
-    let k = cbb & pos.piece_bb[Piece::King.index()];
-    let mut h = r.wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ q.wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ k.wrapping_mul(0xA5A3_564E_27F8_862D);
+    let us = pos.color_bb[color.index()];
+    let them = pos.color_bb[color.flip().index()];
+    let r_bb = pos.piece_bb[Piece::Rook.index()];
+    let q_bb = pos.piece_bb[Piece::Queen.index()];
+    let k_bb = pos.piece_bb[Piece::King.index()];
+    let mut h = (us & r_bb).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ (us & q_bb).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (us & k_bb).wrapping_mul(0xA5A3_564E_27F8_862D)
+        ^ (them & r_bb).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (them & q_bb).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (them & k_bb).wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
@@ -4174,13 +4198,17 @@ fn major_corr_idx(pos: &Position, color: Color) -> usize {
 
 #[inline]
 fn minor_corr_idx(pos: &Position, color: Color) -> usize {
-    let cbb = pos.color_bb[color.index()];
-    let n = cbb & pos.piece_bb[Piece::Knight.index()];
-    let b = cbb & pos.piece_bb[Piece::Bishop.index()];
-    let k = cbb & pos.piece_bb[Piece::King.index()];
-    let mut h = n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ k.wrapping_mul(0x94D0_49BB_1331_11EB);
+    let us = pos.color_bb[color.index()];
+    let them = pos.color_bb[color.flip().index()];
+    let n_bb = pos.piece_bb[Piece::Knight.index()];
+    let b_bb = pos.piece_bb[Piece::Bishop.index()];
+    let k_bb = pos.piece_bb[Piece::King.index()];
+    let mut h = (us & n_bb).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (us & b_bb).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (us & k_bb).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ (them & n_bb).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (them & b_bb).wrapping_mul(0xA5A3_564E_27F8_862D)
+        ^ (them & k_bb).wrapping_mul(0x517C_C1B7_2722_0A95);
     h ^= h >> 30;
     h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
     ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
