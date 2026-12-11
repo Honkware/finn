@@ -2180,6 +2180,8 @@ impl TacticalSearcher {
                     self.move_quiet_meta[ply + 1] = (255, 0, 0);
                     self.last_reduction[ply + 1] = 0;
                     self.laterality[ply + 1] = 0;
+                    self.oracle_bias_white[ply + 1] =
+                        (self.oracle_bias_white[ply] * self.oracle_cfg.prop_tac_num) / 8;
 
                     let mut pc_score = -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
                     if !self.aborted && pc_score >= pc_beta {
