@@ -36,6 +36,9 @@ pub struct OracleConfig {
     pub val_clamp_cp: i32,
     pub policy_lmr_scale: f32,
     pub policy_order_scale: f32,
+    pub prop_quiet_num: i32,
+    pub prop_tac_num: i32,
+    pub prefetch_max_ply: usize,
 }
 
 impl Default for OracleConfig {
@@ -49,6 +52,9 @@ impl Default for OracleConfig {
             val_clamp_cp: 180,
             policy_lmr_scale: 280.0,
             policy_order_scale: 40_000.0,
+            prop_quiet_num: 7,
+            prop_tac_num: 5,
+            prefetch_max_ply: 4,
         }
     }
 }
@@ -104,6 +110,21 @@ impl OracleConfig {
                                 && x.is_finite()
                             {
                                 cfg.policy_order_scale = x.clamp(0.0, 100_000.0);
+                            }
+                        }
+                        "prop_quiet_num" => {
+                            if let Ok(x) = v.parse::<i32>() {
+                                cfg.prop_quiet_num = x.clamp(0, 8);
+                            }
+                        }
+                        "prop_tac_num" => {
+                            if let Ok(x) = v.parse::<i32>() {
+                                cfg.prop_tac_num = x.clamp(0, 8);
+                            }
+                        }
+                        "prefetch_max_ply" => {
+                            if let Ok(x) = v.parse::<usize>() {
+                                cfg.prefetch_max_ply = x.clamp(0, 16);
                             }
                         }
                         _ => {}

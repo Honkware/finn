@@ -247,6 +247,7 @@ pub struct TacticalSearcher {
     cutoff_cnt: [u8; MAX_PLY + 4],
     last_reduction: [u8; MAX_PLY + 4],
     laterality: [i32; MAX_PLY + 4],
+    oracle_bias_white: [i32; MAX_PLY + 4],
     path_hashes: [u64; MAX_PLY + 8],
     path_floor: [usize; MAX_PLY + 8],
     move_piece12: [u8; MAX_PLY + 4],
@@ -348,6 +349,7 @@ impl TacticalSearcher {
             cutoff_cnt: [0; MAX_PLY + 4],
             last_reduction: [0; MAX_PLY + 4],
             laterality: [0; MAX_PLY + 4],
+            oracle_bias_white: [0; MAX_PLY + 4],
             path_hashes: [0; MAX_PLY + 8],
             path_floor: [0; MAX_PLY + 8],
             move_piece12: [NO_PREV_PIECE; MAX_PLY + 4],
@@ -562,6 +564,7 @@ impl TacticalSearcher {
     /// Clears per-game search heuristic tables once between independent self-play games.
     pub fn clear_game_state(&mut self) {
         self.optimism = [0, 0];
+        self.oracle_bias_white = [0; MAX_PLY + 4];
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         for r in self.countermoves.iter_mut() {
             r.fill(Move::NONE);
@@ -795,6 +798,7 @@ impl TacticalSearcher {
         let mut board = *pos;
         self.nodes = 0;
         self.optimism = [0, 0];
+        self.oracle_bias_white[0] = 0;
         self.node_limit = max_nodes.max(1);
         self.aborted = false;
         self.qs_best_move = Move::NONE;
@@ -1847,6 +1851,7 @@ impl TacticalSearcher {
 
         if ply == 0 {
             self.double_exts[0] = 0;
+            self.oracle_bias_white[0] = 0;
         }
         let side_i = pos.side.index();
         let opp_threats = pos.threats[pos.side.flip().index()];
@@ -1903,13 +1908,26 @@ impl TacticalSearcher {
         let static_eval_here = corrected_eval;
         self.static_evals[ply] = static_eval_here;
 
-        // Asynchronous Blackwell interior oracle: single-cache-line probe + drop-on-full enqueue.
+        // Asynchronous GPU interior oracle: single-cache-line probe, drop-on-full enqueue,
+        // and PV-corridor 1-ply speculative prefetch on shallow high-depth nodes.
         let oracle_hit = if !in_check
             && excluded == Move::NONE
             && let Some(ref oracle) = self.oracle
             && (ply == 0
                 || (depth >= self.oracle_cfg.min_depth && ply <= self.oracle_cfg.max_probe_ply))
         {
+            if self.oracle_cfg.prefetch_max_ply > 0
+                && ply <= self.oracle_cfg.prefetch_max_ply
+                && depth >= self.oracle_cfg.min_depth
+                && tt_move != Move::NONE
+                && pos.is_legal_move(tt_move)
+            {
+                let mut pv_child = *pos;
+                pv_child.make_move(tt_move);
+                if oracle.probe(pv_child.hash).is_none() {
+                    oracle.try_enqueue(self.smp_thread_idx, &pv_child);
+                }
+            }
             match oracle.probe(pos.hash) {
                 Some(hit) => Some(hit),
                 None => {
@@ -1926,6 +1944,7 @@ impl TacticalSearcher {
             None
         };
 
+        let side_sign = if pos.side == Color::White { 1 } else { -1 };
         if let Some(ref hit) = oracle_hit
             && self.oracle_cfg.val_clamp_cp > 0
             && corrected_eval != EVAL_NONE
@@ -1949,6 +1968,14 @@ impl TacticalSearcher {
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
             corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            // Record white-relative strategic residual so descendants inherit GPU positional foresight.
+            self.oracle_bias_white[ply] = side_sign * gpu_res;
+        } else if self.oracle_bias_white[ply] != 0
+            && corrected_eval != EVAL_NONE
+            && corrected_eval.abs() < 900
+        {
+            corrected_eval = (corrected_eval + side_sign * self.oracle_bias_white[ply])
+                .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
         }
 
         // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
@@ -2061,6 +2088,8 @@ impl TacticalSearcher {
             self.move_quiet_meta[ply + 1] = (255, 0, 0);
             self.last_reduction[ply + 1] = 0;
             self.laterality[ply + 1] = 0;
+            self.oracle_bias_white[ply + 1] =
+                (self.oracle_bias_white[ply] * self.oracle_cfg.prop_quiet_num) / 8;
             let score = -self.pvs(
                 pos,
                 ply + 1,
@@ -2860,6 +2889,17 @@ impl TacticalSearcher {
                 (255, 0, 0)
             };
             self.laterality[ply + 1] = child_lat;
+            let cur_ob = self.oracle_bias_white[ply];
+            self.oracle_bias_white[ply + 1] = if cur_ob == 0 {
+                0
+            } else {
+                let num = if is_tactical {
+                    self.oracle_cfg.prop_tac_num
+                } else {
+                    self.oracle_cfg.prop_quiet_num
+                };
+                (cur_ob * num) / 8
+            };
 
             let root_nodes_before = if ply == 0 { self.nodes } else { 0 };
             let mut score;
@@ -3345,6 +3385,11 @@ impl TacticalSearcher {
                 + cont_c
                 + cont_c2;
             stand_pat = (scaled + full_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            if self.oracle_bias_white[ply] != 0 && stand_pat.abs() < 900 {
+                let side_sign = if pos.side == Color::White { 1 } else { -1 };
+                stand_pat = (stand_pat + side_sign * self.oracle_bias_white[ply])
+                    .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            }
             if let Some(entry) = tt_hit {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
@@ -3492,6 +3537,8 @@ impl TacticalSearcher {
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
+            self.oracle_bias_white[ply + 1] =
+                (self.oracle_bias_white[ply] * self.oracle_cfg.prop_tac_num) / 8;
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
                 ply + 1
             } else {
@@ -4311,6 +4358,66 @@ mod smp_tests {
             }
             assert!(QUIET_MALUS_DECAY[i] > 0);
         }
+    }
+
+    #[test]
+    fn oracle_delta_subtree_propagation_and_pv_prefetch() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let pos = Position::startpos();
+        let stop = AtomicBool::new(false);
+
+        let oracle = Arc::new(InteriorOracle::new(1));
+        oracle.store(pos.hash, 420, 0.12, 1.0, 2, &[]);
+
+        // Without propagation (prop_quiet_num=0, prop_tac_num=0), root hit is washed out by NNUE leaves.
+        let tt_noprop = Arc::new(TranspositionTable::new(1));
+        let mut s_noprop = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_noprop));
+        s_noprop.set_oracle(Some(Arc::clone(&oracle)));
+        s_noprop.oracle_cfg.prop_quiet_num = 0;
+        s_noprop.oracle_cfg.prop_tac_num = 0;
+        let mut r_noprop = None;
+        s_noprop.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |p| r_noprop = Some(*p));
+        let r_noprop = r_noprop.expect("noprop probe");
+
+        // With Oracle-Delta Subtree Propagation (7/8 quiet, 5/8 tactical), NNUE leaves inherit the strategic bias.
+        let tt_prop = Arc::new(TranspositionTable::new(1));
+        let mut s_prop = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_prop));
+        s_prop.set_oracle(Some(Arc::clone(&oracle)));
+        let mut r_prop = None;
+        s_prop.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |p| r_prop = Some(*p));
+        let r_prop = r_prop.expect("prop probe");
+
+        assert!(
+            r_prop.score_cp >= r_noprop.score_cp + 40,
+            "expected subtree propagation to lift leaf evals: prop={} vs noprop={}",
+            r_prop.score_cp,
+            r_noprop.score_cp
+        );
+        assert!(s_prop.oracle_bias_white[0] > 0);
+        assert!(s_prop.oracle_bias_white[1] > 0);
+
+        // PV-corridor speculative prefetch enqueues TT-move child when depth >= min_depth.
+        let oracle_pf = Arc::new(InteriorOracle::new(1));
+        let tt_pf = Arc::new(TranspositionTable::new(1));
+        let mut moves = MoveList::new();
+        pos.generate_legal_moves(&mut moves);
+        let pv_mv = moves.as_slice()[0];
+        let mut expected_child = pos;
+        expected_child.make_move(pv_mv);
+        tt_pf.store(pos.hash, pv_mv, 15, 6, ProbeBound::Exact, 15, true);
+
+        let mut s_pf = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_pf));
+        s_pf.set_oracle(Some(Arc::clone(&oracle_pf)));
+        s_pf.oracle_cfg.min_depth = 2;
+        s_pf.oracle_cfg.prefetch_max_ply = 4;
+        s_pf.iterative_deepen_root(&pos, &[], 2, 2, &stop, &[], |_| {});
+
+        let mut drained = Vec::new();
+        oracle_pf.drain_batch(1, &mut drained, 64);
+        assert!(
+            drained.iter().any(|p| p.hash == expected_child.hash),
+            "expected PV TT-move child to be speculatively prefetched into oracle queue"
+        );
     }
 }
 
