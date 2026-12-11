@@ -496,7 +496,8 @@ impl TacticalSearcher {
                 }
             }
             let small_cp = sw.evaluate_bucket(&self.small_acc_stack[ply], pos.side, pc);
-            if small_cp.abs() >= 180 {
+            let small_eval_margin = (self.small_net_threshold * 180) / 310;
+            if small_cp.abs() >= small_eval_margin {
                 return small_cp;
             }
         }

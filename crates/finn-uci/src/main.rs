@@ -30,6 +30,7 @@ struct UciOptions {
     weights_file: String,
     nnue_file: String,
     small_nnue_file: String,
+    small_nnue_threshold: i32,
     ponder: bool,
     own_book: bool,
 }
@@ -53,6 +54,7 @@ impl Default for UciOptions {
             weights_file: String::new(),
             nnue_file: String::new(),
             small_nnue_file: String::new(),
+            small_nnue_threshold: 310,
             ponder: false,
             own_book: false,
         }
@@ -184,7 +186,9 @@ fn build_engine(opts: &UciOptions) -> Result<HybridEngine, String> {
         SyzygyTablebase::empty()
     };
 
-    Ok(HybridEngine::new(cfg, backend, nnue, tb).with_small_nnue(small_nnue))
+    Ok(HybridEngine::new(cfg, backend, nnue, tb)
+        .with_small_nnue(small_nnue)
+        .with_small_nnue_threshold(opts.small_nnue_threshold))
 }
 
 fn emit_line(line: &str) {
@@ -246,6 +250,7 @@ fn handle_uci() {
     emit_line("option name WeightsFile type string default <empty>");
     emit_line("option name NnueFile type string default <empty>");
     emit_line("option name SmallNnueFile type string default <empty>");
+    emit_line("option name SmallNnueThreshold type spin default 310 min 0 max 2000");
     emit_line("option name Ponder type check default false");
     emit_line("option name OwnBook type check default false");
     emit_line("uciok");
@@ -369,6 +374,12 @@ fn handle_setoption(state: &mut UciState, line: &str) {
         "smallnnuefile" => {
             state.opts.small_nnue_file = value;
             state.dirty_engine = true;
+        }
+        "smallnnuethreshold" => {
+            if let Ok(v) = value.parse::<i32>() {
+                state.opts.small_nnue_threshold = v.clamp(0, 2_000);
+                state.dirty_engine = true;
+            }
         }
         "ponder" => {
             state.opts.ponder = value.eq_ignore_ascii_case("true");

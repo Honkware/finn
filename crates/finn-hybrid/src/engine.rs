@@ -403,6 +403,7 @@ pub struct HybridEngine {
     backend: Arc<EvalBackend>,
     nnue: Arc<NnueWeights>,
     small_nnue: Option<Arc<NnueWeights>>,
+    small_nnue_threshold: i32,
     tt: Arc<TranspositionTable>,
     shared_hist: Arc<SharedHistory>,
     oracle: Arc<InteriorOracle>,
@@ -494,6 +495,7 @@ impl HybridEngine {
             backend: Arc::new(backend),
             nnue: Arc::new(nnue),
             small_nnue: None,
+            small_nnue_threshold: 310,
             tt,
             shared_hist,
             oracle,
@@ -514,6 +516,12 @@ impl HybridEngine {
     /// Attaches an optional fast Small NNUE (SF17+ Dual-Net lazy eval) alongside the primary NNUE.
     pub fn with_small_nnue(mut self, small: Option<NnueWeights>) -> Self {
         self.small_nnue = small.map(Arc::new);
+        self
+    }
+
+    /// Sets the material threshold governing Small NNUE early-exit gating.
+    pub fn with_small_nnue_threshold(mut self, thresh: i32) -> Self {
+        self.small_nnue_threshold = thresh.clamp(0, 2_000);
         self
     }
 
@@ -1787,6 +1795,7 @@ impl HybridEngine {
         for tid in 0..threads {
             let nnue = Arc::clone(&self.nnue);
             let small_nnue = self.small_nnue.clone();
+            let small_nnue_threshold = self.small_nnue_threshold;
             let tt = Arc::clone(&self.tt);
             let shared_hist = Arc::clone(&self.shared_hist);
             let oracle_ref = if use_gpu {
@@ -1817,6 +1826,7 @@ impl HybridEngine {
                     });
                 searcher.set_thread_idx(tid);
                 searcher.set_small_nnue(small_nnue);
+                searcher.set_small_net_threshold(small_nnue_threshold);
                 searcher.set_oracle(oracle_ref);
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
                 if tid == 0 {
