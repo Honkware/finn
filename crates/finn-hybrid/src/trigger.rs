@@ -140,7 +140,7 @@ pub fn fuse_gpu_ab_q(
     };
     let vol_scale = if volatile { 0.65 } else { 1.0 };
     let sigma_ab = (0.55 * 0.86f32.powi(ab_depth.min(24) as i32) * phase_scale * vol_scale)
-        .clamp(0.02, 0.80);
+        .clamp(0.06, 0.80);
     let prec_gpu = 1.0 / (s_gpu * s_gpu);
     let prec_ab = 1.0 / (sigma_ab * sigma_ab);
     let prec_tot = prec_gpu + prec_ab;

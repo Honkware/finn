@@ -394,15 +394,25 @@ class PolicyHead(nn.Module):
         self.register_buffer(
             "underpromo_kind", torch.tensor(promo_kind, dtype=torch.long), persistent=False
         )
+        self.register_buffer(
+            "pair_flat_idx",
+            self.from_idx * BOARD_SQUARES + self.to_idx,
+            persistent=False,
+        )
+        self.register_buffer(
+            "promo_flat_idx",
+            self.underpromo_to_file * 3 + self.underpromo_kind,
+            persistent=False,
+        )
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         from_feat = self.from_proj(tokens)
         to_feat = self.to_proj(tokens)
         pair_logits = torch.matmul(from_feat, to_feat.transpose(-1, -2)) * self.scale
-        base_logits = pair_logits[:, self.from_idx, self.to_idx]
+        base_logits = pair_logits.flatten(1).index_select(1, self.pair_flat_idx)
 
         promo_rank = self.underpromo_proj(to_feat[:, 56:64, :])
-        promo_delta = promo_rank[:, self.underpromo_to_file, self.underpromo_kind]
+        promo_delta = promo_rank.flatten(1).index_select(1, self.promo_flat_idx)
         return torch.cat(
             [base_logits[:, :BASE_POLICY_MOVES], base_logits[:, BASE_POLICY_MOVES:] + promo_delta],
             dim=-1,

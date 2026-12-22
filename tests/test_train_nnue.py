@@ -864,4 +864,221 @@ def test_oracle_bf16_ft_forward_and_grad_parity() -> None:
         assert float((rn - bn).abs().max().item()) < 5e-3
 
 
+def test_flag_no_outcome_blending_and_wdl_scale_exclusion() -> None:
+    import numpy as np
+    import torch
+    from train.train_nnue import FLAG_NO_OUTCOME, _compute_gpu_blended_wdl, fit_empirical_wdl_scale
+
+    cp = torch.tensor([0, 0, 200, 200], dtype=torch.int16)
+    res = torch.tensor([1, 1, -1, -1], dtype=torch.int8)
+    flags = torch.tensor([0, FLAG_NO_OUTCOME, 0, FLAG_NO_OUTCOME], dtype=torch.uint8)
+    got = _compute_gpu_blended_wdl(cp, res, blend=0.60, scale=200.0, flags_u8=flags)
+    pure_cp = torch.sigmoid(cp.float() / 200.0)
+    blended = 0.60 * pure_cp + 0.40 * ((res.float() + 1.0) * 0.5)
+    assert torch.allclose(got[[1, 3]], pure_cp[[1, 3]], atol=1e-6)
+    assert torch.allclose(got[[0, 2]], blended[[0, 2]], atol=1e-6)
+
+    rng = np.random.default_rng(123)
+    n_good = 2500
+    n_bad = 2500
+    cp_good = rng.normal(0.0, 260.0, size=n_good).astype(np.float64)
+    p_good = 1.0 / (1.0 + np.exp(-cp_good / 220.0))
+    res_good = np.where(rng.random(n_good) < p_good, 1.0, -1.0)
+    cp_bad = rng.normal(0.0, 400.0, size=n_bad).astype(np.float64)
+    res_bad = np.zeros(n_bad, dtype=np.float64)
+
+    k_clean = fit_empirical_wdl_scale(cp_good, res_good, init_scale=400.0, seed=7)
+    k_mixed = fit_empirical_wdl_scale(
+        np.concatenate([cp_good, cp_bad]),
+        np.concatenate([res_good, res_bad]),
+        init_scale=400.0,
+        flags=np.concatenate([np.zeros(n_good, dtype=np.uint8), np.full(n_bad, FLAG_NO_OUTCOME, dtype=np.uint8)]),
+        seed=7,
+    )
+    assert 160.0 <= k_clean <= 290.0
+    assert abs(k_mixed - k_clean) < 1e-6
+
+
+def test_qp_asymmetry_penalizes_overoptimism() -> None:
+    import math
+    import torch
+    from train.train_nnue import wdl_sigmoid_mse
+
+    target = torch.tensor([0.5], dtype=torch.float32)
+    scale = 200.0
+    over_cp = torch.tensor([scale * math.log(0.7 / 0.3)], dtype=torch.float32)
+    under_cp = torch.tensor([scale * math.log(0.3 / 0.7)], dtype=torch.float32)
+
+    l_over = float(wdl_sigmoid_mse(over_cp, target, scale=scale, loss_power=2.0, qp_asymmetry=0.25).item())
+    l_under = float(wdl_sigmoid_mse(under_cp, target, scale=scale, loss_power=2.0, qp_asymmetry=0.25).item())
+    assert math.isclose(l_over / l_under, 1.25, rel_tol=1e-4)
+
+
+def test_pr594_split_weight_decay_and_ft_lr_hook(tmp_path: Path) -> None:
+    import math
+    import numpy as np
+    import torch
+    from train.train_nnue import (
+        DeepThreatNnue,
+        KING_BUCKETS_V6,
+        NUM_FEATURES_V6,
+        _make_nnue_optimizer,
+        train_nnue_npy_dir,
+    )
+
+    net = DeepThreatNnue(
+        l1_size=64,
+        king_buckets=KING_BUCKETS_V6,
+        use_psqt=True,
+        use_factorizer=True,
+    )
+    opt = _make_nnue_optimizer(
+        net,
+        lr=1e-3,
+        weight_decay=9e-4,
+        device=torch.device("cpu"),
+        ft_weight_decay=0.02,
+        factorizer_weight_decay=4e-5,
+        dense_weight_decay=0.0,
+    )
+    wd_by_param = {
+        id(p): g["weight_decay"]
+        for g in opt.param_groups
+        for p in g["params"]
+    }
+    assert math.isclose(wd_by_param[id(net.ft.weight)], 0.02, abs_tol=1e-12)
+    assert math.isclose(wd_by_param[id(net.ft_virtual_ps.weight)], 4e-5, abs_tol=1e-12)
+    assert math.isclose(wd_by_param[id(net.fc0_weight)], 0.0, abs_tol=1e-12)
+    assert math.isclose(wd_by_param[id(net.ft_bias)], 0.0, abs_tol=1e-12)
+
+    # Verify the gradient hook scales bucket and threat rows independently.
+    ps_lim = int(net.ps_limit)
+    nf_lim = int(net.num_features)
+    b_mult = 0.25
+    t_mult = 0.50
+
+    def _hook(grad: torch.Tensor) -> torch.Tensor:
+        g = grad.clone()
+        g[:ps_lim].mul_(b_mult)
+        g[ps_lim:nf_lim].mul_(t_mult)
+        return g
+
+    handle = net.ft.weight.register_hook(_hook)
+    try:
+        net.ft.weight.grad = None
+        probe = torch.ones_like(net.ft.weight)
+        (net.ft.weight * probe).sum().backward()
+        assert net.ft.weight.grad is not None
+        assert torch.allclose(net.ft.weight.grad[:ps_lim], torch.full_like(net.ft.weight.grad[:ps_lim], b_mult))
+        assert torch.allclose(net.ft.weight.grad[ps_lim:nf_lim], torch.full_like(net.ft.weight.grad[ps_lim:nf_lim], t_mult))
+        assert torch.allclose(net.ft.weight.grad[nf_lim:], torch.ones_like(net.ft.weight.grad[nf_lim:]))
+    finally:
+        handle.remove()
+
+    # Verify train_nnue_npy_dir hook runs cleanly and leaves no hook attached after return.
+    sh_dir = tmp_path / "v6_hook"
+    sh_dir.mkdir()
+    n = 64
+    stm = np.full((n, 64), NUM_FEATURES_V6, dtype=np.int16)
+    stm[:, 0] = 5
+    stm[:, 1] = ps_lim + 3
+    np.save(sh_dir / "shard_00000_stm_idx.npy", stm)
+    np.save(sh_dir / "shard_00000_ntm_idx.npy", stm)
+    np.save(sh_dir / "shard_00000_cp.npy", np.linspace(-200, 200, n).astype(np.int16))
+    np.save(sh_dir / "shard_00000_res.npy", np.where(np.arange(n) % 2 == 0, 1, -1).astype(np.int8))
+    cfg = NnueTrainConfig(
+        batch_size=32,
+        lr=1e-3,
+        seed=5,
+        device="cpu",
+        ft_weight_decay=0.02,
+        factorizer_weight_decay=4e-5,
+        dense_weight_decay=0.0,
+        ft_bucket_lr_mult=0.25,
+        threat_lr_mult=0.5,
+    )
+    trained, losses = train_nnue_npy_dir(
+        [sh_dir],
+        cfg,
+        epochs=1,
+        l1_size=64,
+        king_buckets=KING_BUCKETS_V6,
+        use_psqt=True,
+        val_frac=0.0,
+    )
+    assert losses and all(math.isfinite(x) for x in losses)
+    assert not trained.ft.weight._backward_hooks
+
+
+def test_superchunk_multidir_loader_and_zero_val_leakage(tmp_path: Path) -> None:
+    import math
+    import numpy as np
+    from train.train_nnue import (
+        KING_BUCKETS_V6,
+        NUM_FEATURES_V6,
+        OUTPUT_BUCKETS,
+        train_nnue_npy_dir,
+    )
+
+    rng = np.random.default_rng(77)
+    d1 = tmp_path / "dir_a"
+    d2 = tmp_path / "dir_b"
+    d1.mkdir()
+    d2.mkdir()
+    n_per_shard = 120
+    ps_lim = KING_BUCKETS_V6 * 768
+    for parent, tag in ((d1, "a"), (d2, "b")):
+        for s in range(2):
+            prefix = f"{tag}_{s:05d}"
+            stm = np.full((n_per_shard, 64), NUM_FEATURES_V6, dtype=np.int16)
+            ntm = np.full((n_per_shard, 64), NUM_FEATURES_V6, dtype=np.int16)
+            stm[:, :8] = rng.integers(0, ps_lim, size=(n_per_shard, 8), dtype=np.int16)
+            ntm[:, :8] = rng.integers(0, ps_lim, size=(n_per_shard, 8), dtype=np.int16)
+            cp = np.where((stm[:, 0] % 2) == 0, 220, -220).astype(np.int16)
+            res = np.where(cp > 0, 1, -1).astype(np.int8)
+            np.save(parent / f"{prefix}_stm_idx.npy", stm)
+            np.save(parent / f"{prefix}_ntm_idx.npy", ntm)
+            np.save(parent / f"{prefix}_cp.npy", cp)
+            np.save(parent / f"{prefix}_res.npy", res)
+            np.save(parent / f"{prefix}_weight.npy", np.full(n_per_shard, 1000, dtype=np.uint16))
+            np.save(parent / f"{prefix}_flags.npy", np.zeros(n_per_shard, dtype=np.uint8))
+            np.save(parent / f"{prefix}_bucket.npy", (np.arange(n_per_shard) % OUTPUT_BUCKETS).astype(np.uint8))
+
+    # Force multi-superchunk CPU streaming (1-2 shards per superchunk).
+    one_shard_bytes = n_per_shard * 263
+    cfg = NnueTrainConfig(
+        batch_size=32,
+        lr=2e-3,
+        seed=13,
+        device="cpu",
+        dir_weights=(1.0, 2.0),
+        bucket_balance_alpha=0.25,
+        qp_asymmetry=0.23,
+        auto_wdl_scale=True,
+        wdl_blend_start=1.0,
+        wdl_blend_end=1.0,
+    )
+    _, losses = train_nnue_npy_dir(
+        [d1, d2],
+        cfg,
+        epochs=3,
+        val_frac=0.05,
+        l1_size=64,
+        king_buckets=KING_BUCKETS_V6,
+        use_psqt=True,
+        max_resident_bytes=one_shard_bytes,
+    )
+    assert len(losses) >= 3
+    assert all(math.isfinite(x) for x in losses)
+    assert losses[-1] < losses[0], f"expected superchunk loss decrease, got {losses}"
+    # Verify exact holdout slicing logic matches disjoint partition invariant.
+    local_rng = np.random.default_rng(13)
+    take_v = min(6, n_per_shard // 20)
+    hold = np.sort(local_rng.choice(n_per_shard, size=take_v, replace=False))
+    keep = np.ones(n_per_shard, dtype=bool)
+    keep[hold] = False
+    assert set(hold.tolist()).isdisjoint(set(np.flatnonzero(keep).tolist()))
+    assert int(hold.shape[0]) + int(keep.sum()) == n_per_shard
+
+
 

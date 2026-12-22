@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import struct
@@ -45,6 +46,7 @@ PSQT_SCALE_V6 = 64
 FLAG_SURPRISE = 1
 FLAG_DISAGREE = 2
 FLAG_REANALYZE = 4
+FLAG_NO_OUTCOME = 16
 
 QA = 255
 QB = 64
@@ -496,6 +498,12 @@ class NnueTrainConfig:
     dir_weights: tuple[float, ...] | None = None
     flags_mask: int = 0
     bf16_ft: bool = False
+    ft_weight_decay: float = 0.0
+    factorizer_weight_decay: float = 0.0
+    dense_weight_decay: float | None = None
+    ft_bucket_lr_mult: float = 1.0
+    threat_lr_mult: float = 1.0
+    qp_asymmetry: float = 0.0
 
 
 def _pad_embedding_row_if_needed(
@@ -1165,8 +1173,8 @@ class DeepThreatNnue(nn.Module):
 
     @torch.no_grad()
     def clamp_quant_ranges(self) -> None:
-        ft_lim = 32767.0 / float(QA)
-        virt_lim = 0.33 * ft_lim
+        ft_lim = 1.98
+        virt_lim = 0.66
         dense_lim = 127.0 / float(Q_L_V5)
         nf = self.num_features
         self.ft.weight.clamp_(-ft_lim, ft_lim)
@@ -1688,6 +1696,7 @@ def wdl_sigmoid_mse(
     scale: float = float(EVAL_SCALE),
     loss_power: float = 2.0,
     hard_mine_beta: float = 0.0,
+    qp_asymmetry: float = 0.0,
 ) -> Tensor:
     pred_wdl = torch.sigmoid(eval_cp.float() / scale)
     diff = pred_wdl - wdl_target.float()
@@ -1696,6 +1705,8 @@ def wdl_sigmoid_mse(
         if abs(loss_power - 2.0) < 1e-6
         else diff.abs().clamp_min(1e-7).pow(loss_power)
     )
+    if qp_asymmetry > 0.0:
+        err = err * torch.where(diff > 0.0, 1.0 + float(qp_asymmetry), 1.0)
     eff_w = weight.float() if weight is not None else None
     if hard_mine_beta > 0.0:
         abs_err = diff.abs().detach()
@@ -1708,30 +1719,41 @@ def wdl_sigmoid_mse(
 
 
 def _make_nnue_optimizer(
-    net: nn.Module, lr: float, weight_decay: float, device: torch.device
+    net: nn.Module,
+    lr: float,
+    weight_decay: float,
+    device: torch.device,
+    *,
+    ft_weight_decay: float = 0.0,
+    factorizer_weight_decay: float = 0.0,
+    dense_weight_decay: float | None = None,
 ) -> torch.optim.Optimizer:
-    """Split optimizer groups so sparse FT weights, factorizers, and all biases receive zero weight decay."""
-    decay_params: list[nn.Parameter] = []
+    """Split optimizer groups for Stockfish PR #594 style FT/factorizer/dense/bias weight decay."""
+    eff_dense_wd = float(weight_decay if dense_weight_decay is None else dense_weight_decay)
+    dense_params: list[nn.Parameter] = []
+    ft_params: list[nn.Parameter] = []
+    fact_params: list[nn.Parameter] = []
     no_decay_params: list[nn.Parameter] = []
     for name, param in net.named_parameters():
         if not param.requires_grad:
             continue
         lower = name.lower()
-        is_sparse_or_bias = (
-            lower.startswith("ft")
-            or lower.startswith("psqt")
-            or "virtual" in lower
-            or "bias" in lower
-            or param.ndim < 2
-        )
-        if is_sparse_or_bias:
+        if "bias" in lower or param.ndim < 2:
             no_decay_params.append(param)
+        elif "virtual" in lower or lower.startswith("psqt"):
+            fact_params.append(param)
+        elif lower == "ft.weight" or lower.startswith("ft."):
+            ft_params.append(param)
         else:
-            decay_params.append(param)
+            dense_params.append(param)
 
     groups: list[dict[str, object]] = []
-    if decay_params:
-        groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+    if dense_params:
+        groups.append({"params": dense_params, "weight_decay": eff_dense_wd})
+    if ft_params:
+        groups.append({"params": ft_params, "weight_decay": float(ft_weight_decay)})
+    if fact_params:
+        groups.append({"params": fact_params, "weight_decay": float(factorizer_weight_decay)})
     if no_decay_params:
         groups.append({"params": no_decay_params, "weight_decay": 0.0})
 
@@ -1754,7 +1776,7 @@ def _nnue_lr_multiplier(
 ) -> float:
     if total_steps <= 1:
         return 1.0
-    warmup_steps = int(round(total_steps * max(0.0, min(0.5, warmup_frac)))) if lr_schedule != "cosine" else 0
+    warmup_steps = int(round(total_steps * max(0.0, min(0.5, warmup_frac))))
     if warmup_steps > 0 and step < warmup_steps:
         return float(step + 1) / float(warmup_steps)
     if lr_schedule in ("wsd", "wsd_sqrt", "wsd_cosine"):
@@ -1767,8 +1789,9 @@ def _nnue_lr_multiplier(
             return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * p))
         # Default WSD 1 - sqrt(p) cooldown (optimal under scaling laws).
         return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - math.sqrt(p))
-    # Standard cosine schedule.
-    p = min(1.0, max(0.0, step / float(max(1, total_steps))))
+    # Standard cosine schedule after optional linear warmup.
+    denom = float(max(1, total_steps - warmup_steps))
+    p = min(1.0, max(0.0, (step - warmup_steps) / denom))
     return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * p))
 
 
@@ -1777,10 +1800,6 @@ def _make_nnue_scheduler(
     total_steps: int,
     config: NnueTrainConfig,
 ) -> torch.optim.lr_scheduler.LRScheduler:
-    if config.lr_schedule == "cosine":
-        return torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=max(1, total_steps), eta_min=config.lr * config.min_lr_ratio
-        )
     return torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lr_lambda=lambda s: _nnue_lr_multiplier(
@@ -2617,6 +2636,7 @@ def fit_empirical_wdl_scale(
     res: np.ndarray,
     init_scale: float = 400.0,
     *,
+    flags: np.ndarray | None = None,
     max_samples: int = 500_000,
     seed: int = 42,
 ) -> float:
@@ -2625,24 +2645,33 @@ def fit_empirical_wdl_scale(
     fallback = float(np.clip(float(init_scale), lo_bound, hi_bound))
     cp_arr = np.asarray(cp).ravel()
     res_arr = np.asarray(res).ravel()
+    flg_arr = np.asarray(flags).ravel() if flags is not None else None
     n_total = min(int(cp_arr.shape[0]), int(res_arr.shape[0]))
+    if flg_arr is not None:
+        n_total = min(n_total, int(flg_arr.shape[0]))
     if n_total < 32:
         return fallback
     cp_arr = cp_arr[:n_total]
     res_arr = res_arr[:n_total]
+    if flg_arr is not None:
+        flg_arr = flg_arr[:n_total]
 
     # O(max_samples) random draw avoids allocating an O(N) permutation buffer on 100M+ datasets.
     if n_total > max_samples:
         rng = np.random.default_rng(seed)
-        draw = min(n_total, max_samples * 2)
+        draw = min(n_total, max_samples * 4 if flg_arr is not None else max_samples * 2)
         idx = rng.integers(0, n_total, size=draw)
         cp_sub = cp_arr[idx].astype(np.float64, copy=False)
         res_sub = res_arr[idx].astype(np.float64, copy=False)
+        flg_sub = flg_arr[idx] if flg_arr is not None else None
     else:
         cp_sub = cp_arr.astype(np.float64, copy=False)
         res_sub = res_arr.astype(np.float64, copy=False)
+        flg_sub = flg_arr
 
     valid = np.isfinite(cp_sub) & np.isfinite(res_sub) & (np.abs(cp_sub) < 2500.0)
+    if flg_sub is not None:
+        valid &= (flg_sub & np.uint8(FLAG_NO_OUTCOME)) == 0
     cp_f = cp_sub[valid]
     y_f = 0.5 * (res_sub[valid] + 1.0)
     if cp_f.shape[0] > max_samples:
@@ -2713,9 +2742,19 @@ def _decode_weight_milli(wt_i16: Tensor) -> Tensor:
     return ((wt_i16.to(torch.int32) & 0xFFFF).float() * 0.001).clamp(0.05, 50.0)
 
 
-def _compute_gpu_blended_wdl(cp_i16: Tensor, res_i8: Tensor, blend: float, scale: float) -> Tensor:
+def _compute_gpu_blended_wdl(
+    cp_i16: Tensor,
+    res_i8: Tensor,
+    blend: float,
+    scale: float,
+    flags_u8: Tensor | None = None,
+) -> Tensor:
     wdl_cp = torch.sigmoid(cp_i16.float().clamp(-4000.0, 4000.0) / float(scale))
     wdl_res = (res_i8.float() + 1.0) * 0.5
+    if flags_u8 is not None:
+        has_outcome = (flags_u8 & FLAG_NO_OUTCOME) == 0
+        eff_blend = torch.where(has_outcome, float(blend), 1.0)
+        return eff_blend * wdl_cp + (1.0 - eff_blend) * wdl_res
     return float(blend) * wdl_cp + (1.0 - float(blend)) * wdl_res
 
 
@@ -2817,8 +2856,9 @@ def _gpu_vram_budget_bytes(device: torch.device, *, max_frac: float = 0.80) -> i
     if device.type != "cuda":
         return 0
     free_vram, _ = torch.cuda.mem_get_info(device)
-    # Allow full Blackwell 96 GiB residency up to 80% of free VRAM minus 1.5 GiB optimizer/activation headroom.
-    headroom = min(int(free_vram * 0.15), 1_500_000_000)
+    # Reserve >=5 GiB on 24+ GiB cards for L1=3072 optimizer/activation headroom.
+    min_headroom = 5_000_000_000 if free_vram >= 20_000_000_000 else 1_500_000_000
+    headroom = max(int(free_vram * 0.15), min_headroom)
     return max(0, int(free_vram * max_frac) - headroom)
 
 
@@ -2831,6 +2871,7 @@ def train_nnue_npy_dir(
     l1_size: int = 1024,
     king_buckets: int = KING_BUCKETS_V5,
     use_psqt: bool = False,
+    max_resident_bytes: int | None = None,
 ) -> tuple[DeepThreatNnue, list[float]]:
     """Train FNNUE005/FNNUE006 directly on zero-copy finn-datagen `.npy` shards with full VRAM residency."""
     shard_list = discover_npy_shards_with_weights(npy_paths, dir_weights=config.dir_weights)
@@ -2891,21 +2932,53 @@ def train_nnue_npy_dir(
 
     teacher = _load_lwf_teacher(config, device, target_king_buckets=net.king_buckets)
     optimizer = _make_nnue_optimizer(
-        net, lr=config.lr, weight_decay=config.weight_decay, device=device
+        net,
+        lr=config.lr,
+        weight_decay=config.weight_decay,
+        device=device,
+        ft_weight_decay=config.ft_weight_decay,
+        factorizer_weight_decay=config.factorizer_weight_decay,
+        dense_weight_decay=config.dense_weight_decay,
     )
-    need_act = config.group_l1 > 0.0 or config.hot_split_every > 0
+    ft_grad_hook_handle = None
+    if (
+        isinstance(net, DeepThreatNnue)
+        and (
+            abs(float(config.ft_bucket_lr_mult) - 1.0) > 1e-6
+            or abs(float(config.threat_lr_mult) - 1.0) > 1e-6
+        )
+    ):
+        ps_lim = int(net.ps_limit)
+        nf_lim = int(net.num_features)
+        b_mult = float(config.ft_bucket_lr_mult)
+        t_mult = float(config.threat_lr_mult)
+
+        def _scale_ft_grad(grad: Tensor) -> Tensor:
+            g = grad.clone()
+            if abs(b_mult - 1.0) > 1e-6:
+                g[:ps_lim].mul_(b_mult)
+            if abs(t_mult - 1.0) > 1e-6:
+                g[ps_lim:nf_lim].mul_(t_mult)
+            return g
+
+        ft_grad_hook_handle = net.ft.weight.register_hook(_scale_ft_grad)
+
+    need_act = config.group_l1 > 0.0 or (config.hot_split_every > 0 and config.soup_k < 2)
     forward_fn = _compile_forward_padded(net, config, device, with_act=need_act)
     ema_bundle = _init_nnue_ema(net, config.ema_decay)
     ema_interval = max(1, int(config.ema_every))
     global_step = 0
     last_ema_step = 0
+    eff_hot_split_every = int(config.hot_split_every) if config.soup_k < 2 else 0
+    if config.hot_split_every > 0 and config.soup_k >= 2:
+        print("[hot-split] disabled automatically because soup_k >= 2", flush=True)
 
     bytes_per_sample = max_cols * 2 * 2 + 2 + 1 + 2 + 1 + 1  # ~263 B/sample for 64-wide V5/V6
     total_bytes = total_n * bytes_per_sample
     vram_budget = _gpu_vram_budget_bytes(device, max_frac=0.80)
-    # Resident mode loads all shards into VRAM (on CUDA when within 80% free VRAM) or RAM (on CPU for small datasets).
     resident_gpu = device.type == "cuda" and total_bytes <= vram_budget
-    resident_cpu = device.type != "cuda" and total_bytes <= 8_000_000_000
+    cpu_res_limit = 8_000_000_000 if max_resident_bytes is None else int(max_resident_bytes)
+    resident_cpu = device.type != "cuda" and total_bytes <= cpu_res_limit
     resident_all = resident_gpu or resident_cpu
 
     rng = np.random.default_rng(config.seed)
@@ -2923,6 +2996,8 @@ def train_nnue_npy_dir(
         else float(config.wdl_scale)
     )
     bucket_weights_t: Tensor | None = None
+    flg_val: Tensor | None = None
+    val_holdout_by_shard: dict[int, np.ndarray] = {}
 
     if resident_all:
         pad_fill = int(net.num_features)
@@ -2958,10 +3033,15 @@ def train_nnue_npy_dir(
 
         cp_tr_np = cp_np[train_idx]
         res_tr_np = res_np[train_idx]
+        flg_tr_np = flg_np[train_idx]
         bkt_tr_np = bkt_np[train_idx] if bkt_np is not None else None
         if config.auto_wdl_scale:
             data_wdl_scale = fit_empirical_wdl_scale(
-                cp_tr_np, res_tr_np, init_scale=config.wdl_scale, seed=config.seed
+                cp_tr_np,
+                res_tr_np,
+                init_scale=config.wdl_scale,
+                flags=flg_tr_np,
+                seed=config.seed,
             )
             print(
                 f"[nnue wdl-cal] fitted data_wdl_scale={data_wdl_scale:.1f} -> "
@@ -2983,14 +3063,15 @@ def train_nnue_npy_dir(
         cp_train = torch.from_numpy(cp_tr_np).to(dst_dev)
         res_train = torch.from_numpy(res_tr_np).to(dst_dev)
         wt_train = torch.from_numpy(wt_np[train_idx]).to(dst_dev)
-        flg_train = torch.from_numpy(flg_np[train_idx]).to(dst_dev)
+        flg_train = torch.from_numpy(flg_tr_np).to(dst_dev)
         bkt_train = torch.from_numpy(bkt_tr_np).to(dst_dev) if bkt_tr_np is not None else None
-        del cp_tr_np, res_tr_np, bkt_tr_np
+        del cp_tr_np, res_tr_np, flg_tr_np, bkt_tr_np
 
         stm_val = torch.from_numpy(stm_np[val_idx]).to(device) if n_val > 0 else None
         ntm_val = torch.from_numpy(ntm_np[val_idx]).to(device) if n_val > 0 else None
         cp_val = torch.from_numpy(cp_np[val_idx]).to(device) if n_val > 0 else None
         res_val = torch.from_numpy(res_np[val_idx]).to(device) if n_val > 0 else None
+        flg_val = torch.from_numpy(flg_np[val_idx]).to(device) if n_val > 0 else None
         bkt_val = torch.from_numpy(bkt_np[val_idx]).to(device) if (n_val > 0 and bkt_np is not None) else None
         del stm_np, ntm_np, cp_np, res_np, wt_np, flg_np, bkt_np
 
@@ -3012,44 +3093,106 @@ def train_nnue_npy_dir(
                         else None
                     )
                     t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
-                    # Teacher outputs live in the previous generation's data_wdl_scale probability space.
                     t_wdl_train[t0:t1] = torch.sigmoid(t_cp / data_wdl_scale).to(
                         dst_dev, dtype=torch.float16
                     )
             teacher = None
     else:
         t_wdl_train = None
-        s0_sh, s0_n, s0_w = valid_shards[0]
-        n_val = min(n_val_cap, int(s0_n * max(val_frac, 0.02))) if val_frac > 0.0 and s0_n >= 200 else 0
-        s0_perm = rng.permutation(s0_n)
-        s0_val_idx = s0_perm[:n_val]
-        s0_train_idx = s0_perm[n_val:]
-        s0, n0, c0, r0, _, _, b0 = _load_npy_shard_arrays(
-            s0_sh, dir_weight=s0_w, flags_mask=flags_mask
-        )
-        stm_val = torch.from_numpy(s0[s0_val_idx]).to(device) if n_val > 0 else None
-        ntm_val = torch.from_numpy(n0[s0_val_idx]).to(device) if n_val > 0 else None
-        cp_val = torch.from_numpy(c0[s0_val_idx]).to(device) if n_val > 0 else None
-        res_val = torch.from_numpy(r0[s0_val_idx]).to(device) if n_val > 0 else None
-        bkt_val = torch.from_numpy(b0[s0_val_idx]).to(device) if (n_val > 0 and b0 is not None) else None
+        has_all_buckets = all("bucket" in sh for sh, _, _ in valid_shards)
+        target_val_total = min(n_val_cap, int(total_n * max(val_frac, 0.002))) if (val_frac > 0.0 and total_n >= 200) else 0
+        val_s_parts: list[np.ndarray] = []
+        val_n_parts: list[np.ndarray] = []
+        val_c_parts: list[np.ndarray] = []
+        val_r_parts: list[np.ndarray] = []
+        val_f_parts: list[np.ndarray] = []
+        val_b_parts: list[np.ndarray] = []
+        cal_cp_parts: list[np.ndarray] = []
+        cal_res_parts: list[np.ndarray] = []
+        cal_flg_parts: list[np.ndarray] = []
+        bkt_counts = np.zeros(OUTPUT_BUCKETS, dtype=np.int64)
+        per_shard_val = max(1, target_val_total // len(valid_shards)) if target_val_total > 0 else 0
+        cal_per_shard = max(1, 500_000 // len(valid_shards))
+        n_val = 0
 
-        if config.auto_wdl_scale:
-            cp_parts: list[np.ndarray] = [c0[s0_train_idx]]
-            res_parts: list[np.ndarray] = [r0[s0_train_idx]]
-            target_cal = 500_000
-            if len(valid_shards) > 1:
-                per_sh = max(1, target_cal // len(valid_shards))
-                cp_parts = [cp_parts[0][:per_sh]]
-                res_parts = [res_parts[0][:per_sh]]
-                for sh, cnt, _ in valid_shards[1:]:
-                    take = min(cnt, per_sh)
-                    sel = rng.integers(0, cnt, size=take) if take < cnt else slice(None)
-                    cp_parts.append(np.asarray(np.load(sh["cp"], mmap_mode="r")[sel], dtype=np.int16))
-                    res_parts.append(np.asarray(np.load(sh["res"], mmap_mode="r")[sel], dtype=np.int8))
+        pad_fill = int(net.num_features)
+        for si, (sh, cnt, dir_w) in enumerate(valid_shards):
+            # Take stratified validation and calibration slices cleanly without loading all shards into RAM at once.
+            raw_stm_mm = np.load(sh["stm_idx"], mmap_mode="r")
+            raw_ntm_mm = np.load(sh["ntm_idx"], mmap_mode="r")
+            raw_cp_mm = np.load(sh["cp"], mmap_mode="r")
+            raw_res_mm = np.load(sh["res"], mmap_mode="r")
+            raw_flg_mm = np.load(sh["flags"], mmap_mode="r") if "flags" in sh else None
+            raw_bkt_mm = np.load(sh["bucket"], mmap_mode="r") if "bucket" in sh else None
+            if flags_mask > 0 and raw_flg_mm is not None:
+                valid_pos = np.flatnonzero((np.asarray(raw_flg_mm, dtype=np.uint8) & np.uint8(flags_mask)) != 0)
+            else:
+                valid_pos = None
+            eff_cnt = int(valid_pos.shape[0]) if valid_pos is not None else int(raw_cp_mm.shape[0])
+            if eff_cnt == 0:
+                continue
+
+            take_v = min(per_shard_val, eff_cnt // 20) if per_shard_val > 0 and eff_cnt >= 40 else 0
+            if take_v > 0:
+                sel_local = rng.choice(eff_cnt, size=take_v, replace=False)
+                sel_local.sort()
+                val_holdout_by_shard[si] = sel_local
+                sel_raw = valid_pos[sel_local] if valid_pos is not None else sel_local
+                s_v = np.full((take_v, max_cols), pad_fill, dtype=np.int16)
+                n_v = np.full((take_v, max_cols), pad_fill, dtype=np.int16)
+                s_src = np.asarray(raw_stm_mm[sel_raw], dtype=np.int16)
+                n_src = np.asarray(raw_ntm_mm[sel_raw], dtype=np.int16)
+                s_v[:, : s_src.shape[1]] = s_src
+                n_v[:, : n_src.shape[1]] = n_src
+                val_s_parts.append(s_v)
+                val_n_parts.append(n_v)
+                val_c_parts.append(np.asarray(raw_cp_mm[sel_raw], dtype=np.int16))
+                val_r_parts.append(np.asarray(raw_res_mm[sel_raw], dtype=np.int8))
+                val_f_parts.append(
+                    np.asarray(raw_flg_mm[sel_raw], dtype=np.uint8)
+                    if raw_flg_mm is not None
+                    else np.zeros(take_v, dtype=np.uint8)
+                )
+                if has_all_buckets and raw_bkt_mm is not None:
+                    val_b_parts.append(np.asarray(raw_bkt_mm[sel_raw], dtype=np.uint8))
+                n_val += take_v
+
+            if config.auto_wdl_scale:
+                take_c = min(eff_cnt, cal_per_shard)
+                sel_cl = rng.integers(0, eff_cnt, size=take_c) if take_c < eff_cnt else np.arange(eff_cnt)
+                sel_cr = valid_pos[sel_cl] if valid_pos is not None else sel_cl
+                cal_cp_parts.append(np.asarray(raw_cp_mm[sel_cr], dtype=np.int16))
+                cal_res_parts.append(np.asarray(raw_res_mm[sel_cr], dtype=np.int8))
+                cal_flg_parts.append(
+                    np.asarray(raw_flg_mm[sel_cr], dtype=np.uint8)
+                    if raw_flg_mm is not None
+                    else np.zeros(take_c, dtype=np.uint8)
+                )
+            if config.bucket_balance_alpha > 0.0 and has_all_buckets and raw_bkt_mm is not None:
+                b_arr = np.asarray(raw_bkt_mm[valid_pos] if valid_pos is not None else raw_bkt_mm, dtype=np.int64)
+                bkt_counts += np.bincount(b_arr, minlength=OUTPUT_BUCKETS)[:OUTPUT_BUCKETS]
+
+        if n_val > 0:
+            stm_val = torch.from_numpy(np.concatenate(val_s_parts, axis=0)).to(device)
+            ntm_val = torch.from_numpy(np.concatenate(val_n_parts, axis=0)).to(device)
+            cp_val = torch.from_numpy(np.concatenate(val_c_parts, axis=0)).to(device)
+            res_val = torch.from_numpy(np.concatenate(val_r_parts, axis=0)).to(device)
+            flg_val = torch.from_numpy(np.concatenate(val_f_parts, axis=0)).to(device)
+            bkt_val = (
+                torch.from_numpy(np.concatenate(val_b_parts, axis=0)).to(device)
+                if has_all_buckets and val_b_parts
+                else None
+            )
+            del val_s_parts, val_n_parts, val_c_parts, val_r_parts, val_f_parts, val_b_parts
+        else:
+            stm_val = ntm_val = cp_val = res_val = flg_val = bkt_val = None
+
+        if config.auto_wdl_scale and cal_cp_parts:
             data_wdl_scale = fit_empirical_wdl_scale(
-                np.concatenate(cp_parts),
-                np.concatenate(res_parts),
+                np.concatenate(cal_cp_parts),
+                np.concatenate(cal_res_parts),
                 init_scale=config.wdl_scale,
+                flags=np.concatenate(cal_flg_parts),
                 seed=config.seed,
             )
             print(
@@ -3057,17 +3200,8 @@ def train_nnue_npy_dir(
                 f"target_wdl_scale={student_wdl_scale:.1f}",
                 flush=True,
             )
-        if config.bucket_balance_alpha > 0.0 and all("bucket" in sh for sh, _, _ in valid_shards):
-            bkt_counts = np.zeros(OUTPUT_BUCKETS, dtype=np.int64)
-            if b0 is not None:
-                bkt_counts += np.bincount(
-                    b0[s0_train_idx].astype(np.int64, copy=False), minlength=OUTPUT_BUCKETS
-                )[:OUTPUT_BUCKETS]
-            for sh, _, _ in valid_shards[1:]:
-                b_mm = np.load(sh["bucket"], mmap_mode="r")
-                bkt_counts += np.bincount(
-                    np.asarray(b_mm, dtype=np.int64), minlength=OUTPUT_BUCKETS
-                )[:OUTPUT_BUCKETS]
+            del cal_cp_parts, cal_res_parts, cal_flg_parts
+        if config.bucket_balance_alpha > 0.0 and has_all_buckets:
             bkt_w_np = compute_bucket_balance_weights(
                 bkt_counts, config.bucket_balance_alpha, is_counts=True
             )
@@ -3078,23 +3212,30 @@ def train_nnue_npy_dir(
                 flush=True,
             )
 
-        del s0, n0, c0, r0, b0
         n_train = total_n - n_val
-        batch_sz = config.batch_size
-        steps_per_epoch = sum(
-            max(1, ((cnt - (n_val if i == 0 else 0)) + batch_sz - 1) // batch_sz)
-            for i, (_, cnt, _) in enumerate(valid_shards)
-        )
+        batch_sz = min(config.batch_size, max(1, n_train))
+        # Super-chunk budget: fill ~70% of VRAM budget per mixed GPU super-chunk (~55-60M rows on RTX 5090).
+        if max_resident_bytes is not None:
+            chunk_byte_budget = max(bytes_per_sample * batch_sz, int(max_resident_bytes))
+        else:
+            chunk_byte_budget = max(
+                bytes_per_sample * max(batch_sz, 524_288),
+                int(vram_budget * 0.70) if device.type == "cuda" else 2_000_000_000,
+            )
+        max_chunk_rows = max(batch_sz, chunk_byte_budget // bytes_per_sample)
+        steps_per_epoch = max(1, (n_train + batch_sz - 1) // batch_sz)
 
     total_steps = max(1, epochs * steps_per_epoch)
     scheduler = _make_nnue_scheduler(optimizer, total_steps, config)
-    mode_tag = "vram-resident" if resident_gpu else ("ram-resident" if resident_cpu else "streaming")
+    mode_tag = "vram-resident" if resident_gpu else ("ram-resident" if resident_cpu else "superchunk-stream")
     print(
         f"[nnue npy/{mode_tag}] {len(valid_shards)} shard(s), total={total_n:,} "
         f"(train={n_train:,}, val={n_val:,}), batch={batch_sz}, steps/ep={steps_per_epoch}, "
         f"bf16={use_bf16}, bf16_ft={net.bf16_ft}, factorizer={net.use_factorizer}, "
         f"sched={config.lr_schedule}, blend={config.wdl_blend_start:.2f}->{config.wdl_blend_end:.2f}, "
-        f"wdl_scale={data_wdl_scale:.1f}->{student_wdl_scale:.1f}",
+        f"wdl_scale={data_wdl_scale:.1f}->{student_wdl_scale:.1f}, "
+        f"loss_pow={config.loss_power:.2f}, qp_asym={config.qp_asymmetry:.2f}, "
+        f"ft_wd={config.ft_weight_decay:.4g}, ft_b_lr={config.ft_bucket_lr_mult:.2f}, th_lr={config.threat_lr_mult:.2f}",
         flush=True,
     )
 
@@ -3109,17 +3250,88 @@ def train_nnue_npy_dir(
                 vs = stm_val[v0:v1].to(dtype=torch.int32)
                 vn = ntm_val[v0:v1].to(dtype=torch.int32)
                 vb = bkt_val[v0:v1].long() if bkt_val is not None else None
-                vt = _compute_gpu_blended_wdl(cp_val[v0:v1], res_val[v0:v1], val_blend, data_wdl_scale)
+                vf = flg_val[v0:v1] if flg_val is not None else None
+                vt = _compute_gpu_blended_wdl(
+                    cp_val[v0:v1], res_val[v0:v1], val_blend, data_wdl_scale, flags_u8=vf
+                )
                 v_cp = eval_net.forward_padded(vs, vn, vb, use_bf16=use_bf16)
                 v_pred = torch.sigmoid(v_cp / student_wdl_scale)
                 val_sq.add_((v_pred - vt).square().sum())
         return float(val_sq.item()) / float(n_val)
 
+    def _pack_superchunks(shard_indices: np.ndarray) -> list[list[int]]:
+        groups: list[list[int]] = []
+        cur: list[int] = []
+        cur_rows = 0
+        for si in shard_indices:
+            idx = int(si)
+            _, cnt, _ = valid_shards[idx]
+            eff = cnt - int(val_holdout_by_shard[idx].shape[0]) if idx in val_holdout_by_shard else cnt
+            if eff <= 0:
+                continue
+            if cur and cur_rows + eff > max_chunk_rows:
+                groups.append(cur)
+                cur = [idx]
+                cur_rows = eff
+            else:
+                cur.append(idx)
+                cur_rows += eff
+        if cur:
+            groups.append(cur)
+        return groups
+
+    def _load_superchunk_cpu(
+        group: list[int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        pad_fill = int(net.num_features)
+        total_g = sum(
+            valid_shards[idx][1]
+            - (int(val_holdout_by_shard[idx].shape[0]) if idx in val_holdout_by_shard else 0)
+            for idx in group
+        )
+        s_buf = np.full((total_g, max_cols), pad_fill, dtype=np.int16)
+        n_buf = np.full((total_g, max_cols), pad_fill, dtype=np.int16)
+        c_buf = np.empty(total_g, dtype=np.int16)
+        r_buf = np.empty(total_g, dtype=np.int8)
+        w_buf = np.empty(total_g, dtype=np.int16)
+        f_buf = np.empty(total_g, dtype=np.uint8)
+        has_b = all("bucket" in valid_shards[idx][0] for idx in group)
+        b_buf = np.empty(total_g, dtype=np.uint8) if has_b else None
+        off_g = 0
+        for idx in group:
+            sh, _, dir_w = valid_shards[idx]
+            s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(
+                sh, dir_weight=dir_w, flags_mask=flags_mask
+            )
+            hold = val_holdout_by_shard.get(idx)
+            if hold is not None and hold.shape[0] > 0:
+                keep = np.ones(c_a.shape[0], dtype=bool)
+                keep[hold] = False
+                s_a = s_a[keep]
+                n_a = n_a[keep]
+                c_a = c_a[keep]
+                r_a = r_a[keep]
+                w_a = w_a[keep]
+                f_a = f_a[keep]
+                if b_a is not None:
+                    b_a = b_a[keep]
+            k = int(c_a.shape[0])
+            s_buf[off_g : off_g + k, : s_a.shape[1]] = s_a
+            n_buf[off_g : off_g + k, : n_a.shape[1]] = n_a
+            c_buf[off_g : off_g + k] = c_a
+            r_buf[off_g : off_g + k] = r_a
+            w_buf[off_g : off_g + k] = w_a
+            f_buf[off_g : off_g + k] = f_a
+            if b_buf is not None and b_a is not None:
+                b_buf[off_g : off_g + k] = b_a
+            off_g += k
+        return s_buf, n_buf, c_buf, r_buf, w_buf, f_buf, b_buf
+
     best_val_loss = float("inf")
     best_state: dict[str, Tensor] | None = None
     soup_snapshots: list[tuple[float, dict[str, Tensor]]] = []
     losses: list[float] = []
-    gen = torch.Generator(device=device if resident_gpu else "cpu").manual_seed(config.seed)
+    gen = torch.Generator(device=device if (resident_gpu or device.type == "cuda") else "cpu").manual_seed(config.seed)
 
     def _run_chunk(
         s_src: Tensor,
@@ -3171,7 +3383,7 @@ def train_nnue_npy_dir(
                 )
 
             blend = _wdl_blend_at_step(global_step, total_steps, config)
-            tb = _compute_gpu_blended_wdl(cb, rb, blend, data_wdl_scale)
+            tb = _compute_gpu_blended_wdl(cb, rb, blend, data_wdl_scale, flags_u8=fb)
             wb = _decode_weight_milli(wb_raw)
             if bucket_weights_t is not None and bb is not None:
                 wb = wb * bucket_weights_t[bb]
@@ -3190,6 +3402,7 @@ def train_nnue_npy_dir(
                 scale=student_wdl_scale,
                 loss_power=config.loss_power,
                 hard_mine_beta=config.hard_mine_beta,
+                qp_asymmetry=config.qp_asymmetry,
             )
             if config.group_l1 > 0.0 and ft_out is not None:
                 loss = loss + avx512_group_l1_penalty(ft_out, config.group_l1)
@@ -3248,155 +3461,179 @@ def train_nnue_npy_dir(
         mean_l = float((ch_loss_t / float(max(1, ch_batches))).item())
         return mean_l, ch_batches, n_ch
 
-    for epoch in range(1, epochs + 1):
-        net.train()
-        t_ep = time.perf_counter()
-        ep_loss_sum = 0.0
-        ep_batches = 0
-        ep_samples = 0
-        track_hot = config.hot_split_every > 0 and epoch < cooldown_start_epoch
-        pair_fires = torch.zeros(half, device=device, dtype=torch.float32) if track_hot else None
-        surprise_energy = torch.zeros(half, device=device, dtype=torch.float32) if track_hot else None
+    try:
+        for epoch in range(1, epochs + 1):
+            net.train()
+            t_ep = time.perf_counter()
+            ep_loss_sum = 0.0
+            ep_batches = 0
+            ep_samples = 0
+            track_hot = eff_hot_split_every > 0 and epoch < cooldown_start_epoch
+            pair_fires = torch.zeros(half, device=device, dtype=torch.float32) if track_hot else None
+            surprise_energy = torch.zeros(half, device=device, dtype=torch.float32) if track_hot else None
 
-        if resident_all:
-            ch_mean, ch_b, ch_n = _run_chunk(
-                stm_train,
-                ntm_train,
-                cp_train,
-                res_train,
-                wt_train,
-                flg_train,
-                bkt_train,
-                resident_gpu,
-                True,
-                pair_fires,
-                surprise_energy,
-                t_wdl_train,
-            )
-            ep_loss_sum += ch_mean * float(ch_b)
-            ep_batches += ch_b
-            ep_samples += ch_n
-        else:
-            shard_order = rng.permutation(len(valid_shards))
-            for s_pos, si in enumerate(shard_order):
-                sh, _, dir_w = valid_shards[int(si)]
-                s_a, n_a, c_a, r_a, w_a, f_a, b_a = _load_npy_shard_arrays(sh, dir_weight=dir_w, flags_mask=flags_mask)
-                if int(si) == 0 and n_val > 0:
-                    s_a = s_a[s0_train_idx]
-                    n_a = n_a[s0_train_idx]
-                    c_a = c_a[s0_train_idx]
-                    r_a = r_a[s0_train_idx]
-                    w_a = w_a[s0_train_idx]
-                    f_a = f_a[s0_train_idx]
-                    if b_a is not None:
-                        b_a = b_a[s0_train_idx]
-                sh_bytes = int(c_a.shape[0]) * bytes_per_sample
-                fit_gpu = device.type == "cuda" and sh_bytes <= _gpu_vram_budget_bytes(device, max_frac=0.80)
-                sh_dev = device if fit_gpu else torch.device("cpu")
-                s_t = torch.from_numpy(s_a).to(sh_dev)
-                n_t = torch.from_numpy(n_a).to(sh_dev)
-                c_t = torch.from_numpy(c_a).to(sh_dev)
-                r_t = torch.from_numpy(r_a).to(sh_dev)
-                w_t = torch.from_numpy(w_a).to(sh_dev)
-                f_t = torch.from_numpy(f_a).to(sh_dev)
-                b_t = torch.from_numpy(b_a).to(sh_dev) if b_a is not None else None
-                del s_a, n_a, c_a, r_a, w_a, f_a, b_a
-
+            if resident_all:
                 ch_mean, ch_b, ch_n = _run_chunk(
-                    s_t,
-                    n_t,
-                    c_t,
-                    r_t,
-                    w_t,
-                    f_t,
-                    b_t,
-                    fit_gpu,
-                    s_pos + 1 == len(shard_order),
+                    stm_train,
+                    ntm_train,
+                    cp_train,
+                    res_train,
+                    wt_train,
+                    flg_train,
+                    bkt_train,
+                    resident_gpu,
+                    True,
                     pair_fires,
                     surprise_energy,
+                    t_wdl_train,
                 )
                 ep_loss_sum += ch_mean * float(ch_b)
                 ep_batches += ch_b
                 ep_samples += ch_n
-                del s_t, n_t, c_t, r_t, w_t, f_t, b_t
+            else:
+                shard_order = rng.permutation(len(valid_shards))
+                groups = _pack_superchunks(shard_order)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(_load_superchunk_cpu, groups[0]) if groups else None
+                    for g_pos, _ in enumerate(groups):
+                        assert fut is not None
+                        s_a, n_a, c_a, r_a, w_a, f_a, b_a = fut.result()
+                        if g_pos + 1 < len(groups):
+                            fut = pool.submit(_load_superchunk_cpu, groups[g_pos + 1])
+                        else:
+                            fut = None
 
-        if (
-            track_hot
-            and pair_fires is not None
-            and surprise_energy is not None
-            and epoch % config.hot_split_every == 0
-            and ep_samples > 0
-        ):
-            fire_rate = pair_fires / float(2 * ep_samples)
-            n_dorm = int((fire_rate < config.hot_split_dormant_thresh).sum().item())
-            n_res = adversarial_hot_split(
-                net,
-                optimizer,
-                fire_rate,
-                surprise_energy,
-                dormant_thresh=config.hot_split_dormant_thresh,
-                max_frac=config.hot_split_max_frac,
-                seed=config.seed + epoch * 1009,
-            )
-            if n_res > 0 or n_dorm > 0:
+                        chunk_bytes = int(c_a.shape[0]) * bytes_per_sample
+                        fit_gpu = device.type == "cuda" and chunk_bytes <= _gpu_vram_budget_bytes(device, max_frac=0.80)
+                        ch_dev = device if fit_gpu else torch.device("cpu")
+                        s_t = torch.from_numpy(s_a).to(ch_dev)
+                        n_t = torch.from_numpy(n_a).to(ch_dev)
+                        c_t = torch.from_numpy(c_a).to(ch_dev)
+                        r_t = torch.from_numpy(r_a).to(ch_dev)
+                        w_t = torch.from_numpy(w_a).to(ch_dev)
+                        f_t = torch.from_numpy(f_a).to(ch_dev)
+                        b_t = torch.from_numpy(b_a).to(ch_dev) if b_a is not None else None
+                        del s_a, n_a, c_a, r_a, w_a, f_a, b_a
+
+                        t_wdl_ch: Tensor | None = None
+                        if teacher is not None and config.lwf_alpha > 0.0:
+                            n_ch_t = int(c_t.shape[0])
+                            t_wdl_ch = torch.empty(n_ch_t, dtype=torch.float16, device=ch_dev)
+                            t_step = max(batch_sz, 65536)
+                            with torch.no_grad():
+                                for t0 in range(0, n_ch_t, t_step):
+                                    t1 = min(n_ch_t, t0 + t_step)
+                                    ts = s_t[t0:t1].to(device, dtype=torch.int32, non_blocking=not fit_gpu)
+                                    tn = n_t[t0:t1].to(device, dtype=torch.int32, non_blocking=not fit_gpu)
+                                    tb_b = (
+                                        b_t[t0:t1].to(device, dtype=torch.long, non_blocking=not fit_gpu)
+                                        if b_t is not None
+                                        else None
+                                    )
+                                    t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
+                                    t_wdl_ch[t0:t1] = torch.sigmoid(t_cp / data_wdl_scale).to(
+                                        ch_dev, dtype=torch.float16
+                                    )
+
+                        ch_mean, ch_b, ch_n = _run_chunk(
+                            s_t,
+                            n_t,
+                            c_t,
+                            r_t,
+                            w_t,
+                            f_t,
+                            b_t,
+                            fit_gpu,
+                            g_pos + 1 == len(groups),
+                            pair_fires,
+                            surprise_energy,
+                            t_wdl_ch,
+                        )
+                        ep_loss_sum += ch_mean * float(ch_b)
+                        ep_batches += ch_b
+                        ep_samples += ch_n
+                        del s_t, n_t, c_t, r_t, w_t, f_t, b_t, t_wdl_ch
+
+            if (
+                track_hot
+                and pair_fires is not None
+                and surprise_energy is not None
+                and epoch % eff_hot_split_every == 0
+                and ep_samples > 0
+            ):
+                fire_rate = pair_fires / float(2 * ep_samples)
+                n_dorm = int((fire_rate < config.hot_split_dormant_thresh).sum().item())
+                n_res = adversarial_hot_split(
+                    net,
+                    optimizer,
+                    fire_rate,
+                    surprise_energy,
+                    dormant_thresh=config.hot_split_dormant_thresh,
+                    max_frac=config.hot_split_max_frac,
+                    seed=config.seed + epoch * 1009,
+                )
+                if n_res > 0 or n_dorm > 0:
+                    print(
+                        f"[hot-split ep {epoch:02d}] resurrected={n_res} dormant={n_dorm} "
+                        f"(cap={max(1, int(half * config.hot_split_max_frac))})",
+                        flush=True,
+                    )
+
+            ep_sec = max(1e-6, time.perf_counter() - t_ep)
+            samples_s = float(ep_samples) / ep_sec
+            ep_train_mean = ep_loss_sum / float(max(1, ep_batches))
+
+            if n_val > 0 and stm_val is not None:
+                live_state: dict[str, Tensor] | None = None
+                if ema_bundle is not None:
+                    live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+                    net.load_state_dict(ema_bundle[0])
+                    net.clamp_quant_ranges()
+                val_mse = _eval_validation(net)
+                if val_mse < best_val_loss:
+                    best_val_loss = val_mse
+                    best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                if config.soup_k >= 2 and epoch >= max(1, epochs - max(config.soup_k * 2, 4)):
+                    _record_soup_snapshot(soup_snapshots, val_mse, net.state_dict(), config.soup_k)
+                q_cp = net.evaluate_fen_cp(
+                    "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
+                )
+                r_cp = net.evaluate_fen_cp(
+                    "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
+                )
+                if live_state is not None:
+                    net.load_state_dict(live_state)
+                    del live_state
                 print(
-                    f"[hot-split ep {epoch:02d}] resurrected={n_res} dormant={n_dorm} "
-                    f"(cap={max(1, int(half * config.hot_split_max_frac))})",
+                    f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_train_mean:.6f} "
+                    f"val_mse={val_mse:.6f} samples_s={samples_s:,.0f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
+                    flush=True,
+                )
+            else:
+                if config.soup_k >= 2 and epoch > epochs - config.soup_k:
+                    snap_sd = ema_bundle[0] if ema_bundle is not None else net.state_dict()
+                    _record_soup_snapshot(soup_snapshots, ep_train_mean, snap_sd, config.soup_k)
+                print(
+                    f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_train_mean:.6f} samples_s={samples_s:,.0f}",
                     flush=True,
                 )
 
-        ep_sec = max(1e-6, time.perf_counter() - t_ep)
-        samples_s = float(ep_samples) / ep_sec
-        ep_train_mean = ep_loss_sum / float(max(1, ep_batches))
-
-        if n_val > 0 and stm_val is not None:
-            live_state: dict[str, Tensor] | None = None
-            if ema_bundle is not None:
-                live_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
-                net.load_state_dict(ema_bundle[0])
-                net.clamp_quant_ranges()
-            val_mse = _eval_validation(net)
-            if val_mse < best_val_loss:
-                best_val_loss = val_mse
-                best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
-            if config.soup_k >= 2 and epoch >= max(1, epochs - max(config.soup_k * 2, 4)):
-                _record_soup_snapshot(soup_snapshots, val_mse, net.state_dict(), config.soup_k)
-            q_cp = net.evaluate_fen_cp(
-                "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
+        if config.soup_k >= 2 and len(soup_snapshots) >= 2:
+            _apply_same_basin_soup(
+                net,
+                soup_snapshots,
+                device,
+                eval_val_fn=_eval_validation if (n_val > 0 and stm_val is not None) else None,
             )
-            r_cp = net.evaluate_fen_cp(
-                "1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", device
-            )
-            if live_state is not None:
-                net.load_state_dict(live_state)
-                del live_state
-            print(
-                f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_train_mean:.6f} "
-                f"val_mse={val_mse:.6f} samples_s={samples_s:,.0f} +Q={q_cp:+.0f}cp +R={r_cp:+.0f}cp",
-                flush=True,
-            )
-        else:
-            if config.soup_k >= 2 and epoch > epochs - config.soup_k:
-                snap_sd = ema_bundle[0] if ema_bundle is not None else net.state_dict()
-                _record_soup_snapshot(soup_snapshots, ep_train_mean, snap_sd, config.soup_k)
-            print(
-                f"[nnue ep {epoch:02d}/{epochs}] train_loss={ep_train_mean:.6f} samples_s={samples_s:,.0f}",
-                flush=True,
-            )
-
-    if config.soup_k >= 2 and len(soup_snapshots) >= 2:
-        _apply_same_basin_soup(
-            net,
-            soup_snapshots,
-            device,
-            eval_val_fn=_eval_validation if (n_val > 0 and stm_val is not None) else None,
-        )
-    elif best_state is not None:
-        net.load_state_dict(best_state)
-    elif ema_bundle is not None:
-        net.load_state_dict(ema_bundle[0])
-    net.to(device)
-    net.clamp_quant_ranges()
+        elif best_state is not None:
+            net.load_state_dict(best_state)
+        elif ema_bundle is not None:
+            net.load_state_dict(ema_bundle[0])
+        net.to(device)
+        net.clamp_quant_ranges()
+    finally:
+        if ft_grad_hook_handle is not None:
+            ft_grad_hook_handle.remove()
 
     return net, losses
 
@@ -4131,6 +4368,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0,
         help="Same-Basin NNUE Soup checkpoint count to merge at end of training (0=disabled)",
     )
+    parser.add_argument(
+        "--ft-weight-decay",
+        type=float,
+        default=0.0,
+        help="AdamW weight decay on main FT table (default=0.0; recommended 0.02)",
+    )
+    parser.add_argument(
+        "--factorizer-weight-decay",
+        type=float,
+        default=0.0,
+        help="AdamW weight decay on virtual factorizer and PSQT tables (default=0.0; recommended 4e-5)",
+    )
+    parser.add_argument(
+        "--dense-weight-decay",
+        type=float,
+        default=None,
+        help="AdamW weight decay on dense FC layers (defaults to --weight-decay; recommended 0.0)",
+    )
+    parser.add_argument(
+        "--ft-bucket-lr-mult",
+        type=float,
+        default=1.0,
+        help="Gradient LR multiplier for king-bucket piece-square FT rows (default=1.0; recommended 0.25)",
+    )
+    parser.add_argument(
+        "--threat-lr-mult",
+        type=float,
+        default=1.0,
+        help="Gradient LR multiplier for threat FT rows (default=1.0; recommended 0.5)",
+    )
+    parser.add_argument(
+        "--qp-asymmetry",
+        type=float,
+        default=0.0,
+        help="Overestimation penalty multiplier when pred_wdl > target_wdl (default=0.0; recommended 0.23)",
+    )
     parser.add_argument("--l1-size", type=int, default=None)
     parser.add_argument("--pairwise", action="store_true", help="Enable FNNUE004 Pairwise SCReLU")
     parser.add_argument("--buckets", type=int, choices=(1, OUTPUT_BUCKETS), default=1)
@@ -4217,6 +4490,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         dir_weights=parsed_dir_weights,
         flags_mask=args.flags_mask,
         bf16_ft=args.bf16_ft,
+        ft_weight_decay=args.ft_weight_decay,
+        factorizer_weight_decay=args.factorizer_weight_decay,
+        dense_weight_decay=args.dense_weight_decay,
+        ft_bucket_lr_mult=args.ft_bucket_lr_mult,
+        threat_lr_mult=args.threat_lr_mult,
+        qp_asymmetry=args.qp_asymmetry,
     )
     use_psqt = bool(args.psqt or arch == "v6")
     if arch in ("v5", "v6"):

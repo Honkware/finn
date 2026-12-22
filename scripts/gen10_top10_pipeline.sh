@@ -66,8 +66,8 @@ if [[ "${SP_POSITIONS}" -gt 0 && ! -d "${SP_V6_DIR}" ]]; then
         --full-prob-pct 15 --surprise-cp 170 \
         --save-fast --policy-prob-pct 100 \
         --dfrc-pct 45 --random-plies 8 --max-open-cp 240 \
-        --td-lambda 0.45 --td-blunder-cp 150 --td-scale-cp 400 \
-        --shard-size 524288 --policy-shard-size 262144
+        --td-lambda 0.45 --td-blunder-cp 150 --td-scale-cp 175 \
+        --shard-size 262144 --policy-shard-size 262144
 fi
 
 TRAIN_DIRS=()
@@ -78,7 +78,7 @@ if [[ -d "${LI_V6_DIR}" ]]; then
 fi
 if [[ -d "${SP_V6_DIR}" ]]; then
     TRAIN_DIRS+=("${SP_V6_DIR}")
-    DIR_WEIGHTS+=("1.6")
+    DIR_WEIGHTS+=("1.8")
 fi
 if [[ "${#TRAIN_DIRS[@]}" -eq 0 ]]; then
     echo "[gen10] ERROR: no V6 shard directories found under ${DATA_DIR}" >&2
@@ -103,13 +103,16 @@ PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.train_nnue \
     --l1-size 3072 \
     --out "${BIG_BASE_RAW}" \
     --save-ckpt "${BIG_BASE_CKPT}" \
-    --factorizer --bf16 --bf16-ft --compile \
-    --wdl-scale 400 --target-wdl-scale 400 \
-    --wdl-blend-start 0.90 --wdl-blend-end 0.72 \
+    --factorizer --bf16 --compile \
+    --wdl-scale 200 --target-wdl-scale 200 \
+    --loss-power 2.45 --qp-asymmetry 0.23 \
+    --ft-weight-decay 0.02 --factorizer-weight-decay 4e-5 --dense-weight-decay 0.0 \
+    --ft-bucket-lr-mult 0.25 --threat-lr-mult 0.5 \
+    --wdl-blend-start 0.85 --wdl-blend-end 0.60 \
     --bucket-balance-alpha 0.25 \
-    --lr-schedule wsd --wsd-decay-frac 0.30 \
+    --lr-schedule wsd --wsd-decay-frac 0.25 \
     --epochs "${BASE_EPOCHS}" --batch-size "${BATCH_SIZE}" \
-    --lr 1.0e-3 --weight-decay 1e-4 --soup-k 3 --val-frac 0.005
+    --lr 1.0e-3 --soup-k 3 --val-frac 0.005
 
 PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.permute_fnnue_v5 \
     --input "${BIG_BASE_RAW}" \
@@ -124,16 +127,19 @@ if [[ -d "${SP_V6_DIR}" ]]; then
         "${SP_V6_DIR}" \
         --arch v6 \
         --init-ckpt "${BIG_BASE_CKPT}" \
-        --lwf-teacher "${BIG_BASE_PERM}" --lwf-alpha 0.30 \
+        --lwf-teacher "${BIG_BASE_PERM}" --lwf-alpha 0.25 \
         --l1-size 3072 \
         --out "${BIG_FINAL_RAW}" \
-        --factorizer --bf16 --bf16-ft --compile \
-        --wdl-scale 400 --target-wdl-scale 400 \
-        --wdl-blend-start 0.85 --wdl-blend-end 0.65 \
+        --factorizer --bf16 --compile \
+        --wdl-scale 200 --target-wdl-scale 200 \
+        --loss-power 2.45 --qp-asymmetry 0.23 \
+        --ft-weight-decay 0.02 --factorizer-weight-decay 4e-5 --dense-weight-decay 0.0 \
+        --ft-bucket-lr-mult 0.25 --threat-lr-mult 0.5 \
+        --wdl-blend-start 0.85 --wdl-blend-end 0.60 \
         --bucket-balance-alpha 0.20 \
-        --lr-schedule cosine \
+        --lr-schedule wsd --wsd-decay-frac 0.30 \
         --epochs "${POLISH_EPOCHS}" --batch-size "${BATCH_SIZE}" \
-        --lr 2.5e-4 --weight-decay 1e-4 --soup-k 3 --val-frac 0.01
+        --lr 2.5e-4 --soup-k 3 --val-frac 0.01
 
     PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.permute_fnnue_v5 \
         --input "${BIG_FINAL_RAW}" \
@@ -145,7 +151,7 @@ fi
 
 SMALL_RAW="${WEIGHTS_DIR}/gen10_small_128_v6_raw.fnnue"
 SMALL_PERM="${WEIGHTS_DIR}/gen10_small_128_v6_perm.fnnue"
-echo "[gen10] Stage 3: training matched 400-scale Gen10_Small_128_V6 (+35% dual-net NPS)"
+echo "[gen10] Stage 3: training matched 200-scale Gen10_Small_128_V6"
 PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.train_nnue \
     "${TRAIN_DIRS[@]}" \
     --dir-weights "${DW_CSV}" \
@@ -153,12 +159,14 @@ PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.train_nnue \
     --l1-size 128 \
     --out "${SMALL_RAW}" \
     --factorizer --bf16 --compile \
-    --wdl-scale 400 --target-wdl-scale 400 \
-    --wdl-blend-start 0.90 --wdl-blend-end 0.72 \
+    --wdl-scale 200 --target-wdl-scale 200 \
+    --loss-power 2.45 --qp-asymmetry 0.23 \
+    --ft-weight-decay 0.02 --factorizer-weight-decay 4e-5 --dense-weight-decay 0.0 \
+    --wdl-blend-start 0.85 --wdl-blend-end 0.60 \
     --bucket-balance-alpha 0.25 \
-    --lr-schedule wsd --wsd-decay-frac 0.30 \
+    --lr-schedule wsd --wsd-decay-frac 0.25 \
     --epochs "${SMALL_EPOCHS}" --batch-size "${BATCH_SIZE}" \
-    --lr 2.0e-3 --weight-decay 1e-4 --soup-k 3 --val-frac 0.005
+    --lr 2.0e-3 --soup-k 3 --val-frac 0.005
 
 PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.permute_fnnue_v5 \
     --input "${SMALL_RAW}" \
@@ -170,11 +178,31 @@ POL_DIRS=()
 [[ -d "${SP_POL_DIR}" ]] && POL_DIRS+=("${SP_POL_DIR}")
 if [[ "${#POL_DIRS[@]}" -gt 0 ]]; then
     echo "[gen10] Stage 4: training LD_TCEC_v6 Looped Transformer (${LD_STEPS} steps)"
+    POL_MIX_DIR="${DATA_DIR}/pol_mix_tmp"
+    rm -rf "${POL_MIX_DIR}" && mkdir -p "${POL_MIX_DIR}"
+    for d in "${POL_DIRS[@]}"; do
+        for f in "${d}"/*.npy; do
+            [[ -e "$f" ]] && ln -sf "$f" "${POL_MIX_DIR}/$(basename "$f")"
+        done
+    done
+    INIT_FINN_ARGS=()
+    if [[ -f "${WEIGHTS_DIR}/tcec_ld_60m_v5.finn" ]]; then
+        INIT_FINN_ARGS=(--init-finn "${WEIGHTS_DIR}/tcec_ld_60m_v5.finn")
+    fi
     PYTHONPATH="${REPO_ROOT}" "${PYTHON_BIN}" -m train.train_transformer \
-        "${POL_DIRS[@]}" \
-        --out "${WEIGHTS_DIR}/ld_tcec_v6.finn" \
+        --config looped_deep \
+        "${INIT_FINN_ARGS[@]}" \
+        --data-dir "${POL_MIX_DIR}" \
+        --steps "${LD_STEPS}" --batch-size 1024 \
+        --lr 1.8e-3 --adamw-lr 2.5e-4 --warmup-steps 300 \
+        --lr-schedule wsd_sqrt --decay-frac 0.25 \
+        --fp8 --fp8-bf16-cooldown --normuon-beta2 0.95 \
+        --hard-mine-gamma 0.3 --tier2-amortize-weight 0.25 --decided-keep-prob 0.35 \
+        --max-ram-shards 96 --ema-decay 0.999 --ema-every 2 \
+        --symmetric-stm --compile --save-every 5000 \
         --save-ckpt "${WEIGHTS_DIR}/ld_tcec_v6.pt" \
-        --steps "${LD_STEPS}" --batch-size 4096 --bf16 --compile
+        --output-finn "${WEIGHTS_DIR}/ld_tcec_v6.finn" \
+        --quant-mode int8
 fi
 
 echo "[gen10] DONE"

@@ -248,13 +248,14 @@ impl TranspositionTable {
                 if mv_to_store == Move::NONE {
                     mv_to_store = Move((old_data & 0xFFFF) as u16);
                 }
+                let age_dist = age.wrapping_sub(old_age) & 0x1F;
                 let replace = if depth <= 1 {
-                    old_age != age || old_depth <= depth
+                    old_depth <= depth
+                        || (old_depth as i32) <= (depth as i32) + 4 * (age_dist as i32) - 4
                 } else {
-                    old_age != age
-                        || bound == ProbeBound::Exact
+                    bound == ProbeBound::Exact
                         || (depth as i32 + 4 + 2 * i32::from(was_pv)
-                            > old_depth as i32 + 2 * i32::from(old_was_pv))
+                            > old_depth as i32 + 2 * i32::from(old_was_pv) - 4 * (age_dist as i32))
                 };
                 if !replace {
                     let old_mv = Move((old_data & 0xFFFF) as u16);
@@ -393,6 +394,22 @@ mod tests {
             assert_eq!(e.static_eval, -100 + (i as i16) * 45);
             assert_eq!(e.was_pv, i % 2 == 0);
         }
+    }
+
+    #[test]
+    fn cross_move_qsearch_does_not_evict_deep_pv() {
+        let tt = TranspositionTable::new(1);
+        let h = 0x0123_4567_89AB_CDEFu64;
+        tt.store(h, Move(555), 42, 16, ProbeBound::Exact, 30, true);
+        tt.new_search();
+        // Depth-0 QSearch store on the next move must preserve the deep Exact PV entry.
+        tt.store(h, Move::NONE, -10, 0, ProbeBound::Upper, 30, false);
+        let entry = tt.probe(h).expect("deep PV entry preserved");
+        assert_eq!(entry.depth, 16);
+        assert_eq!(entry.score, 42);
+        assert_eq!(entry.bound, ProbeBound::Exact);
+        assert_eq!(entry.best_move, Move(555));
+        assert!(entry.was_pv);
     }
 }
 

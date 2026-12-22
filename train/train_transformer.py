@@ -106,7 +106,7 @@ def compute_multitask_loss_tensors(
     q_pred = probs_t2[:, 0] - probs_t2[:, 2]
     q_target = target_wdl[:, 0] - target_wdl[:, 2]
     logvar = out_t2.uncertainty_logvar.float()
-    het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred - q_target).pow(2) + logvar)
+    het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred.detach() - q_target).pow(2) + logvar)
 
     policy_per = _policy_loss_per_sample(out_t2.policy_logits, batch)
 
@@ -143,7 +143,9 @@ def compute_multitask_loss_tensors(
         probs_t1 = F.softmax(out_t1.wdl_logits.float(), dim=-1)
         q_pred_t1 = probs_t1[:, 0] - probs_t1[:, 2]
         logvar_t1 = out_t1.uncertainty_logvar.float()
-        het_t1_per = 0.5 * (torch.exp(-logvar_t1) * (q_pred_t1 - q_target).pow(2) + logvar_t1)
+        het_t1_per = 0.5 * (
+            torch.exp(-logvar_t1) * (q_pred_t1.detach() - q_target).pow(2) + logvar_t1
+        )
         mlh_t1_per = F.huber_loss(
             out_t1.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
         )
@@ -168,7 +170,7 @@ def compute_multitask_loss_tensors(
         if tier2_amortize_weight > 0.0:
             err_t1 = (q_pred_t1.detach() - q_target).abs()
             err_t2 = (q_pred.detach() - q_target).abs()
-            amort_gate = torch.sigmoid(4.0 * (err_t1 - err_t2))
+            amort_gate = F.relu(err_t1 - err_t2).clamp_max(1.0)
             amort_per = amort_gate * (cons_wdl + 0.5 * cons_pol)
             amortize_loss = (amort_per * norm_w).mean()
         else:
@@ -236,27 +238,42 @@ def compute_distill_loss_tensor(
     teacher: ModelOutput,
     *,
     temp: float = 1.5,
+    sample_w: torch.Tensor | None = None,
+    policy_top_k: int = 64,
 ) -> torch.Tensor:
-    """Compute temperature-scaled soft policy KL, WDL KL, MLH, and uncertainty distillation."""
+    """Compute temperature-scaled top-K soft policy KL, WDL KL, MLH, and uncertainty distillation."""
     t_scale = max(0.1, float(temp))
-    t_pol = F.softmax(teacher.policy_logits.float().detach() / t_scale, dim=-1)
-    s_log_pol = F.log_softmax(student.policy_logits.float() / t_scale, dim=-1)
-    pol_kl = (t_scale * t_scale) * F.kl_div(s_log_pol, t_pol, reduction="batchmean")
+    t_logits = teacher.policy_logits.float().detach()
+    k = max(1, min(int(policy_top_k), int(t_logits.shape[-1])))
+    top_vals, top_idx = torch.topk(t_logits, k, dim=-1)
+    t_pol = F.softmax(top_vals / t_scale, dim=-1)
+    s_log_all = F.log_softmax(student.policy_logits.float() / t_scale, dim=-1)
+    s_log_top = s_log_all.gather(-1, top_idx)
+    pol_kl_per = (t_scale * t_scale) * (
+        t_pol * (torch.log(t_pol.clamp_min(1e-12)) - s_log_top)
+    ).sum(dim=-1)
 
     t_wdl = F.softmax(teacher.wdl_logits.float().detach(), dim=-1)
     s_log_wdl = F.log_softmax(student.wdl_logits.float(), dim=-1)
-    wdl_kl = F.kl_div(s_log_wdl, t_wdl, reduction="batchmean")
+    wdl_kl_per = F.kl_div(s_log_wdl, t_wdl, reduction="none").sum(dim=-1)
 
-    mlh_loss = F.smooth_l1_loss(
+    mlh_per = F.smooth_l1_loss(
         student.mlh.float(),
         teacher.mlh.float().detach(),
         beta=5.0,
+        reduction="none",
     )
-    unc_loss = F.mse_loss(
+    unc_per = F.mse_loss(
         student.uncertainty_logvar.float(),
         teacher.uncertainty_logvar.float().detach(),
+        reduction="none",
     )
-    return pol_kl + 1.5 * wdl_kl + 0.002 * mlh_loss + 0.25 * unc_loss
+    per_sample = pol_kl_per + 1.5 * wdl_kl_per + 0.002 * mlh_per + 0.25 * unc_per
+    if sample_w is not None:
+        w = sample_w.float().clamp_min(1e-6)
+        w = w / w.mean().clamp_min(1e-6)
+        return (per_sample * w).mean()
+    return per_sample.mean()
 
 
 def _pack_dense_policy_top_k(dense: np.ndarray, top_k: int = 32) -> tuple[np.ndarray, np.ndarray]:
@@ -295,10 +312,7 @@ def _pad_sparse_width(
 def _discover_shards(path: Path) -> list[Path]:
     if not path.is_dir():
         return [path]
-    npz_shards = sorted(path.glob("*.npz"))
-    if npz_shards:
-        return npz_shards
-    return sorted(path.glob("*_planes_bits.npy"))
+    return sorted(path.glob("*.npz")) + sorted(path.glob("*_planes_bits.npy"))
 
 
 def _load_single_npz_shard(
@@ -688,13 +702,26 @@ class _CudaBatchPrefetcher:
         if not self._base_shards:
             return list(self._priority_shards)
         win_sz = self._max_ram_shards if self._max_ram_shards > 0 else len(self._base_shards)
+        if self._priority_shards and self._max_ram_shards > 0:
+            prio_cap = min(len(self._priority_shards), max(1, self._max_ram_shards // 3))
+            base_cap = max(1, win_sz - prio_cap)
+        else:
+            prio_cap = len(self._priority_shards)
+            base_cap = win_sz
         if self._shard_cursor >= len(self._base_shards):
             self._shard_rng.shuffle(self._base_shards)
             self._shard_cursor = 0
-        window = list(self._base_shards[self._shard_cursor : self._shard_cursor + win_sz])
+        window = list(self._base_shards[self._shard_cursor : self._shard_cursor + base_cap])
         self._shard_cursor += len(window)
-        if self._priority_shards:
-            window.extend(self._priority_shards)
+        if self._priority_shards and prio_cap > 0:
+            if prio_cap >= len(self._priority_shards):
+                window.extend(self._priority_shards)
+            else:
+                pick = self._shard_rng.choice(
+                    len(self._priority_shards), size=prio_cap, replace=False
+                )
+                for idx in pick:
+                    window.append(self._priority_shards[int(idx)])
         return window
 
     def _put_item(
@@ -1493,15 +1520,15 @@ def train_stage1(
                 if teacher_model is not None and distill_alpha > 0.0:
                     with torch.no_grad():
                         t_runner = _get_teacher_runner(step_tier2)
-                        t_out1, t_out2 = t_runner(batch.planes)
+                        _, t_out2 = t_runner(batch.planes)
                     d_loss = compute_distill_loss_tensor(
-                        out_t1, t_out1, temp=distill_temp
+                        out_t1, t_out2, temp=distill_temp, sample_w=batch.weight
                     )
                     if step_tier2:
                         d_loss = 0.5 * (
                             d_loss
                             + compute_distill_loss_tensor(
-                                out_t2, t_out2, temp=distill_temp
+                                out_t2, t_out2, temp=distill_temp, sample_w=batch.weight
                             )
                         )
                     loss = (1.0 - distill_alpha) * loss + distill_alpha * d_loss

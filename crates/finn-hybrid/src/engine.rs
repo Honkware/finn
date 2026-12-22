@@ -1420,10 +1420,13 @@ impl HybridEngine {
                 return (fb, vec![fb]);
             }
 
-            // Winning proved mates always take absolute precedence (shortest mate wins).
+            let max_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
+            // Winning proved mates take precedence when from tid 0 or near the deepest completed depth.
             if let Some(&(_, best_win)) = valid
                 .iter()
-                .filter(|(_, t)| t.is_mate && t.score_cp > 0)
+                .filter(|(tid, t)| {
+                    t.is_mate && t.score_cp > 0 && (*tid == 0 || t.depth >= max_d.saturating_sub(2))
+                })
                 .min_by(|(ia, a), (ib, b)| {
                     a.mate_plies
                         .abs()
@@ -1701,7 +1704,7 @@ impl HybridEngine {
                                     e.tier,
                                     &top_priors,
                                 );
-                                if i == 0 {
+                                if i == 0 || i <= 8 {
                                     cache.store(pos.hash, e, top_priors);
                                 }
                             }
@@ -1718,11 +1721,11 @@ impl HybridEngine {
                             MAX_BATCH,
                         );
                         if batch.is_empty() {
-                            thread::sleep(Duration::from_micros(200));
+                            thread::sleep(Duration::from_micros(50));
                             continue;
                         }
                         if batch.len() < 16 && !stop_flag.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_micros(250));
+                            thread::sleep(Duration::from_micros(50));
                             let rem = MAX_BATCH - batch.len();
                             if rem > 0 {
                                 oracle.drain_batch_sharded(
@@ -1931,8 +1934,10 @@ impl HybridEngine {
                         if iter_soft_stop
                             || ext_stop.load(Ordering::Relaxed)
                             || limits.max_nodes.is_some_and(|n| cur_total >= n)
-                            || (probe.is_mate
-                                && probe.depth >= 2
+                            || (tid == 0
+                                && probe.is_mate
+                                && probe.score_cp > 0
+                                && probe.depth >= 4
                                 && (probe.mate_plies.unsigned_abs() as u8) <= probe.depth)
                         {
                             worker_stop.store(true, Ordering::Release);

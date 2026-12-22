@@ -31,7 +31,7 @@ use finn_ab::{
     TranspositionTable, extract_v5_features, extract_v6_features, load_nnue_file, wdl_q_to_cp,
 };
 use finn_core::{
-    Color, Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome,
+    Color, Move, MoveList, POLICY_SIZE, Piece, Position, SyzygyTablebase, TbOutcome,
     encode_position_planes, move_to_policy_idx,
 };
 use finn_gpu::{EvalBackend, EvalOut, PLANE_STRIDE, load_finn_weights};
@@ -41,6 +41,14 @@ const FLAG_SURPRISE: u8 = 1;
 const FLAG_DISAGREE: u8 = 2;
 const FLAG_REANALYZE: u8 = 4;
 const FLAG_DEEP: u8 = 8;
+const FLAG_NO_OUTCOME: u8 = 16;
+const FLAG_STM_MIRRORED: u8 = 32;
+
+#[inline]
+fn stm_king_mirrored(pos: &Position) -> bool {
+    let kbb = pos.color_bb[pos.side.index()] & pos.piece_bb[Piece::King.index()];
+    kbb != 0 && ((kbb.trailing_zeros() as u8) & 7) >= 4
+}
 
 const NPY_MAX_FEATS: usize = 64;
 const V5_PAD_IDX: i16 = 12_288; // NUM_FEATURES_V5 (12 * 768 + 3072)
@@ -109,6 +117,7 @@ struct Config {
     save_fast: bool,
     policy_prob_pct: u32,
     pin_threads: bool,
+    cpu_offset: usize,
     small_thresh: i32,
     random_plies: usize,
     dfrc_pct: u32,
@@ -155,7 +164,8 @@ impl Default for Config {
             save_fast: true,
             policy_prob_pct: 100,
             pin_threads: true,
-            small_thresh: 310,
+            cpu_offset: 0,
+            small_thresh: 960,
             random_plies: 8,
             dfrc_pct: 40,
             max_open_cp: 240,
@@ -165,7 +175,7 @@ impl Default for Config {
             root_temp_cp: 45.0,
             td_lambda: 0.0,
             td_blunder_cp: 150,
-            td_scale_cp: 320.0,
+            td_scale_cp: 175.0,
             oracle_blend: 0.0,
             oracle_max_sigma: 0.22,
             oracle_distill_only: false,
@@ -270,6 +280,7 @@ struct NpyShardWriter {
 }
 
 impl NpyShardWriter {
+    #[cfg(test)]
     fn new(dir: PathBuf, shard_size: usize, seed: u64) -> Result<Self, String> {
         Self::with_prefix(dir, "", shard_size, seed)
     }
@@ -574,6 +585,7 @@ fn compute_wdl_pure_cp(score_cp: i16, scale_cp: f32) -> [f32; 3] {
     [win_p / sum, draw_p / sum, loss_p / sum]
 }
 
+#[cfg(test)]
 fn pack_top_policy_indices(
     pos: &Position,
     raw: &[(Move, u64)],
@@ -615,6 +627,7 @@ struct PolicyNpyShardWriter {
 }
 
 impl PolicyNpyShardWriter {
+    #[cfg(test)]
     fn new(dir: PathBuf, shard_size: usize, seed: u64) -> Result<Self, String> {
         Self::with_prefix(dir, "", shard_size, seed)
     }
@@ -951,7 +964,11 @@ fn parse_args() -> Result<Config, String> {
                 i += 2;
             }
             "--threads" => {
-                cfg.threads = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(1, 128);
+                cfg.threads = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.clamp(1, 512);
+                i += 2;
+            }
+            "--cpu-offset" => {
+                cfg.cpu_offset = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.min(1024);
                 i += 2;
             }
             "--positions" => {
@@ -1184,7 +1201,14 @@ fn apply_td_lambda_backup(
                     lam_base
                 }
             }
-            None => lam_base,
+            None => {
+                let res_cp = f32::from(white_result) * 800.0;
+                if raw_white_cp.abs() < 400 && (raw_white_cp as f32 - res_cp).abs() > 400.0 {
+                    lam_base * 0.5
+                } else {
+                    lam_base
+                }
+            }
         };
         let v_td = (1.0 - lam_eff) * v_search + lam_eff * v_next;
         let td_white_cp = wdl_to_cp(v_td, td_scale_cp);
@@ -1740,7 +1764,7 @@ fn run_reanalyze_mode(
 
         handles.push(thread::spawn(move || {
             if cfg.pin_threads && cfg.threads >= 4 {
-                pin_thread_to_cpu(tid);
+                pin_thread_to_cpu(cfg.cpu_offset + tid);
             }
             let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
             let mut searcher =
@@ -1827,7 +1851,10 @@ fn run_reanalyze_mode(
                         continue;
                     }
                     let is_surp = (probe.score_cp - res.root_static_cp).abs() >= cfg.surprise_cp;
-                    let flags = FLAG_REANALYZE | FLAG_DEEP | if is_surp { FLAG_SURPRISE } else { 0 };
+                    let flags = FLAG_REANALYZE
+                        | FLAG_DEEP
+                        | if is_surp { FLAG_SURPRISE } else { 0 }
+                        | if stm_king_mirrored(&pos) { FLAG_STM_MIRRORED } else { 0 };
                     let weight_q = if is_surp { 1_500 } else { 1_000 };
                     let oracle_hit = if cfg.oracle_blend > 0.0
                         && let Some(ref o) = oracle
@@ -2041,7 +2068,9 @@ fn parse_ingest_tsv_line(
             cp: cp_i16,
             res: stm_res_opt.unwrap_or(0).clamp(-1, 1),
             weight_q: 1_000,
-            flags: FLAG_DEEP,
+            flags: FLAG_DEEP
+                | if stm_res_opt.is_none() { FLAG_NO_OUTCOME } else { 0 }
+                | if stm_king_mirrored(&pos) { FLAG_STM_MIRRORED } else { 0 },
             bucket: output_bucket_u8(pos.occupancy().count_ones()),
         })
     } else {
@@ -2102,17 +2131,21 @@ fn run_ingest_tsv_mode(
         let sp = Arc::clone(&saved_pol);
         let td_scale = cfg.td_scale_cp;
         let use_v6 = cfg.use_v6;
+        let pol_prob = cfg.policy_prob_pct;
         let h = thread::spawn(move || -> Result<(), String> {
             let mut tmp_w = Vec::with_capacity(64);
             let mut tmp_b = Vec::with_capacity(64);
             let mut npy_buf = Vec::with_capacity(WORKER_FLUSH_RECORDS);
             let mut pol_buf = Vec::with_capacity(WORKER_POL_FLUSH);
+            let mut row_idx = 0usize;
             while let Ok(chunk) = rx.recv() {
                 for line in &chunk {
+                    let want_pol_row = emit_pol_npy && (pol_prob >= 100 || (row_idx % 100) < pol_prob as usize);
+                    row_idx = row_idx.wrapping_add(1);
                     let (nr, pr) = parse_ingest_tsv_line(
                         line,
                         emit_npy,
-                        emit_pol_npy,
+                        want_pol_row,
                         use_v6,
                         td_scale,
                         &mut tmp_w,
@@ -2336,7 +2369,7 @@ fn main() -> Result<(), String> {
 
         handles.push(thread::spawn(move || {
             if cfg.pin_threads && cfg.threads >= 4 {
-                pin_thread_to_cpu(tid);
+                pin_thread_to_cpu(cfg.cpu_offset + tid);
             }
             let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
             let mut searcher =
@@ -2403,6 +2436,7 @@ fn main() -> Result<(), String> {
                 let mut draw_streak = 0u8;
                 let mut white_result: i8 = 0;
                 let mut game_end_ply: usize = 0;
+                let mut game_finished = false;
 
                 for ply in 0..320usize {
                     game_end_ply = ply + 1;
@@ -2411,11 +2445,13 @@ fn main() -> Result<(), String> {
                     }
                     if pos.is_fifty_move_draw() || pos.is_insufficient_material() {
                         white_result = 0;
+                        game_finished = true;
                         break;
                     }
                     let reps = hashes.iter().filter(|&&h| h == pos.hash).count();
                     if reps >= 3 {
                         white_result = 0;
+                        game_finished = true;
                         break;
                     }
                     if tb.max_pieces() > 0
@@ -2430,6 +2466,7 @@ fn main() -> Result<(), String> {
                             }
                             TbOutcome::Draw => 0,
                         };
+                        game_finished = true;
                         break;
                     }
 
@@ -2470,6 +2507,7 @@ fn main() -> Result<(), String> {
                         } else {
                             white_result = 0;
                         }
+                        game_finished = true;
                         break;
                     }
 
@@ -2506,35 +2544,37 @@ fn main() -> Result<(), String> {
                         + sigma_bonus)
                         .min(2_200);
 
-                    let top_raw = if sample_eligible && want_pol && (should_save || emit_pol_npy) {
+                    let top_raw = if emit_policy && sample_eligible && want_pol && should_save {
                         searcher.top_root_moves(&pos, mv, POL_TOP_K)
                     } else {
                         Vec::new()
                     };
 
-                    if emit_pol_npy
-                        && sample_eligible
-                        && want_pol
-                        && let Some((policy_idx, policy_prob)) =
-                            pack_top_policy_indices(&pos, &top_raw)
-                    {
-                        let pol_cp = blend_oracle_score_cp(
-                            probe.score_cp,
-                            static_cp,
-                            is_quiet,
-                            oracle_v_cp.map(|v| (oracle_sigma, v)),
-                            cfg.oracle_blend,
-                            cfg.oracle_max_sigma,
-                            cfg.td_scale_cp,
-                        );
-                        pol_samples.push(PendingPolicySample {
-                            pos,
-                            ply: ply as u16,
-                            score_cp: pol_cp.clamp(-30_000, 30_000) as i16,
-                            weight_q,
-                            policy_idx,
-                            policy_prob,
-                        });
+                    if emit_pol_npy && sample_eligible && want_pol {
+                        let pidx = move_to_policy_idx(mv, pos.side) as usize;
+                        if pidx < POLICY_SIZE {
+                            let pol_cp = blend_oracle_score_cp(
+                                probe.score_cp,
+                                static_cp,
+                                is_quiet,
+                                oracle_v_cp.map(|v| (oracle_sigma, v)),
+                                cfg.oracle_blend,
+                                cfg.oracle_max_sigma,
+                                cfg.td_scale_cp,
+                            );
+                            let mut policy_idx = [0i16; POL_TOP_K];
+                            let mut policy_prob = [0.0f32; POL_TOP_K];
+                            policy_idx[0] = pidx as i16;
+                            policy_prob[0] = 1.0;
+                            pol_samples.push(PendingPolicySample {
+                                pos,
+                                ply: ply as u16,
+                                score_cp: pol_cp.clamp(-30_000, 30_000) as i16,
+                                weight_q,
+                                policy_idx,
+                                policy_prob,
+                            });
+                        }
                     }
 
                     if should_save {
@@ -2589,7 +2629,7 @@ fn main() -> Result<(), String> {
                             arena.extend_from_slice(&tb_f[..b_len as usize]);
                             out_s.push(PendingSample {
                                 stm: p.side.index() as u8,
-                                flags: fl,
+                                flags: fl | if stm_king_mirrored(p) { FLAG_STM_MIRRORED } else { 0 },
                                 bucket: output_bucket_u8(p.occupancy().count_ones()),
                                 was_deep: deep,
                                 score_cp: score_cp.clamp(-30_000, 30_000) as i16,
@@ -2669,6 +2709,7 @@ fn main() -> Result<(), String> {
                         let decisive = white_cp.abs() >= 1_400 || probe.score_cp.abs() >= MATE_THRESHOLD;
                         if win_streak >= 4 || (decisive && win_streak >= 2) {
                             white_result = win_sign;
+                            game_finished = true;
                             break;
                         }
                     } else if (piece_count <= 24 || ply >= 60) && white_cp.abs() <= 15 {
@@ -2676,6 +2717,7 @@ fn main() -> Result<(), String> {
                         win_streak = 0;
                         if draw_streak >= 6 {
                             white_result = 0;
+                            game_finished = true;
                             break;
                         }
                     } else {
@@ -2705,6 +2747,12 @@ fn main() -> Result<(), String> {
                     if let Some(ref o) = oracle {
                         o.try_enqueue(tid, &pos);
                     }
+                }
+
+                if !game_finished {
+                    samples.clear();
+                    pol_samples.clear();
+                    continue;
                 }
 
                 if !pol_samples.is_empty() {
@@ -3597,5 +3645,47 @@ mod tests {
         assert_eq!(pw.finish().unwrap(), 1);
         assert!(tmp.join("li07_pol_shard_00000_planes_bits.npy").is_file());
         fs::remove_dir_all(&tmp).expect("cleanup prefix test dir");
+    }
+
+    #[test]
+    fn ingest_tsv_sets_flag_no_outcome() {
+        let quiet_white = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let mut tw = Vec::new();
+        let mut tb = Vec::new();
+        let (no_out, _) = parse_ingest_tsv_line(
+            &format!("{quiet_white}\t28\te2e4\t42.0"),
+            true,
+            false,
+            true,
+            175.0,
+            &mut tw,
+            &mut tb,
+        );
+        assert_ne!(no_out.expect("no-outcome row").flags & FLAG_NO_OUTCOME, 0);
+        let (with_out, _) = parse_ingest_tsv_line(
+            &format!("{quiet_white}\t28\te2e4\t42.0\t1"),
+            true,
+            false,
+            true,
+            175.0,
+            &mut tw,
+            &mut tb,
+        );
+        let with_out = with_out.expect("outcome row");
+        assert_eq!(with_out.flags & FLAG_NO_OUTCOME, 0);
+        // White king on e1 (file 4 >= 4) must set FLAG_STM_MIRRORED.
+        assert_ne!(with_out.flags & FLAG_STM_MIRRORED, 0);
+        let queenside_white = "2kr3r/pppp1ppp/8/8/8/8/PPPP1PPP/2KR3R w - - 0 1";
+        let (qs_row, _) = parse_ingest_tsv_line(
+            &format!("{queenside_white}\t0\td1d2\t40.0\t0"),
+            true,
+            false,
+            true,
+            175.0,
+            &mut tw,
+            &mut tb,
+        );
+        // White king on c1 (file 2 < 4) must clear FLAG_STM_MIRRORED.
+        assert_eq!(qs_row.expect("qs row").flags & FLAG_STM_MIRRORED, 0);
     }
 }

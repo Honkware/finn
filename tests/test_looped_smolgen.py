@@ -304,3 +304,181 @@ def test_tier1_heads_receive_direct_gradients_under_dual_tier_loss() -> None:
     assert t1.mlh.grad is not None and float(t1.mlh.grad.abs().max()) > 0.0
 
 
+def test_policy_head_index_select_matches_2d_indexing_bit_exact() -> None:
+    from train.models.looped_smolgen import BASE_POLICY_MOVES, PolicyHead
+
+    torch.manual_seed(17)
+    cfg = LoopedSmolgenConfig.micro()
+    head = PolicyHead(cfg, qat_enabled=False).eval()
+    tokens = torch.randn(4, 64, cfg.d_model)
+    with torch.no_grad():
+        got = head(tokens)
+        from_feat = head.from_proj(tokens)
+        to_feat = head.to_proj(tokens)
+        pair_logits = torch.matmul(from_feat, to_feat.transpose(-1, -2)) * head.scale
+        base_ref = pair_logits[:, head.from_idx, head.to_idx]
+        promo_rank = head.underpromo_proj(to_feat[:, 56:64, :])
+        promo_ref = promo_rank[:, head.underpromo_to_file, head.underpromo_kind]
+        ref = torch.cat([base_ref[:, :BASE_POLICY_MOVES], base_ref[:, BASE_POLICY_MOVES:] + promo_ref], dim=-1)
+    assert float((got - ref).abs().max().item()) == 0.0
+
+
+def test_discover_shards_combines_npz_and_bitpacked_npy(tmp_path: Path) -> None:
+    from train.train_transformer import _discover_shards
+
+    a = tmp_path / "a_shard.npz"
+    b = tmp_path / "b_shard_planes_bits.npy"
+    c = tmp_path / "c_other.npy"
+    a.write_bytes(b"")
+    b.write_bytes(b"")
+    c.write_bytes(b"")
+    found = _discover_shards(tmp_path)
+    assert found == [a, b]
+
+
+def test_compute_distill_loss_topk_mask_and_sample_weight() -> None:
+    from train.models.looped_smolgen import ModelOutput
+    from train.train_transformer import compute_distill_loss_tensor
+
+    bsz = 2
+    t_pol = torch.full((bsz, POLICY_SIZE), -10.0)
+    t_pol[0, :4] = torch.tensor([5.0, 4.0, 3.0, 2.0])
+    t_pol[1, :4] = torch.tensor([5.0, 4.0, 3.0, 2.0])
+    s_pol = torch.zeros((bsz, POLICY_SIZE), requires_grad=True)
+    teacher = ModelOutput(
+        wdl_logits=torch.tensor([[2.0, 0.0, -1.0], [2.0, 0.0, -1.0]]),
+        uncertainty_logvar=torch.zeros(bsz),
+        mlh=torch.full((bsz,), 30.0),
+        policy_logits=t_pol,
+    )
+    student = ModelOutput(
+        wdl_logits=torch.zeros((bsz, 3), requires_grad=True),
+        uncertainty_logvar=torch.zeros(bsz, requires_grad=True),
+        mlh=torch.full((bsz,), 25.0, requires_grad=True),
+        policy_logits=s_pol,
+    )
+    # Heavily favor sample 0 over sample 1.
+    w = torch.tensor([10.0, 0.1])
+    loss = compute_distill_loss_tensor(student, teacher, temp=1.5, sample_w=w, policy_top_k=64)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert s_pol.grad is not None
+    assert float(s_pol.grad[0].abs().sum().item()) > 10.0 * float(s_pol.grad[1].abs().sum().item())
+
+
+def test_het_nll_detaches_q_pred_from_wdl_gradients() -> None:
+    from train.models.looped_smolgen import ModelOutput
+    from train.train_transformer import LossConfig, TrainingBatch, compute_multitask_loss
+
+    bsz = 4
+    batch = TrainingBatch(
+        planes=torch.zeros(bsz, 112, 64),
+        wdl=torch.tensor([[0.9, 0.05, 0.05]] * bsz),
+        policy=torch.zeros(bsz, dtype=torch.long),
+        mlh=torch.full((bsz,), 25.0),
+        weight=torch.ones(bsz),
+    )
+    grads = []
+    for uw in (0.0, 5.0):
+        t1 = ModelOutput(
+            wdl_logits=torch.tensor([[0.2, 0.1, -0.3]] * bsz, requires_grad=True),
+            uncertainty_logvar=torch.full((bsz,), -2.0, requires_grad=True),
+            policy_logits=torch.zeros(bsz, POLICY_SIZE, requires_grad=True),
+            mlh=torch.full((bsz,), 20.0, requires_grad=True),
+        )
+        t2 = ModelOutput(
+            wdl_logits=torch.tensor([[0.2, 0.1, -0.3]] * bsz, requires_grad=True),
+            uncertainty_logvar=torch.full((bsz,), -2.0, requires_grad=True),
+            policy_logits=torch.zeros(bsz, POLICY_SIZE, requires_grad=True),
+            mlh=torch.full((bsz,), 20.0, requires_grad=True),
+        )
+        loss, _ = compute_multitask_loss(
+            t1,
+            t2,
+            batch,
+            cfg=LossConfig(uncertainty_weight=uw, tier1_uncertainty_weight=uw),
+            use_tier2=True,
+        )
+        loss.backward()
+        assert t2.wdl_logits.grad is not None and t1.wdl_logits.grad is not None
+        grads.append((t1.wdl_logits.grad.clone(), t2.wdl_logits.grad.clone()))
+    assert torch.allclose(grads[0][0], grads[1][0], atol=1e-7)
+    assert torch.allclose(grads[0][1], grads[1][1], atol=1e-7)
+
+
+def test_rescore_stm_idx_decoder_and_gated_blend_parity() -> None:
+    from scripts.rescore_shards_emmy import (
+        FLAG_STM_MIRRORED,
+        V6_PS_LIMIT,
+        compute_gated_rescore_cp,
+        decode_stm_idx_to_planes,
+    )
+    from train.train_nnue import extract_fen_features_v6
+
+    piece_map = {"P": (0, 0), "N": (0, 1), "B": (0, 2), "R": (0, 3), "Q": (0, 4), "K": (0, 5),
+                 "p": (1, 0), "n": (1, 1), "b": (1, 2), "r": (1, 3), "q": (1, 4), "k": (1, 5)}
+
+    def _ref_planes_from_fen(fen: str) -> tuple[torch.Tensor, bool]:
+        board_part, stm_part = fen.split()[:2]
+        stm_c = 0 if stm_part == "w" else 1
+        ref = torch.zeros((112, 64), dtype=torch.float32)
+        stm_king_sq = -1
+        for r_idx, rank_str in enumerate(board_part.split("/")):
+            rank = 7 - r_idx
+            file_i = 0
+            for ch in rank_str:
+                if ch.isdigit():
+                    file_i += int(ch)
+                    continue
+                color, piece = piece_map[ch]
+                sq = rank * 8 + file_i
+                rel_c = 0 if color == stm_c else 1
+                osq = sq if stm_c == 0 else (sq ^ 56)
+                ref[rel_c * 6 + piece, osq] = 1.0
+                if color == stm_c and piece == 5:
+                    stm_king_sq = sq
+                file_i += 1
+        assert stm_king_sq >= 0
+        ref[111, :] = 1.0
+        return ref, (stm_king_sq & 7) >= 4
+
+    fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",  # W king e1 (mirrored)
+        "2kr3r/pppp1ppp/2n2n2/4p3/4P3/2N2N2/PPPP1PPP/2KR3R w - - 0 8",  # W king c1 (unmirrored)
+        "r4rk1/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 b - - 2 9",  # B king g8 (mirrored)
+        "2kr4/pppq1ppp/2n1bn2/4p3/4P3/2N1BN2/PPPQ1PPP/3R2K1 b - - 0 10",  # B king c8 (unmirrored)
+    ]
+    rows_idx = []
+    rows_flg = []
+    refs = []
+    for fen in fens:
+        wf, bf, stm = extract_fen_features_v6(fen)
+        feats = wf if stm == 0 else bf
+        padded = feats + [V6_PS_LIMIT] * max(0, 64 - len(feats))
+        rows_idx.append(padded[:64])
+        ref, is_mirrored = _ref_planes_from_fen(fen)
+        rows_flg.append(FLAG_STM_MIRRORED if is_mirrored else 0)
+        refs.append(ref)
+
+    got = decode_stm_idx_to_planes(
+        torch.tensor(rows_idx, dtype=torch.int16),
+        flags=torch.tensor(rows_flg, dtype=torch.uint8),
+        dtype=torch.float32,
+    )
+    assert torch.equal(got, torch.stack(refs, dim=0))
+
+    # Gating: row 0 quiet/low-sigma blends; row 1 high-sigma, row 2 large diff, row 3 mate CP stay untouched.
+    search_cp = torch.tensor([50, 50, 50, 2400], dtype=torch.int16)
+    wdl_logits = torch.tensor([
+        [1.0, 0.5, 0.0],
+        [1.0, 0.5, 0.0],
+        [5.0, 0.0, -5.0],
+        [2.0, 0.0, -2.0],
+    ], dtype=torch.float32)
+    unc_lv = torch.tensor([-4.0, 0.0, -4.0, -4.0], dtype=torch.float32)  # sigma=0.135 vs 1.0
+    mixed, gate = compute_gated_rescore_cp(
+        search_cp, wdl_logits, unc_lv, blend=0.20, max_sigma=0.22, quiet_diff_cp=250.0, scale_cp=175.0
+    )
+    assert gate.tolist() == [True, False, False, False]
+    assert int(mixed[0].item()) != 50
+    assert mixed[1:].tolist() == [50, 50, 2400]
