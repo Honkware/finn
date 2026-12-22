@@ -143,9 +143,15 @@ def _compile_backend(
     device: torch.device,
     tune_iters: int,
     max_kl: float,
+    emmy_timeout_s: int = 120,
 ) -> tuple[object, str, float]:
     if device.type != "cuda" or backend_pref == "eager":
         return wrap_fp16, "eager", 0.0
+
+    import signal
+
+    def _on_alarm(_signum, _frame):
+        raise TimeoutError(f"backend compile exceeded {emmy_timeout_s}s")
 
     net_fp64 = LoopedSmolgenNet(cfg, qat_enabled=False)
     net_fp64.load_state_dict({k: v.detach().cpu().double() for k, v in wrap_fp16.net.state_dict().items()}, strict=True)
@@ -160,21 +166,32 @@ def _compile_backend(
     if backend_pref == "emmy":
         candidates.extend(["inductor", "eager"])
 
+    use_alarm = emmy_timeout_s > 0 and hasattr(signal, "SIGALRM")
     for cand in candidates:
         if cand == "eager":
             return wrap_fp16, "eager", 0.0
+        prev_handler = None
+        armed = False
         try:
             if cand == "emmy":
                 import emmy  # noqa: F401
                 os.environ.setdefault("EMMY_FAST_MATH", "1")
                 if tune_iters > 0:
                     os.environ["EMMY_TUNE_ITERS"] = str(tune_iters)
+                if use_alarm:
+                    prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+                    signal.alarm(emmy_timeout_s)
+                    armed = True
                 fn = torch.compile(wrap_fp16, backend="emmy", dynamic=False)
             else:
                 fn = torch.compile(wrap_fp16, backend="inductor", mode="max-autotune", dynamic=False)
             with torch.no_grad():
                 fn(probe)
             torch.cuda.synchronize()
+            if armed:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev_handler)
+                armed = False
             n_check = min(batch_size, 32)
             kl, lv_err = _fp64_wdl_kl(
                 lambda x: wrap_fp64(x[:n_check]),
@@ -183,11 +200,21 @@ def _compile_backend(
             )
             if not np.isfinite(kl) or kl > max_kl:
                 print(f"[rescore] backend={cand} rejected: kl={kl:.2e} > {max_kl:.2e} (lv_err={lv_err:.2e})", flush=True)
+                torch._dynamo.reset()
                 continue
             print(f"[rescore] backend={cand} active (kl={kl:.2e}, lv_err={lv_err:.2e})", flush=True)
             return fn, cand, kl
         except Exception as exc:
+            if armed:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev_handler)
+                armed = False
             print(f"[rescore] backend={cand} failed ({exc}); trying fallback", flush=True)
+            torch._dynamo.reset()
+        finally:
+            if armed:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev_handler)
     return wrap_fp16, "eager", 0.0
 
 
@@ -261,6 +288,7 @@ def main() -> int:
     parser.add_argument("--quiet-diff-cp", type=float, default=250.0)
     parser.add_argument("--scale-cp", type=float, default=175.0)
     parser.add_argument("--max-kl", type=float, default=1e-3)
+    parser.add_argument("--emmy-timeout-s", type=int, default=120)
     parser.add_argument("--max-shards", type=int, default=0)
     parser.add_argument("--check-mirror-bias", action="store_true")
     parser.add_argument("--report-json", type=Path, default=None)
@@ -283,7 +311,7 @@ def main() -> int:
     wrap = _Tier2ValueWrapper(model).eval()
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     fn, active_backend, kl_val = _compile_backend(
-        wrap, cfg, args.backend, args.batch_size, device, args.tune, args.max_kl
+        wrap, cfg, args.backend, args.batch_size, device, args.tune, args.max_kl, args.emmy_timeout_s
     )
 
     mirror_stats: dict[str, float] = {}
