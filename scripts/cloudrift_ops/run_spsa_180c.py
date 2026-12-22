@@ -68,7 +68,7 @@ def main() -> int:
         ("fp_base", 115.0, 40.0, 260.0, 18.0, 24.0),
         ("fp_d", 85.0, 35.0, 160.0, 12.0, 18.0),
         ("hist_prune_m", 2800.0, 800.0, 5000.0, 350.0, 480.0),
-        ("see_quiet_m", 65.0, 25.0, 140.0, 10.0, 14.0),
+        ("see_quiet_m", 25.0, 8.0, 50.0, 4.0, 6.0),
         ("see_cap_m", 95.0, 35.0, 170.0, 12.0, 18.0),
     ]
     if args.small_nnue is not None and args.small_nnue.is_file():

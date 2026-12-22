@@ -137,7 +137,7 @@ impl SearchParams {
             fp_base: 115,
             fp_d: 85,
             hist_prune_m: 2_800,
-            see_quiet_m: 65,
+            see_quiet_m: 25,
             see_cap_m: 95,
             small_thresh: 960,
         };
@@ -161,7 +161,7 @@ impl SearchParams {
                         "fp_base" => p.fp_base = val.clamp(40, 260),
                         "fp_d" => p.fp_d = val.clamp(35, 160),
                         "hist_prune_m" => p.hist_prune_m = val.clamp(800, 5_000),
-                        "see_quiet_m" => p.see_quiet_m = val.clamp(25, 140),
+                        "see_quiet_m" => p.see_quiet_m = val.clamp(5, 60),
                         "see_cap_m" => p.see_cap_m = val.clamp(35, 170),
                         "small_thresh" => p.small_thresh = val.clamp(0, 2_000),
                         _ => {}
@@ -1283,7 +1283,7 @@ impl TacticalSearcher {
                 (avg_score + iter_score) / 2
             };
             let opt_a = avg_score.clamp(-1000, 1000);
-            let opt = (60 * opt_a) / (opt_a.abs() + 100);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
             let rs = board.side.index();
             self.optimism[rs] = opt;
             self.optimism[1 - rs] = -opt;
@@ -1480,7 +1480,7 @@ impl TacticalSearcher {
                 (avg_score + iter_score) / 2
             };
             let opt_a = avg_score.clamp(-1000, 1000);
-            let opt = (60 * opt_a) / (opt_a.abs() + 100);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
             let rs = board.side.index();
             self.optimism[rs] = opt;
             self.optimism[1 - rs] = -opt;
@@ -1903,11 +1903,26 @@ impl TacticalSearcher {
         let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
+            let prev_pc_here = self.move_piece12[ply];
+            let cont_c = if prev_pc_here < 12 {
+                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
+            } else {
+                0
+            };
+            let cont_c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                (self.cont_corr2[self.move_piece12[ply - 1] as usize]
+                    [self.move_to[ply - 1] as usize] as i32)
+                    / 448
+            } else {
+                0
+            };
             let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
                 + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
                 + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
                 + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384;
+                + (self.minor_corr[side_i][minor_idx] as i32) / 384
+                + cont_c
+                + cont_c2;
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
@@ -1984,20 +1999,25 @@ impl TacticalSearcher {
                 .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
         }
 
-        // Hindsight extension/reduction restricted strictly to deeply reduced quiet parents.
+        // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
         if !is_pv
             && !in_check
             && excluded == Move::NONE
             && ply >= 1
-            && self.last_reduction[ply] >= 3
-            && self.move_quiet_meta[ply].0 < 64
             && self.static_evals[ply - 1] != EVAL_NONE
             && static_eval_here != EVAL_NONE
         {
             let eval_sum = static_eval_here + self.static_evals[ply - 1];
-            if depth >= 2 && depth < (MAX_PLY - 4) as u8 && eval_sum < 0 {
+            if depth >= 2
+                && depth < (MAX_PLY - 4) as u8
+                && self.last_reduction[ply] >= 3
+                && eval_sum < 0
+            {
                 depth = depth.saturating_add(1);
-            } else if depth >= 3 && eval_sum > 170 {
+            } else if depth >= 3
+                && ((self.last_reduction[ply] >= 2 && eval_sum > 170)
+                    || (self.last_reduction[ply] <= 1 && eval_sum > 260))
+            {
                 depth = depth.saturating_sub(1);
             }
         }
@@ -2045,7 +2065,7 @@ impl TacticalSearcher {
                 + (corr_abs / 4).min(80))
             .max(40);
             if corrected_eval - rfp_margin >= beta {
-                return (corrected_eval - rfp_margin + beta) / 2;
+                return (corrected_eval + beta) / 2;
             }
         }
 
@@ -2130,9 +2150,6 @@ impl TacticalSearcher {
                 if verified {
                     return if score >= MATE_THRESHOLD { beta } else { score };
                 }
-            } else if score >= beta - 57 && depth >= 2 {
-                // Near-miss null-move reduction.
-                depth = depth.saturating_sub(1);
             }
         }
 
@@ -2763,17 +2780,23 @@ impl TacticalSearcher {
                 let tt_pv_fail_low = tt_pv
                     && !is_pv
                     && tt_hit.is_some_and(|e| score_from_tt(e.score, ply) <= alpha);
-                let mut r_1024 = if !is_tactical {
+                let r_1024 = if !is_tactical {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
                         - if is_pv { 512 } else { 0 }
                         + if tt_pv_fail_low { 1024 } else { 0 }
+                        + if !is_pv {
+                            32 * self.laterality[ply] - 96
+                        } else {
+                            0
+                        }
                         + if cut_node { self.params.lmr_cut } else { 0 }
                         + if !improving && ply >= 2 {
                             self.params.lmr_noimp
                         } else {
                             0
                         }
+                        + if !is_pv && tt_move == Move::NONE { 768 } else { 0 }
                         - if opponent_worsening { 256 } else { 0 }
                         - if is_killer_or_cm { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
@@ -2784,6 +2807,7 @@ impl TacticalSearcher {
                             0
                         }
                         - if ply == 0 { 512 } else { 0 }
+                        + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
                         + smp_lmr_offset
@@ -2800,18 +2824,21 @@ impl TacticalSearcher {
                     let victim_adj = 152 - (SEE_VALUES[victim_p6] * 96 / 100);
                     ((base_r_1024 * 3) / 4)
                         + victim_adj
+                        + if !is_pv {
+                            32 * self.laterality[ply] - 96
+                        } else {
+                            0
+                        }
                         - if tt_pv { 768 } else { 0 }
                         + if cut_node { 1024 } else { 0 }
                         + if !improving && ply >= 2 { 512 } else { 0 }
+                        + if !is_pv && tt_move == Move::NONE { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
                         - if in_check { 512 } else { 0 }
                         - (cap_h * 1024 / self.params.lmr_hist_div).clamp(-1536, 1536)
                 } else {
                     0
                 };
-                if !cut_node && !is_pv && r_1024 > 0 {
-                    r_1024 += r_1024 / ((depth as i32) + 1);
-                }
                 let min_rem = if ply == 0 && new_depth >= 2 { 2 } else { 1 };
                 let max_r = (new_depth as i32).saturating_sub(min_rem);
                 reduction = ((r_1024 + 512) >> 10).clamp(0, max_r) as u8;
@@ -2836,13 +2863,16 @@ impl TacticalSearcher {
                                 + (hist_score / 512).clamp(-128, 128)
                                 <= alpha
                         {
+                            if stage >= 3 {
+                                skip_quiets = true;
+                            }
                             continue;
                         }
                         if lmr_depth <= 8
                             && !see_ge(
                                 pos,
                                 mv,
-                                -self.params.see_quiet_m * (lmr_depth as i32),
+                                -self.params.see_quiet_m * (lmr_depth as i32) * (lmr_depth as i32),
                             )
                         {
                             continue;
@@ -3008,18 +3038,12 @@ impl TacticalSearcher {
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
-                        let prev_cutoff_cnt = self.cutoff_cnt[ply];
                         if ply > 0 {
                             self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         }
                         let hist_d = (depth as i32)
                             + i32::from(!in_check && static_eval_here <= orig_alpha);
-                        let raw_bonus = (240 * hist_d - 140).clamp(64, 2_048);
-                        let bonus = if prev_cutoff_cnt <= 3 {
-                            (raw_bonus * 5 / 4).min(2_560)
-                        } else {
-                            raw_bonus
-                        };
+                        let bonus = (240 * hist_d - 140).clamp(64, 2_048);
                         let malus = (260 * hist_d - 140).clamp(64, 2_304);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
@@ -3238,7 +3262,7 @@ impl TacticalSearcher {
             {
                 let base_static = static_eval_here - side_sign * self.oracle_bias_white[ply];
                 let residual = (best_score - base_static).clamp(-1_024, 1_024);
-                let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 2).clamp(-2_048, 2_048);
+                let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 4).clamp(-4_096, 4_096);
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
                 let np_bonus = (corr_bonus * 3) / 4;
@@ -3246,6 +3270,18 @@ impl TacticalSearcher {
                 update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], np_bonus);
                 update_corr_entry(&mut self.major_corr[side_i][major_idx], np_bonus);
                 update_corr_entry(&mut self.minor_corr[side_i][minor_idx], np_bonus);
+                if prev_pc12 < 12 {
+                    update_corr_entry(
+                        &mut self.cont_corr[prev_pc12 as usize][prev_to],
+                        corr_bonus / 2,
+                    );
+                }
+                if prev2_pc12 < 12 {
+                    update_corr_entry(
+                        &mut self.cont_corr2[prev2_pc12 as usize][prev2_to],
+                        (corr_bonus * 3) / 8,
+                    );
+                }
             }
 
             let eval_to_store = if in_check { EVAL_NONE } else { raw_static_eval };
@@ -3361,11 +3397,26 @@ impl TacticalSearcher {
             let mat_scaled = (raw_stand_pat * (224 + mat_u)) / 280
                 + (self.optimism[side_i] * (64 + mat_u)) / 256;
             let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
+            let cont_c = if self.move_piece12[ply] < 12 {
+                (self.cont_corr[self.move_piece12[ply] as usize][self.move_to[ply] as usize] as i32)
+                    / 384
+            } else {
+                0
+            };
+            let cont_c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                (self.cont_corr2[self.move_piece12[ply - 1] as usize]
+                    [self.move_to[ply - 1] as usize] as i32)
+                    / 448
+            } else {
+                0
+            };
             let full_corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
                 + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
                 + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
                 + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384;
+                + (self.minor_corr[side_i][minor_idx] as i32) / 384
+                + cont_c
+                + cont_c2;
             stand_pat = (scaled + full_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             if self.oracle_bias_white[ply] != 0 && stand_pat.abs() < 900 {
                 let side_sign = if pos.side == Color::White { 1 } else { -1 };
