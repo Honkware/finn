@@ -35,13 +35,14 @@ class LossConfig:
     wdl_weight: float = 1.5
     uncertainty_weight: float = 0.20
     policy_weight: float = 1.0
-    mlh_weight: float = 0.005
+    mlh_weight: float = 0.05
     tier1_wdl_weight: float = 0.75
     tier1_policy_weight: float = 0.75
     tier1_uncertainty_weight: float = 0.20
-    tier1_mlh_weight: float = 0.005
+    tier1_mlh_weight: float = 0.05
     consistency_weight: float = 0.35
-    huber_delta: float = 10.0
+    huber_delta: float = 0.25
+    mlh_norm_scale: float = 64.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -97,6 +98,8 @@ def compute_multitask_loss_tensors(
 
     target_wdl = batch.wdl.float()
     wdl_t2_per = -(target_wdl * F.log_softmax(out_t2.wdl_logits.float(), dim=-1)).sum(dim=-1)
+    target_ent_per = -(target_wdl * torch.log(target_wdl.clamp_min(1e-12))).sum(dim=-1)
+    wdl_kl_per = (wdl_t2_per - target_ent_per).clamp_min(0.0)
     if use_tier2:
         wdl_t1_per = -(target_wdl * F.log_softmax(out_t1.wdl_logits.float(), dim=-1)).sum(dim=-1)
     else:
@@ -126,11 +129,14 @@ def compute_multitask_loss_tensors(
     else:
         pol_w = norm_w
 
+    mlh_scale = max(1e-6, float(cfg.mlh_norm_scale))
+    mlh_target = batch.mlh.float() / mlh_scale
     mlh_per = F.huber_loss(
-        out_t2.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
+        out_t2.mlh.float(), mlh_target, delta=cfg.huber_delta, reduction="none"
     )
 
     wdl_loss = (wdl_t2_per * norm_w).mean()
+    wdl_kl_loss = (wdl_kl_per * norm_w).mean()
     wdl_t1_loss = (wdl_t1_per * norm_w).mean() if use_tier2 else wdl_loss
     het_loss = (het_nll_per * norm_w).mean()
     policy_loss = (policy_per * pol_w).mean()
@@ -147,7 +153,7 @@ def compute_multitask_loss_tensors(
             torch.exp(-logvar_t1) * (q_pred_t1.detach() - q_target).pow(2) + logvar_t1
         )
         mlh_t1_per = F.huber_loss(
-            out_t1.mlh.float(), batch.mlh.float(), delta=cfg.huber_delta, reduction="none"
+            out_t1.mlh.float(), mlh_target, delta=cfg.huber_delta, reduction="none"
         )
         policy_t1_loss = (policy_t1_per * pol_w).mean()
         het_t1_loss = (het_t1_per * norm_w).mean()
@@ -197,6 +203,7 @@ def compute_multitask_loss_tensors(
     metrics_t = {
         "total": total.detach(),
         "wdl": wdl_loss.detach(),
+        "wdl_kl": wdl_kl_loss.detach(),
         "uncertainty_nll": het_loss.detach(),
         "policy": policy_loss.detach(),
         "mlh": mlh_loss.detach(),
@@ -240,6 +247,8 @@ def compute_distill_loss_tensor(
     temp: float = 1.5,
     sample_w: torch.Tensor | None = None,
     policy_top_k: int = 64,
+    student_mlh_scale: float = 1.0,
+    teacher_mlh_scale: float = 1.0,
 ) -> torch.Tensor:
     """Compute temperature-scaled top-K soft policy KL, WDL KL, MLH, and uncertainty distillation."""
     t_scale = max(0.1, float(temp))
@@ -257,10 +266,15 @@ def compute_distill_loss_tensor(
     s_log_wdl = F.log_softmax(student.wdl_logits.float(), dim=-1)
     wdl_kl_per = F.kl_div(s_log_wdl, t_wdl, reduction="none").sum(dim=-1)
 
+    s_mlh_scale = max(1e-6, float(student_mlh_scale))
+    t_mlh_scale = max(1e-6, float(teacher_mlh_scale))
+    t_mlh = teacher.mlh.float().detach() * (t_mlh_scale / s_mlh_scale)
+    mlh_beta = 0.25 if s_mlh_scale > 1.0 + 1e-6 else 5.0
+    mlh_distill_w = 0.05 if s_mlh_scale > 1.0 + 1e-6 else 0.002
     mlh_per = F.smooth_l1_loss(
         student.mlh.float(),
-        teacher.mlh.float().detach(),
-        beta=5.0,
+        t_mlh,
+        beta=mlh_beta,
         reduction="none",
     )
     unc_per = F.mse_loss(
@@ -268,7 +282,7 @@ def compute_distill_loss_tensor(
         teacher.uncertainty_logvar.float().detach(),
         reduction="none",
     )
-    per_sample = pol_kl_per + 1.5 * wdl_kl_per + 0.002 * mlh_per + 0.25 * unc_per
+    per_sample = pol_kl_per + 1.5 * wdl_kl_per + mlh_distill_w * mlh_per + 0.25 * unc_per
     if sample_w is not None:
         w = sample_w.float().clamp_min(1e-6)
         w = w / w.mean().clamp_min(1e-6)
@@ -371,18 +385,89 @@ def _load_single_npz_shard(
     return plane_entry, wdl_arr, pol_entry, mlh_arr, w_arr
 
 
+def _open_mmap_npy_shard(
+    shard: Path,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+]:
+    prefix = str(shard)[: -len("_planes_bits.npy")]
+    bits_mm = np.load(shard, mmap_mode="r")
+    tail_mm = np.load(f"{prefix}_planes_tail.npy", mmap_mode="r")
+    wdl_mm = np.load(f"{prefix}_wdl.npy", mmap_mode="r")
+    pol_idx_mm = np.load(f"{prefix}_policy_idx.npy", mmap_mode="r")
+    pol_prob_mm = np.load(f"{prefix}_policy_prob.npy", mmap_mode="r")
+    mlh_mm = np.load(f"{prefix}_mlh.npy", mmap_mode="r")
+    w_path = Path(f"{prefix}_weight.npy")
+    w_mm = np.load(w_path, mmap_mode="r") if w_path.is_file() else None
+    return bits_mm, tail_mm, wdl_mm, pol_idx_mm, pol_prob_mm, mlh_mm, w_mm
+
+
 class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Loads one or more .npz or Rust .npy shards supporting bitpacked planes and sparse policies."""
+    """Loads one or more .npz or Rust .npy shards with zero-copy mmap streaming for .npy shards."""
 
     _BIT_SHIFTS_CPU = torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.uint8)
 
-    def __init__(self, path: Path | Sequence[Path]) -> None:
+    def __init__(self, path: Path | Sequence[Path], *, use_mmap: bool = True) -> None:
         if isinstance(path, Path):
             shard_paths = _discover_shards(path)
         else:
             shard_paths = list(path)
         if not shard_paths:
             raise FileNotFoundError(f"no .npz or *_planes_bits.npy shards found at {path}")
+
+        self._planes_dense: torch.Tensor | None = None
+        self._planes_bits: torch.Tensor | None = None
+        self._planes_tail: torch.Tensor | None = None
+        self._wdl: torch.Tensor | None = None
+        self._policy: torch.Tensor | None = None
+        self._policy_prob: torch.Tensor | None = None
+        self._mlh: torch.Tensor | None = None
+        self._weight: torch.Tensor | None = None
+        self._bit_shifts_cache: dict[str, torch.Tensor] = {}
+
+        self._is_mmap = False
+        self._mmap_shards: list[
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray | None,
+            ]
+        ] = []
+        self._shard_offsets = np.zeros(1, dtype=np.int64)
+        self._sparse_k = 0
+        self._bits_tail_shapes: tuple[tuple[int, ...], tuple[int, ...]] = ((108, 8), (4, 64))
+
+        if use_mmap and all(sp.name.endswith("_planes_bits.npy") for sp in shard_paths):
+            self._is_mmap = True
+            offsets = [0]
+            sparse_k = 0
+            for sp in shard_paths:
+                entry = _open_mmap_npy_shard(sp)
+                n_rows = int(entry[0].shape[0])
+                if n_rows <= 0:
+                    continue
+                self._mmap_shards.append(entry)
+                offsets.append(offsets[-1] + n_rows)
+                sparse_k = max(sparse_k, int(entry[3].shape[1]))
+            self._shard_offsets = np.asarray(offsets, dtype=np.int64)
+            self._n_samples = int(self._shard_offsets[-1])
+            self._sparse_k = max(1, sparse_k)
+            if self._mmap_shards:
+                self._bits_tail_shapes = (
+                    tuple(int(d) for d in self._mmap_shards[0][0].shape[1:]),
+                    tuple(int(d) for d in self._mmap_shards[0][1].shape[1:]),
+                )
+            return
 
         raw_planes: list[tuple[str, np.ndarray, np.ndarray | None]] = []
         wdl_list: list[np.ndarray] = []
@@ -405,11 +490,10 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
             weight_list.append(w_arr)
 
         kinds = {k for k, _, _ in pol_entries}
-        self.policy_prob: torch.Tensor | None = None
         if kinds == {"hard"}:
-            self.policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
+            self._policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
         elif kinds == {"dense"}:
-            self.policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
+            self._policy = torch.from_numpy(np.concatenate([a for _, a, _ in pol_entries], axis=0))
         else:
             # Unify any mixture of sparse, dense soft, and 1D hard shards into Top-K sparse soft
             # policy so soft MCTS/Lc0/self-play distributions are never collapsed to 1-hot argmax.
@@ -431,15 +515,10 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
                     p_prob[:, 0] = np.float16(1.0)
                 idx_list.append(p_idx)
                 prob_list.append(p_prob)
-            self.policy = torch.from_numpy(np.concatenate(idx_list, axis=0))
-            self.policy_prob = torch.from_numpy(np.concatenate(prob_list, axis=0))
+            self._policy = torch.from_numpy(np.concatenate(idx_list, axis=0))
+            self._policy_prob = torch.from_numpy(np.concatenate(prob_list, axis=0))
 
         plane_kinds = {k for k, _, _ in raw_planes}
-        self._planes_dense: torch.Tensor | None = None
-        self.planes_bits: torch.Tensor | None = None
-        self.planes_tail: torch.Tensor | None = None
-        self._bit_shifts_cache: dict[str, torch.Tensor] = {}
-
         if plane_kinds == {"dense"}:
             self._planes_dense = torch.from_numpy(
                 np.concatenate([a for _, a, _ in raw_planes], axis=0)
@@ -456,23 +535,257 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
                 else:
                     bits_list.append(np.packbits(arr[:, :108, :], axis=-1, bitorder="big"))
                     tail_list.append(np.ascontiguousarray(arr[:, 108:, :]))
-            self.planes_bits = torch.from_numpy(np.concatenate(bits_list, axis=0))
-            self.planes_tail = torch.from_numpy(np.concatenate(tail_list, axis=0))
-            self._n_samples = int(self.planes_bits.shape[0])
+            self._planes_bits = torch.from_numpy(np.concatenate(bits_list, axis=0))
+            self._planes_tail = torch.from_numpy(np.concatenate(tail_list, axis=0))
+            self._n_samples = int(self._planes_bits.shape[0])
 
-        self.wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
-        self.mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
-        self.weight = torch.from_numpy(np.concatenate(weight_list, axis=0))
+        self._wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
+        self._mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
+        self._weight = torch.from_numpy(np.concatenate(weight_list, axis=0))
+
+    def _materialize_mmap(self) -> None:
+        if not self._is_mmap or self._wdl is not None:
+            return
+        bits_list = [np.asarray(e[0], dtype=np.uint8) for e in self._mmap_shards]
+        tail_list = [np.asarray(e[1], dtype=np.uint8) for e in self._mmap_shards]
+        wdl_list = [np.asarray(e[2], dtype=np.float32) for e in self._mmap_shards]
+        pidx_list: list[np.ndarray] = []
+        pprob_list: list[np.ndarray] = []
+        for e in self._mmap_shards:
+            pi, pp = _pad_sparse_width(
+                np.asarray(e[3], dtype=np.int16),
+                np.asarray(e[4], dtype=np.float16),
+                self._sparse_k,
+            )
+            pidx_list.append(pi)
+            pprob_list.append(pp)
+        mlh_list = [np.asarray(e[5], dtype=np.float32) for e in self._mmap_shards]
+        w_list = [
+            np.asarray(e[6], dtype=np.float32)
+            if e[6] is not None
+            else np.ones(int(e[0].shape[0]), dtype=np.float32)
+            for e in self._mmap_shards
+        ]
+        self._planes_bits = torch.from_numpy(np.concatenate(bits_list, axis=0))
+        self._planes_tail = torch.from_numpy(np.concatenate(tail_list, axis=0))
+        self._wdl = torch.from_numpy(np.concatenate(wdl_list, axis=0))
+        self._policy = torch.from_numpy(np.concatenate(pidx_list, axis=0))
+        self._policy_prob = torch.from_numpy(np.concatenate(pprob_list, axis=0))
+        self._mlh = torch.from_numpy(np.concatenate(mlh_list, axis=0))
+        self._weight = torch.from_numpy(np.concatenate(w_list, axis=0))
+
+    @property
+    def planes_bits(self) -> torch.Tensor | None:
+        if self._is_mmap and self._planes_bits is None:
+            self._materialize_mmap()
+        return self._planes_bits
+
+    @property
+    def planes_tail(self) -> torch.Tensor | None:
+        if self._is_mmap and self._planes_tail is None:
+            self._materialize_mmap()
+        return self._planes_tail
+
+    @property
+    def wdl(self) -> torch.Tensor:
+        if self._is_mmap and self._wdl is None:
+            self._materialize_mmap()
+        assert self._wdl is not None
+        return self._wdl
+
+    @property
+    def policy(self) -> torch.Tensor:
+        if self._is_mmap and self._policy is None:
+            self._materialize_mmap()
+        assert self._policy is not None
+        return self._policy
+
+    @property
+    def policy_prob(self) -> torch.Tensor | None:
+        if self._is_mmap and self._policy_prob is None:
+            self._materialize_mmap()
+        return self._policy_prob
+
+    @property
+    def mlh(self) -> torch.Tensor:
+        if self._is_mmap and self._mlh is None:
+            self._materialize_mmap()
+        assert self._mlh is not None
+        return self._mlh
+
+    @property
+    def weight(self) -> torch.Tensor:
+        if self._is_mmap and self._weight is None:
+            self._materialize_mmap()
+        assert self._weight is not None
+        return self._weight
 
     @property
     def planes(self) -> torch.Tensor:
         if self._planes_dense is not None:
             return self._planes_dense
-        assert self.planes_bits is not None and self.planes_tail is not None
-        unpacked = ((self.planes_bits.unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(
+        pb = self.planes_bits
+        pt = self.planes_tail
+        assert pb is not None and pt is not None
+        unpacked = ((pb.unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(
             self._n_samples, 108, 64
         )
-        return torch.cat((unpacked, self.planes_tail), dim=1)
+        return torch.cat((unpacked, pt), dim=1)
+
+    def high_signal_mask(self, q_thresh: float) -> torch.Tensor:
+        if not self._is_mmap:
+            assert self._wdl is not None and self._weight is not None
+            q_abs = (self._wdl[:, 0] - self._wdl[:, 2]).abs()
+            return (q_abs <= q_thresh) | (self._weight > 1.0 + 1e-6)
+        out = np.empty(self._n_samples, dtype=np.bool_)
+        for i, entry in enumerate(self._mmap_shards):
+            s0 = int(self._shard_offsets[i])
+            s1 = int(self._shard_offsets[i + 1])
+            wdl_sh = np.asarray(entry[2], dtype=np.float32)
+            mask = np.abs(wdl_sh[:, 0] - wdl_sh[:, 2]) <= q_thresh
+            if entry[6] is not None:
+                mask |= np.asarray(entry[6], dtype=np.float32) > (1.0 + 1e-6)
+            out[s0:s1] = mask
+        return torch.from_numpy(out)
+
+    def boost_indices(self) -> torch.Tensor:
+        if not self._is_mmap:
+            assert self._weight is not None
+            return torch.nonzero(self._weight > 1.0 + 1e-6, as_tuple=False).squeeze(1)
+        parts: list[np.ndarray] = []
+        for i, entry in enumerate(self._mmap_shards):
+            if entry[6] is None:
+                continue
+            loc = np.flatnonzero(np.asarray(entry[6], dtype=np.float32) > (1.0 + 1e-6))
+            if loc.size > 0:
+                parts.append(loc.astype(np.int64) + int(self._shard_offsets[i]))
+        if not parts:
+            return torch.empty(0, dtype=torch.long)
+        return torch.from_numpy(np.concatenate(parts, axis=0))
+
+    def _ensure_slot_buf(
+        self,
+        slot: dict[str, torch.Tensor],
+        key: str,
+        shape_tail: tuple[int, ...],
+        dtype: torch.dtype,
+        bsz: int,
+        cap: int,
+        pin_memory: bool,
+    ) -> torch.Tensor:
+        buf = slot.get(key)
+        if (
+            buf is None
+            or buf.dtype != dtype
+            or tuple(buf.shape[1:]) != shape_tail
+            or buf.shape[0] < bsz
+        ):
+            alloc_rows = max(cap, bsz)
+            buf = torch.empty((alloc_rows, *shape_tail), dtype=dtype, pin_memory=pin_memory)
+            slot[key] = buf
+        return buf[:bsz]
+
+    def gather_into_slot(
+        self,
+        idx: torch.Tensor,
+        slot: dict[str, torch.Tensor],
+        *,
+        cap: int,
+        pin_memory: bool = True,
+    ) -> dict[str, torch.Tensor | None]:
+        bsz = int(idx.shape[0])
+        if not self._is_mmap:
+            assert self._wdl is not None and self._policy is not None
+            assert self._mlh is not None and self._weight is not None
+
+            def _sel(key: str, src: torch.Tensor) -> torch.Tensor:
+                view = self._ensure_slot_buf(
+                    slot, key, tuple(src.shape[1:]), src.dtype, bsz, cap, pin_memory
+                )
+                torch.index_select(src, 0, idx, out=view)
+                return view
+
+            out: dict[str, torch.Tensor | None] = {
+                "wdl": _sel("wdl", self._wdl),
+                "policy": _sel("policy", self._policy),
+                "mlh": _sel("mlh", self._mlh),
+                "weight": _sel("weight", self._weight),
+                "policy_prob": (
+                    _sel("policy_prob", self._policy_prob)
+                    if self._policy_prob is not None
+                    else None
+                ),
+                "planes_dense": None,
+                "planes_bits": None,
+                "planes_tail": None,
+            }
+            if self._planes_dense is not None:
+                out["planes_dense"] = _sel("planes_dense", self._planes_dense)
+            else:
+                assert self._planes_bits is not None and self._planes_tail is not None
+                out["planes_bits"] = _sel("planes_bits", self._planes_bits)
+                out["planes_tail"] = _sel("planes_tail", self._planes_tail)
+            return out
+
+        bits_tail, tail_shape = self._bits_tail_shapes
+        bits_v = self._ensure_slot_buf(slot, "planes_bits", bits_tail, torch.uint8, bsz, cap, pin_memory)
+        tail_v = self._ensure_slot_buf(slot, "planes_tail", tail_shape, torch.uint8, bsz, cap, pin_memory)
+        wdl_v = self._ensure_slot_buf(slot, "wdl", (3,), torch.float32, bsz, cap, pin_memory)
+        pol_v = self._ensure_slot_buf(slot, "policy", (self._sparse_k,), torch.int16, bsz, cap, pin_memory)
+        prob_v = self._ensure_slot_buf(slot, "policy_prob", (self._sparse_k,), torch.float16, bsz, cap, pin_memory)
+        mlh_v = self._ensure_slot_buf(slot, "mlh", (), torch.float32, bsz, cap, pin_memory)
+        wt_v = self._ensure_slot_buf(slot, "weight", (), torch.float32, bsz, cap, pin_memory)
+
+        bits_np = bits_v.numpy()
+        tail_np = tail_v.numpy()
+        wdl_np = wdl_v.numpy()
+        pol_np = pol_v.numpy()
+        prob_np = prob_v.numpy()
+        mlh_np = mlh_v.numpy()
+        wt_np = wt_v.numpy()
+
+        idx_np = idx.numpy()
+        shard_ids = np.searchsorted(self._shard_offsets, idx_np, side="right") - 1
+        local_ids = idx_np - self._shard_offsets[shard_ids]
+        order = np.argsort(shard_ids, kind="mergesort")
+        s_sorted = shard_ids[order]
+        cuts = np.flatnonzero(np.diff(s_sorted)) + 1
+        starts = np.concatenate(([0], cuts))
+        ends = np.concatenate((cuts, [bsz]))
+
+        for st, en in zip(starts.tolist(), ends.tolist(), strict=True):
+            sid = int(s_sorted[st])
+            pos = order[st:en]
+            loc = local_ids[pos]
+            b_mm, t_mm, wdl_mm, pi_mm, pp_mm, m_mm, wt_mm = self._mmap_shards[sid]
+            bits_np[pos] = b_mm[loc]
+            tail_np[pos] = t_mm[loc]
+            wdl_np[pos] = wdl_mm[loc]
+            k_sh = int(pi_mm.shape[1])
+            if k_sh == self._sparse_k:
+                pol_np[pos] = pi_mm[loc]
+                prob_np[pos] = pp_mm[loc]
+            else:
+                pol_np[pos, :k_sh] = pi_mm[loc]
+                pol_np[pos, k_sh:] = 0
+                prob_np[pos, :k_sh] = pp_mm[loc]
+                prob_np[pos, k_sh:] = 0
+            mlh_np[pos] = m_mm[loc]
+            if wt_mm is not None:
+                wt_np[pos] = wt_mm[loc]
+            else:
+                wt_np[pos] = 1.0
+
+        return {
+            "wdl": wdl_v,
+            "policy": pol_v,
+            "policy_prob": prob_v,
+            "mlh": mlh_v,
+            "weight": wt_v,
+            "planes_dense": None,
+            "planes_bits": bits_v,
+            "planes_tail": tail_v,
+        }
 
     def unpack_device_planes(
         self,
@@ -499,10 +812,56 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
     ) -> torch.Tensor:
         if self._planes_dense is not None:
             return self._planes_dense[idx].to(device, dtype=out_dtype, non_blocking=True)
-        assert self.planes_bits is not None and self.planes_tail is not None
-        bits = self.planes_bits[idx].to(device, non_blocking=True)
-        tail = self.planes_tail[idx].to(device, non_blocking=True)
+        if self._is_mmap:
+            gathered = self.gather_into_slot(idx, {}, cap=int(idx.shape[0]), pin_memory=False)
+            bits_t = gathered["planes_bits"]
+            tail_t = gathered["planes_tail"]
+            assert bits_t is not None and tail_t is not None
+            return self.unpack_device_planes(
+                bits_t.to(device, non_blocking=True),
+                tail_t.to(device, non_blocking=True),
+                out_dtype=out_dtype,
+            )
+        assert self._planes_bits is not None and self._planes_tail is not None
+        bits = self._planes_bits[idx].to(device, non_blocking=True)
+        tail = self._planes_tail[idx].to(device, non_blocking=True)
         return self.unpack_device_planes(bits, tail, out_dtype=out_dtype)
+
+    def fetch_batch(
+        self,
+        idx: torch.Tensor,
+        device: torch.device | str,
+        *,
+        plane_dtype: torch.dtype = torch.float32,
+        slot: dict[str, torch.Tensor] | None = None,
+    ) -> TrainingBatch:
+        use_slot = slot if slot is not None else {}
+        g = self.gather_into_slot(idx, use_slot, cap=int(idx.shape[0]), pin_memory=False)
+        if g["planes_dense"] is not None:
+            planes_d = g["planes_dense"].to(device, dtype=plane_dtype, non_blocking=True)
+        else:
+            bits_h = g["planes_bits"]
+            tail_h = g["planes_tail"]
+            assert bits_h is not None and tail_h is not None
+            planes_d = self.unpack_device_planes(
+                bits_h.to(device, non_blocking=True),
+                tail_h.to(device, non_blocking=True),
+                out_dtype=plane_dtype,
+            )
+        wdl_h = g["wdl"]
+        pol_h = g["policy"]
+        mlh_h = g["mlh"]
+        wt_h = g["weight"]
+        prob_h = g["policy_prob"]
+        assert wdl_h is not None and pol_h is not None and mlh_h is not None and wt_h is not None
+        return TrainingBatch(
+            planes=planes_d,
+            wdl=wdl_h.to(device, non_blocking=True),
+            policy=pol_h.to(device, non_blocking=True),
+            mlh=mlh_h.to(device, non_blocking=True),
+            weight=wt_h.to(device, non_blocking=True),
+            policy_prob=prob_h.to(device, non_blocking=True) if prob_h is not None else None,
+        )
 
     def __len__(self) -> int:
         return self._n_samples
@@ -510,18 +869,36 @@ class NpzShardDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, to
     def __getitem__(
         self, idx: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._is_mmap:
+            sid = int(np.searchsorted(self._shard_offsets, idx, side="right") - 1)
+            loc = idx - int(self._shard_offsets[sid])
+            b_mm, t_mm, wdl_mm, pi_mm, _, m_mm, wt_mm = self._mmap_shards[sid]
+            b_t = torch.from_numpy(np.array(b_mm[loc], dtype=np.uint8, copy=True))
+            t_t = torch.from_numpy(np.array(t_mm[loc], dtype=np.uint8, copy=True))
+            u = ((b_t.unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(108, 64)
+            p = torch.cat((u, t_t), dim=0)
+            wdl_t = torch.from_numpy(np.array(wdl_mm[loc], dtype=np.float32, copy=True))
+            pol_arr = np.zeros(self._sparse_k, dtype=np.int16)
+            k_sh = int(pi_mm.shape[1])
+            pol_arr[:k_sh] = pi_mm[loc]
+            pol_t = torch.from_numpy(pol_arr)
+            mlh_t = torch.tensor(float(m_mm[loc]), dtype=torch.float32)
+            wt_t = torch.tensor(float(wt_mm[loc]) if wt_mm is not None else 1.0, dtype=torch.float32)
+            return p, wdl_t, pol_t, mlh_t, wt_t
         if self._planes_dense is not None:
             p = self._planes_dense[idx]
         else:
-            assert self.planes_bits is not None and self.planes_tail is not None
-            u = ((self.planes_bits[idx].unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(108, 64)
-            p = torch.cat((u, self.planes_tail[idx]), dim=0)
+            assert self._planes_bits is not None and self._planes_tail is not None
+            u = ((self._planes_bits[idx].unsqueeze(-1) >> self._BIT_SHIFTS_CPU) & 1).reshape(108, 64)
+            p = torch.cat((u, self._planes_tail[idx]), dim=0)
+        assert self._wdl is not None and self._policy is not None
+        assert self._mlh is not None and self._weight is not None
         return (
             p,
-            self.wdl[idx],
-            self.policy[idx],
-            self.mlh[idx],
-            self.weight[idx],
+            self._wdl[idx],
+            self._policy[idx],
+            self._mlh[idx],
+            self._weight[idx],
         )
 
 
@@ -539,8 +916,7 @@ def _build_window_perm(
     if decided_keep_prob >= 1.0 - 1e-6:
         keep_idx = torch.arange(n_total, dtype=torch.long)
     else:
-        q_abs = (dataset.wdl[:, 0] - dataset.wdl[:, 2]).abs()
-        high_signal = (q_abs <= decided_q_thresh) | (dataset.weight > 1.0 + 1e-6)
+        high_signal = dataset.high_signal_mask(decided_q_thresh)
         if bool(high_signal.all()):
             keep_idx = torch.arange(n_total, dtype=torch.long)
         else:
@@ -550,7 +926,7 @@ def _build_window_perm(
                 keep_idx = torch.arange(n_total, dtype=torch.long)
 
     if weight_boost > 1.0 + 1e-6:
-        boost_idx = torch.nonzero(dataset.weight > 1.0 + 1e-6, as_tuple=False).squeeze(1)
+        boost_idx = dataset.boost_indices()
         if int(boost_idx.numel()) > 0:
             extra_parts: list[torch.Tensor] = [keep_idx]
             extra = weight_boost - 1.0
@@ -666,24 +1042,6 @@ class _CudaBatchPrefetcher:
         ) = None
         self._thread = threading.Thread(target=self._run, name="finn-cuda-prefetch", daemon=True)
         self._thread.start()
-
-    def _gather_into_pinned(
-        self,
-        slot: dict[str, torch.Tensor],
-        key: str,
-        src: torch.Tensor,
-        idx: torch.Tensor,
-    ) -> torch.Tensor:
-        bsz = int(idx.shape[0])
-        cap = max(self._batch_size, bsz)
-        want_shape = (cap, *src.shape[1:])
-        buf = slot.get(key)
-        if buf is None or buf.dtype != src.dtype or buf.shape[1:] != src.shape[1:] or buf.shape[0] < bsz:
-            buf = torch.empty(want_shape, dtype=src.dtype, pin_memory=True)
-            slot[key] = buf
-        view = buf[:bsz]
-        torch.index_select(src, 0, idx, out=view)
-        return view
 
     def set_sampling(
         self,
@@ -815,24 +1173,16 @@ class _CudaBatchPrefetcher:
                 slot = self._pin_slots[slot_id]
 
                 ds = self._dataset
-                wdl_h = self._gather_into_pinned(slot, "wdl", ds.wdl, idx)
-                pol_h = self._gather_into_pinned(slot, "policy", ds.policy, idx)
-                mlh_h = self._gather_into_pinned(slot, "mlh", ds.mlh, idx)
-                weight_h = self._gather_into_pinned(slot, "weight", ds.weight, idx)
-                pol_prob_h = (
-                    self._gather_into_pinned(slot, "policy_prob", ds.policy_prob, idx)
-                    if ds.policy_prob is not None
-                    else None
-                )
-                if ds._planes_dense is not None:
-                    dense_h = self._gather_into_pinned(slot, "planes_dense", ds._planes_dense, idx)
-                    bits_h = None
-                    tail_h = None
-                else:
-                    assert ds.planes_bits is not None and ds.planes_tail is not None
-                    dense_h = None
-                    bits_h = self._gather_into_pinned(slot, "planes_bits", ds.planes_bits, idx)
-                    tail_h = self._gather_into_pinned(slot, "planes_tail", ds.planes_tail, idx)
+                g = ds.gather_into_slot(idx, slot, cap=self._batch_size, pin_memory=True)
+                wdl_h = g["wdl"]
+                pol_h = g["policy"]
+                mlh_h = g["mlh"]
+                weight_h = g["weight"]
+                pol_prob_h = g["policy_prob"]
+                dense_h = g["planes_dense"]
+                bits_h = g["planes_bits"]
+                tail_h = g["planes_tail"]
+                assert wdl_h is not None and pol_h is not None and mlh_h is not None and weight_h is not None
 
                 with torch.cuda.stream(self._stream):
                     if dense_h is not None:
@@ -957,6 +1307,25 @@ def wsd_lr_multiplier(
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
+def _config_from_name(name: str) -> LoopedSmolgenConfig:
+    if name == "frontier":
+        return LoopedSmolgenConfig.frontier()
+    if name == "mid60":
+        return LoopedSmolgenConfig.mid60()
+    if name == "looped_deep":
+        return LoopedSmolgenConfig.looped_deep()
+    if name == "medium":
+        return LoopedSmolgenConfig.medium()
+    return LoopedSmolgenConfig.micro()
+
+
+def _detect_ddp_env() -> tuple[int, int, int]:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    return rank, local_rank, world_size
+
+
 def train_stage1(
     cfg: LoopedSmolgenConfig,
     *,
@@ -993,6 +1362,7 @@ def train_stage1(
     log_every: int = 0,
     compile_model: bool = False,
     compile_mode: str = "default",
+    use_flex_attn: bool = False,
     zero_history_init: bool = False,
     symmetric_stm: bool = False,
     ema_decay: float = 0.0,
@@ -1012,7 +1382,7 @@ def train_stage1(
     distill_temp: float = 1.5,
     seed: int = 42,
 ) -> dict[str, float]:
-    """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, and optional QAT/FP8."""
+    """Run Stage-1 transformer training with Tier-1->Tier-2 handoff, MuonAdamW, optional QAT/FP8, and DDP."""
     if not smoke and data_path is None:
         raise ValueError("pass either data_path or smoke=True")
     if fp8_backend not in ("native", "torchao"):
@@ -1021,8 +1391,28 @@ def train_stage1(
         lr_schedule = "wsd"
         wsd_decay_style = "sqrt"
 
+    rank, local_rank, world_size = _detect_ddp_env()
+    ddp_active = world_size > 1
+    created_pg = False
+    dist = None
+    if ddp_active:
+        import torch.distributed as dist_mod
+
+        dist = dist_mod
+        if not dist.is_initialized():
+            backend = "nccl" if torch.cuda.is_available() else "gloo"
+            dist.init_process_group(backend=backend)
+            created_pg = True
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    is_main = rank == 0
+
     torch.manual_seed(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1030,31 +1420,73 @@ def train_stage1(
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     plane_dtype = torch.bfloat16 if use_bf16 else torch.float32
 
-    model = LoopedSmolgenNet(cfg, qat_enabled=(qat_start_step == 0)).to(device)
+    eff_mlh_scale = max(1e-6, float(loss_cfg.mlh_norm_scale))
+    model = LoopedSmolgenNet(
+        cfg,
+        qat_enabled=(qat_start_step == 0),
+        mlh_norm_scale=eff_mlh_scale,
+    ).to(device)
+    if use_flex_attn:
+        n_flex = model.set_flex_attn(True)
+        if is_main:
+            if n_flex > 0:
+                print(f"flex_attention enabled across {n_flex} SmolgenAttention modules.", flush=True)
+            else:
+                print(
+                    "flex_attention requested but unavailable in this PyTorch build; "
+                    "using F.scaled_dot_product_attention fallback.",
+                    flush=True,
+                )
     if qk_clip_max > 0.0:
         model.set_qk_tracking(True)
     if resume_ckpt is not None and resume_ckpt.is_file():
         ckpt = torch.load(resume_ckpt, map_location=device, weights_only=True)
+        ckpt_mlh_scale = 1.0
+        if isinstance(ckpt, dict):
+            ckpt_mlh_scale = float(ckpt.get("mlh_norm_scale", 1.0))
         if isinstance(ckpt, dict) and "ema_model" in ckpt:
-            state = ckpt["ema_model"]
+            state = dict(ckpt["ema_model"])
         elif isinstance(ckpt, dict) and "model" in ckpt:
-            state = ckpt["model"]
+            state = dict(ckpt["model"])
         else:
-            state = ckpt
+            state = dict(ckpt)
+        if abs(ckpt_mlh_scale - eff_mlh_scale) > 1e-6:
+            ratio = ckpt_mlh_scale / eff_mlh_scale
+            for key in ("value_head.weight", "value_head.bias"):
+                if key in state:
+                    t = state[key].clone()
+                    t[4].mul_(ratio)
+                    state[key] = t
+            if is_main:
+                print(
+                    f"rescaled resume value_head[4] MLH row by {ratio:.6g} "
+                    f"(ckpt mlh_norm_scale={ckpt_mlh_scale:.1f} -> {eff_mlh_scale:.1f}).",
+                    flush=True,
+                )
         model.load_state_dict(state)
     elif init_finn is not None:
         if not init_finn.is_file():
             raise FileNotFoundError(f"init_finn not found: {init_finn}")
-        info = load_finn_weights(model, init_finn)
+        info = load_finn_weights(model, init_finn, mlh_norm_scale=eff_mlh_scale)
         model = model.to(device)
-        print(
-            f"warm-started from FINNWT01 {init_finn} "
-            f"(tensors={info['tensors']}, dequantized={info['dequantized_tensors']}).",
-            flush=True,
-        )
+        if is_main:
+            print(
+                f"warm-started from FINNWT01 {init_finn} "
+                f"(tensors={info['tensors']}, dequantized={info['dequantized_tensors']}, "
+                f"mlh_norm_scale={eff_mlh_scale:.1f}).",
+                flush=True,
+            )
+
+    zero_hist_hook_handle = None
     if zero_history_init:
         with torch.no_grad():
-            model.input_proj.weight[:, 13:104].zero_()
+            model.input_proj.weight[:, 12:104].zero_()
+
+        def _zero_history_grad(grad: torch.Tensor) -> torch.Tensor:
+            grad[:, 12:104].zero_()
+            return grad
+
+        zero_hist_hook_handle = model.input_proj.weight.register_hook(_zero_history_grad)
     if symmetric_stm:
         with torch.no_grad():
             model.input_proj.weight[:, 108].zero_()
@@ -1064,17 +1496,20 @@ def train_stage1(
     fp8_mode = "none"
     if use_fp8:
         if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
-            print("fp8 requested but CUDA SM >= 8.9 unavailable; using bf16 fallback.", flush=True)
+            if is_main:
+                print("fp8 requested but CUDA SM >= 8.9 unavailable; using bf16 fallback.", flush=True)
         elif qat_start_step is not None:
-            print("fp8 requested alongside qat_start_step; keeping bf16 for QAT stability.", flush=True)
+            if is_main:
+                print("fp8 requested alongside qat_start_step; keeping bf16 for QAT stability.", flush=True)
         elif fp8_backend == "native":
             n_fp8_mods = model.set_fp8(True)
             fp8_active = True
             fp8_mode = "native"
-            print(
-                f"fp8 dynamic training enabled via native scaled_mm ({n_fp8_mods} modules).",
-                flush=True,
-            )
+            if is_main:
+                print(
+                    f"fp8 dynamic training enabled via native scaled_mm ({n_fp8_mods} modules).",
+                    flush=True,
+                )
         else:
             try:
                 from torchao.float8 import Float8LinearConfig, convert_to_float8_training
@@ -1101,9 +1536,11 @@ def train_stage1(
                 plain_ref_keys = ref_keys
                 fp8_active = True
                 fp8_mode = "torchao"
-                print("fp8 dynamic training enabled via torchao.", flush=True)
+                if is_main:
+                    print("fp8 dynamic training enabled via torchao.", flush=True)
             except ImportError:
-                print("fp8 requested but torchao not installed; using bf16 fallback.", flush=True)
+                if is_main:
+                    print("fp8 requested but torchao not installed; using bf16 fallback.", flush=True)
 
     use_ema = 0.0 < ema_decay < 1.0
     raw_state = model.state_dict()
@@ -1167,6 +1604,22 @@ def train_stage1(
             t2 = self.net.forward_tier2(loop_state)
             return t1, t2
 
+    class _DdpUnifiedRunner(torch.nn.Module):
+        def __init__(self, net: LoopedSmolgenNet, split_frac: float = 1.0) -> None:
+            super().__init__()
+            self.net = net
+            self.split_frac = float(split_frac)
+
+        def forward(self, planes: torch.Tensor, use_tier2: bool = True) -> tuple[ModelOutput, ModelOutput]:
+            if not use_tier2:
+                t1, _ = self.net.forward_tier1(planes)
+                return t1, t1
+            if 0.0 < self.split_frac < 1.0:
+                return self.net.forward_tier1_and_tier2(planes, split_tier2_frac=self.split_frac)
+            t1, loop_state = self.net.forward_tier1(planes)
+            t2 = self.net.forward_tier2(loop_state)
+            return t1, t2
+
     def _build_runner(use_t2: bool) -> torch.nn.Module:
         mod: torch.nn.Module = (
             _DualTierRunner(model, split_frac=split_tier2_frac)
@@ -1177,29 +1630,44 @@ def train_stage1(
             return torch.compile(mod, mode=compile_mode)
         return mod
 
+    def _build_ddp_runner() -> torch.nn.Module:
+        from torch.nn.parallel import DistributedDataParallel
+
+        ddp_mod: torch.nn.Module = _DdpUnifiedRunner(model, split_frac=split_tier2_frac)
+        ddp_wrapped = DistributedDataParallel(
+            ddp_mod,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            output_device=local_rank if device.type == "cuda" else None,
+            static_graph=True,
+            gradient_as_bucket_view=True,
+        )
+        if compile_model and device.type == "cuda":
+            return torch.compile(ddp_wrapped, mode=compile_mode)
+        return ddp_wrapped
+
+    ddp_runner: torch.nn.Module | None = None
     runner_t1: torch.nn.Module | None = None
     runner_t2: torch.nn.Module | None = None
-    if tier2_start_step > 0 or tier2_prob < 1.0:
-        runner_t1 = _build_runner(False)
-    if tier2_start_step < steps or steps <= 0:
-        runner_t2 = _build_runner(True)
+    if ddp_active:
+        ddp_runner = _build_ddp_runner()
+    else:
+        if tier2_start_step > 0 or tier2_prob < 1.0:
+            runner_t1 = _build_runner(False)
+        if tier2_start_step < steps or steps <= 0:
+            runner_t2 = _build_runner(True)
 
     teacher_model: LoopedSmolgenNet | None = None
     teacher_t1: torch.nn.Module | None = None
     teacher_t2: torch.nn.Module | None = None
+    teacher_mlh_scale = 1.0
     if teacher_ckpt is not None and distill_alpha > 0.0:
         if not teacher_ckpt.is_file():
             raise FileNotFoundError(f"teacher_ckpt not found: {teacher_ckpt}")
-        if teacher_config == "frontier":
-            t_cfg = LoopedSmolgenConfig.frontier()
-        elif teacher_config == "looped_deep":
-            t_cfg = LoopedSmolgenConfig.looped_deep()
-        elif teacher_config == "medium":
-            t_cfg = LoopedSmolgenConfig.medium()
-        else:
-            t_cfg = LoopedSmolgenConfig.micro()
-        teacher_model = LoopedSmolgenNet(t_cfg).to(device)
+        t_cfg = _config_from_name(teacher_config)
         t_ckpt = torch.load(teacher_ckpt, map_location=device, weights_only=True)
+        if isinstance(t_ckpt, dict):
+            teacher_mlh_scale = float(t_ckpt.get("mlh_norm_scale", 1.0))
+        teacher_model = LoopedSmolgenNet(t_cfg, mlh_norm_scale=teacher_mlh_scale).to(device)
         if isinstance(t_ckpt, dict) and "ema_model" in t_ckpt:
             t_state = t_ckpt["ema_model"]
         elif isinstance(t_ckpt, dict) and "model" in t_ckpt:
@@ -1210,11 +1678,12 @@ def train_stage1(
         teacher_model.eval()
         for tp in teacher_model.parameters():
             tp.requires_grad_(False)
-        print(
-            f"online distillation enabled: teacher={teacher_config} ckpt={teacher_ckpt} "
-            f"alpha={distill_alpha:.2f} temp={distill_temp:.2f}",
-            flush=True,
-        )
+        if is_main:
+            print(
+                f"online distillation enabled: teacher={teacher_config} ckpt={teacher_ckpt} "
+                f"alpha={distill_alpha:.2f} temp={distill_temp:.2f}",
+                flush=True,
+            )
 
     def _get_teacher_runner(use_t2: bool) -> torch.nn.Module:
         nonlocal teacher_t1, teacher_t2
@@ -1239,11 +1708,12 @@ def train_stage1(
     n_samples = 0
     perm: torch.Tensor | None = None
     cursor = 0
-    perm_gen = torch.Generator(device="cpu").manual_seed(seed)
+    rank_seed = seed + rank * 1_000_003 if ddp_active else seed
+    perm_gen = torch.Generator(device="cpu").manual_seed(rank_seed)
     base_shards: list[Path] = []
     priority_shards: list[Path] = []
     shard_cursor = 0
-    shard_rng = np.random.default_rng(seed)
+    shard_rng = np.random.default_rng(rank_seed)
 
     active_keep_prob = float(decided_keep_prob)
     active_weight_boost = 1.0
@@ -1276,6 +1746,8 @@ def train_stage1(
         all_shards = _discover_shards(data_path)
         if not all_shards:
             raise FileNotFoundError(f"no .npz or *_planes_bits.npy shards found at {data_path}")
+        if ddp_active and len(all_shards) >= world_size:
+            all_shards = all_shards[rank::world_size]
         if max_ram_shards > 0 and len(all_shards) > max_ram_shards:
             for sp in all_shards:
                 if sp.name.startswith(("phase4_", "selfplay_")):
@@ -1320,12 +1792,14 @@ def train_stage1(
     else:
         decay_steps_wsd = max(1, int(round(steps * min(1.0, decay_frac))))
         decay_start_wsd = max(warmup_steps, steps - decay_steps_wsd)
+    # Keep tier2_rng identically seeded across ranks so DDP executes matching control flow.
     tier2_rng = random.Random(seed ^ 0x517CC1B7)
     cooldown_switched = False
 
     first_loss = 0.0
     last_metrics: dict[str, float] = {}
     last_top1 = 0.0
+    cpu_fetch_slot: dict[str, torch.Tensor] = {}
     model.train()
 
     try:
@@ -1336,15 +1810,18 @@ def train_stage1(
                     torch._dynamo.reset()
                     teacher_t1 = None
                     teacher_t2 = None
-                if runner_t1 is not None:
-                    runner_t1 = _build_runner(False)
-                if runner_t2 is not None:
-                    runner_t2 = _build_runner(True)
+                if ddp_active:
+                    ddp_runner = _build_ddp_runner()
+                else:
+                    if runner_t1 is not None:
+                        runner_t1 = _build_runner(False)
+                    if runner_t2 is not None:
+                        runner_t2 = _build_runner(True)
 
             in_wsd_decay = lr_schedule == "wsd" and step >= decay_start_wsd
             if in_wsd_decay and not cooldown_switched:
                 cooldown_switched = True
-                if save_predecay_ckpt is not None:
+                if is_main and save_predecay_ckpt is not None:
                     save_predecay_ckpt.parent.mkdir(parents=True, exist_ok=True)
                     tmp_pre = save_predecay_ckpt.with_suffix(".pt.tmp")
                     pre_model_sd = (
@@ -1356,7 +1833,11 @@ def train_stage1(
                         if plain_ref_keys is not None
                         else model.state_dict()
                     )
-                    pre_payload: dict[str, object] = {"model": pre_model_sd, "step": step}
+                    pre_payload: dict[str, object] = {
+                        "model": pre_model_sd,
+                        "step": step,
+                        "mlh_norm_scale": eff_mlh_scale,
+                    }
                     if ema_state is not None:
                         pre_payload["ema_model"] = ema_state
                     torch.save(pre_payload, tmp_pre)
@@ -1383,11 +1864,12 @@ def train_stage1(
                             weight_boost=active_weight_boost,
                         )
                         cursor = 0
-                    print(
-                        f"wsd cooldown sampling active @ step {step + 1}: "
-                        f"decided_keep={active_keep_prob:.2f} weight_boost={active_weight_boost:.2f}",
-                        flush=True,
-                    )
+                    if is_main:
+                        print(
+                            f"wsd cooldown sampling active @ step {step + 1}: "
+                            f"decided_keep={active_keep_prob:.2f} weight_boost={active_weight_boost:.2f}",
+                            flush=True,
+                        )
                 if fp8_active and fp8_bf16_cooldown:
                     if fp8_mode == "native":
                         n_unwrapped = model.set_fp8(False)
@@ -1413,13 +1895,17 @@ def train_stage1(
                         torch._dynamo.reset()
                         teacher_t1 = None
                         teacher_t2 = None
-                    runner_t1 = None
-                    runner_t2 = _build_runner(True)
-                    print(
-                        f"wsd cooldown switched to full BF16 @ step {step + 1} "
-                        f"({fp8_mode}: disabled {n_unwrapped} FP8 modules/layers).",
-                        flush=True,
-                    )
+                    if ddp_active:
+                        ddp_runner = _build_ddp_runner()
+                    else:
+                        runner_t1 = None
+                        runner_t2 = _build_runner(True)
+                    if is_main:
+                        print(
+                            f"wsd cooldown switched to full BF16 @ step {step + 1} "
+                            f"({fp8_mode}: disabled {n_unwrapped} FP8 modules/layers).",
+                            flush=True,
+                        )
 
             if step < tier2_start_step:
                 step_tier2 = False
@@ -1428,14 +1914,18 @@ def train_stage1(
             else:
                 step_tier2 = tier2_rng.random() < tier2_prob
 
-            if step_tier2:
-                if runner_t2 is None:
-                    runner_t2 = _build_runner(True)
-                active_runner = runner_t2
+            if not ddp_active:
+                if step_tier2:
+                    if runner_t2 is None:
+                        runner_t2 = _build_runner(True)
+                    active_runner = runner_t2
+                else:
+                    if runner_t1 is None:
+                        runner_t1 = _build_runner(False)
+                    active_runner = runner_t1
             else:
-                if runner_t1 is None:
-                    runner_t1 = _build_runner(False)
-                active_runner = runner_t1
+                assert ddp_runner is not None
+                active_runner = ddp_runner
 
             if lr_schedule == "wsd":
                 mult = wsd_lr_multiplier(
@@ -1451,7 +1941,7 @@ def train_stage1(
                 group["lr"] = base_lr * mult
 
             if smoke:
-                batch = make_synthetic_batch(batch_size, seed=seed + step, device=device)
+                batch = make_synthetic_batch(batch_size, seed=rank_seed + step, device=device)
                 if use_bf16:
                     batch = TrainingBatch(
                         planes=batch.planes.to(dtype=torch.bfloat16),
@@ -1484,18 +1974,8 @@ def train_stage1(
                 end = min(n_perm, cursor + batch_size)
                 idx = perm[cursor:end]
                 cursor = end
-                pol_prob_batch = (
-                    dataset.policy_prob[idx].to(device, non_blocking=True)
-                    if dataset.policy_prob is not None
-                    else None
-                )
-                batch = TrainingBatch(
-                    planes=dataset.fetch_planes(idx, device, out_dtype=plane_dtype),
-                    wdl=dataset.wdl[idx].to(device, non_blocking=True),
-                    policy=dataset.policy[idx].to(device, non_blocking=True),
-                    mlh=dataset.mlh[idx].to(device, non_blocking=True),
-                    weight=dataset.weight[idx].to(device, non_blocking=True),
-                    policy_prob=pol_prob_batch,
+                batch = dataset.fetch_batch(
+                    idx, device, plane_dtype=plane_dtype, slot=cpu_fetch_slot
                 )
 
             optimizer.zero_grad(set_to_none=True)
@@ -1505,7 +1985,10 @@ def train_stage1(
                 else nullcontext()
             )
             with autocast_ctx:
-                out_t1, out_t2 = active_runner(batch.planes)
+                if ddp_active:
+                    out_t1, out_t2 = active_runner(batch.planes, step_tier2)
+                else:
+                    out_t1, out_t2 = active_runner(batch.planes)
                 loss, metrics_t = compute_multitask_loss_tensors(
                     out_t1,
                     out_t2,
@@ -1522,13 +2005,23 @@ def train_stage1(
                         t_runner = _get_teacher_runner(step_tier2)
                         _, t_out2 = t_runner(batch.planes)
                     d_loss = compute_distill_loss_tensor(
-                        out_t1, t_out2, temp=distill_temp, sample_w=batch.weight
+                        out_t1,
+                        t_out2,
+                        temp=distill_temp,
+                        sample_w=batch.weight,
+                        student_mlh_scale=eff_mlh_scale,
+                        teacher_mlh_scale=teacher_mlh_scale,
                     )
                     if step_tier2:
                         d_loss = 0.5 * (
                             d_loss
                             + compute_distill_loss_tensor(
-                                out_t2, t_out2, temp=distill_temp, sample_w=batch.weight
+                                out_t2,
+                                t_out2,
+                                temp=distill_temp,
+                                sample_w=batch.weight,
+                                student_mlh_scale=eff_mlh_scale,
+                                teacher_mlh_scale=teacher_mlh_scale,
                             )
                         )
                     loss = (1.0 - distill_alpha) * loss + distill_alpha * d_loss
@@ -1536,6 +2029,8 @@ def train_stage1(
                     metrics_t["total"] = loss.detach()
 
             loss.backward()
+            if zero_history_init and model.input_proj.weight.grad is not None:
+                model.input_proj.weight.grad[:, 12:104].zero_()
             if symmetric_stm and model.input_proj.weight.grad is not None:
                 model.input_proj.weight.grad[:, 108].zero_()
             if grad_clip > 0.0:
@@ -1543,6 +2038,9 @@ def train_stage1(
             optimizer.step()
             if qk_clip_max > 0.0:
                 apply_qk_clip(model, max_logit=qk_clip_max)
+            if zero_history_init:
+                with torch.no_grad():
+                    model.input_proj.weight[:, 12:104].zero_()
             if symmetric_stm:
                 with torch.no_grad():
                     model.input_proj.weight[:, 108].zero_()
@@ -1563,6 +2061,8 @@ def train_stage1(
                     if ema_nonfloat_dst:
                         for dst_t, src_t in zip(ema_nonfloat_dst, ema_nonfloat_src, strict=True):
                             dst_t.copy_(src_t.detach())
+                    if zero_history_init and "input_proj.weight" in ema_state:
+                        ema_state["input_proj.weight"][:, 12:104].zero_()
                     if symmetric_stm and "input_proj.weight" in ema_state:
                         ema_state["input_proj.weight"][:, 108].zero_()
 
@@ -1571,7 +2071,7 @@ def train_stage1(
                 or step + 1 == steps
                 or (log_every > 0 and (step + 1) % log_every == 0)
             )
-            if should_log:
+            if should_log and is_main:
                 with torch.no_grad():
                     pred_top1 = out_t2.policy_logits.argmax(dim=-1)
                     if batch.policy_prob is not None:
@@ -1589,12 +2089,19 @@ def train_stage1(
                     tier_tag = "L2" if step_tier2 else "L1"
                     print(
                         f"step {step + 1}/{steps} [{tier_tag}] total={last_metrics['total']:.4f} "
-                        f"wdl={last_metrics['wdl']:.4f} pol={last_metrics['policy']:.4f} "
-                        f"top1={last_top1 * 100.0:.1f}% mlh={last_metrics['mlh']:.3f}",
+                        f"wdl={last_metrics['wdl']:.4f} wdl_kl={last_metrics['wdl_kl']:.4f} "
+                        f"pol={last_metrics['policy']:.4f} "
+                        f"top1={last_top1 * 100.0:.1f}% mlh={last_metrics['mlh']:.4f}",
                         flush=True,
                     )
 
-            if save_every > 0 and save_ckpt is not None and (step + 1) % save_every == 0 and (step + 1) < steps:
+            if (
+                is_main
+                and save_every > 0
+                and save_ckpt is not None
+                and (step + 1) % save_every == 0
+                and (step + 1) < steps
+            ):
                 save_ckpt.parent.mkdir(parents=True, exist_ok=True)
                 tmp_ckpt = save_ckpt.with_suffix(".pt.tmp")
                 save_model_sd = (
@@ -1606,77 +2113,102 @@ def train_stage1(
                     if plain_ref_keys is not None
                     else model.state_dict()
                 )
-                payload: dict[str, object] = {"model": save_model_sd, "step": step + 1}
+                payload: dict[str, object] = {
+                    "model": save_model_sd,
+                    "step": step + 1,
+                    "mlh_norm_scale": eff_mlh_scale,
+                }
                 if ema_state is not None:
                     payload["ema_model"] = ema_state
                 torch.save(payload, tmp_ckpt)
                 tmp_ckpt.replace(save_ckpt)
-    finally:
-        if prefetcher is not None:
-            prefetcher.close()
 
-    summary = {
-        "steps": float(steps),
-        "initial_loss": first_loss,
-        "final_loss": last_metrics.get("total", 0.0),
-        "wdl": last_metrics.get("wdl", 0.0),
-        "uncertainty_nll": last_metrics.get("uncertainty_nll", 0.0),
-        "policy": last_metrics.get("policy", 0.0),
-        "policy_top1": last_top1,
-        "mlh": last_metrics.get("mlh", 0.0),
-        "consistency": last_metrics.get("consistency", 0.0),
-    }
+        summary = {
+            "steps": float(steps),
+            "initial_loss": first_loss,
+            "final_loss": last_metrics.get("total", 0.0),
+            "wdl": last_metrics.get("wdl", 0.0),
+            "wdl_kl": last_metrics.get("wdl_kl", 0.0),
+            "uncertainty_nll": last_metrics.get("uncertainty_nll", 0.0),
+            "policy": last_metrics.get("policy", 0.0),
+            "policy_top1": last_top1,
+            "mlh": last_metrics.get("mlh", 0.0),
+            "consistency": last_metrics.get("consistency", 0.0),
+        }
 
-    if save_ckpt is not None:
-        save_ckpt.parent.mkdir(parents=True, exist_ok=True)
-        final_model_sd = (
-            {
-                k: v.detach()
-                for k, v in model.state_dict().items()
-                if k in plain_ref_keys and isinstance(v, torch.Tensor)
-            }
-            if plain_ref_keys is not None
-            else model.state_dict()
-        )
-        final_payload: dict[str, object] = {"model": final_model_sd, "step": steps}
-        if ema_state is not None:
-            final_payload["ema_model"] = ema_state
-        torch.save(final_payload, save_ckpt)
-
-    if output_finn is not None:
-        if fp8_active and fp8_mode == "native":
-            model.set_fp8(False)
-            fp8_active = False
-        if fp8_active and plain_ref_keys is not None:
-            export_model = LoopedSmolgenNet(cfg).to(device="cpu")
-            clean_sd = (
-                {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in ema_state.items()}
-                if ema_state is not None
-                else {
-                    k: v.detach().to(device="cpu", dtype=torch.float32)
+        if is_main and save_ckpt is not None:
+            save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            final_model_sd = (
+                {
+                    k: v.detach()
                     for k, v in model.state_dict().items()
                     if k in plain_ref_keys and isinstance(v, torch.Tensor)
                 }
+                if plain_ref_keys is not None
+                else model.state_dict()
             )
-            export_model.load_state_dict(clean_sd)
-            export_model.eval()
-            export_info = export_finn_weights(export_model, output_finn, quant_mode=quant_mode)
-        else:
+            final_payload: dict[str, object] = {
+                "model": final_model_sd,
+                "step": steps,
+                "mlh_norm_scale": eff_mlh_scale,
+            }
             if ema_state is not None:
-                model.load_state_dict(ema_state)
-            model.eval()
-            export_info = export_finn_weights(model, output_finn, quant_mode=quant_mode)
-        summary["exported_bytes"] = float(export_info["bytes"])
-        summary["exported_tensors"] = float(export_info["tensors"])
+                final_payload["ema_model"] = ema_state
+            torch.save(final_payload, save_ckpt)
 
-    return summary
+        if is_main and output_finn is not None:
+            if fp8_active and fp8_mode == "native":
+                model.set_fp8(False)
+                fp8_active = False
+            if fp8_active and plain_ref_keys is not None:
+                export_model = LoopedSmolgenNet(cfg, mlh_norm_scale=eff_mlh_scale).to(device="cpu")
+                clean_sd = (
+                    {k: v.detach().to(device="cpu", dtype=torch.float32) for k, v in ema_state.items()}
+                    if ema_state is not None
+                    else {
+                        k: v.detach().to(device="cpu", dtype=torch.float32)
+                        for k, v in model.state_dict().items()
+                        if k in plain_ref_keys and isinstance(v, torch.Tensor)
+                    }
+                )
+                export_model.load_state_dict(clean_sd)
+                export_model.eval()
+                export_info = export_finn_weights(
+                    export_model,
+                    output_finn,
+                    quant_mode=quant_mode,
+                    mlh_norm_scale=eff_mlh_scale,
+                )
+            else:
+                if ema_state is not None:
+                    model.load_state_dict(ema_state)
+                model.eval()
+                export_info = export_finn_weights(
+                    model,
+                    output_finn,
+                    quant_mode=quant_mode,
+                    mlh_norm_scale=eff_mlh_scale,
+                )
+            summary["exported_bytes"] = float(export_info["bytes"])
+            summary["exported_tensors"] = float(export_info["tensors"])
+
+        if ddp_active and dist is not None:
+            dist.barrier()
+        return summary
+    finally:
+        if zero_hist_hook_handle is not None:
+            zero_hist_hook_handle.remove()
+        if prefetcher is not None:
+            prefetcher.close()
+        if created_pg and dist is not None and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
     parser.add_argument(
         "--config",
-        choices=("micro", "medium", "looped_deep", "frontier"),
+        choices=("micro", "medium", "looped_deep", "mid60", "frontier"),
         default="micro",
     )
     parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
@@ -1747,6 +2279,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.0,
         help="Online surprise reweighting exponent (0=uniform, e.g. 0.4 focuses on hard boards)",
     )
+    parser.add_argument(
+        "--mlh-norm-scale",
+        type=float,
+        default=64.0,
+        help="Divisor normalizing MLH targets during training (1.0=legacy raw ply; exported .finn is rescaled back to plies)",
+    )
+    parser.add_argument(
+        "--mlh-weight",
+        type=float,
+        default=None,
+        help="Override MLH loss weight (defaults to 0.05 when --mlh-norm-scale > 1, else 0.005)",
+    )
     parser.add_argument("--qat-start-step", type=int, default=None)
     parser.add_argument("--resume-ckpt", type=Path, default=None)
     parser.add_argument(
@@ -1775,9 +2319,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="torch.compile optimization mode when --compile is enabled",
     )
     parser.add_argument(
+        "--flex-attn",
+        action="store_true",
+        help="Use torch.nn.attention.flex_attention with Smolgen score_mod (falls back to SDPA if unavailable)",
+    )
+    parser.add_argument(
         "--zero-history-init",
         action="store_true",
-        help="Zero input_proj history channels [13:104] after loading resume checkpoint",
+        help="Zero input_proj history channels [12:104] and mask their gradients for single-ply shards",
     )
     parser.add_argument(
         "--symmetric-stm",
@@ -1856,7 +2405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--teacher-config",
-        choices=("micro", "medium", "looped_deep", "frontier"),
+        choices=("micro", "medium", "looped_deep", "mid60", "frontier"),
         default="frontier",
         help="Architecture config for --teacher-ckpt",
     )
@@ -1875,14 +2424,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    if args.config == "frontier":
-        cfg = LoopedSmolgenConfig.frontier()
-    elif args.config == "looped_deep":
-        cfg = LoopedSmolgenConfig.looped_deep()
-    elif args.config == "medium":
-        cfg = LoopedSmolgenConfig.medium()
-    else:
-        cfg = LoopedSmolgenConfig.micro()
+    cfg = _config_from_name(args.config)
+    mlh_scale = float(args.mlh_norm_scale)
+    if mlh_scale <= 0.0:
+        parser.error(f"--mlh-norm-scale must be positive, got {mlh_scale}")
+    normalized_mlh = mlh_scale > 1.0 + 1e-6
+    mlh_w = (
+        float(args.mlh_weight)
+        if args.mlh_weight is not None
+        else (0.05 if normalized_mlh else 0.005)
+    )
+    loss_cfg = LossConfig(
+        mlh_weight=mlh_w,
+        tier1_mlh_weight=mlh_w,
+        huber_delta=0.25 if normalized_mlh else 10.0,
+        mlh_norm_scale=mlh_scale,
+    )
 
     stats = train_stage1(
         cfg,
@@ -1905,6 +2462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cooldown_weight_boost=args.cooldown_weight_boost,
         hard_mine_gamma=args.hard_mine_gamma,
         qat_start_step=args.qat_start_step,
+        loss_cfg=loss_cfg,
         resume_ckpt=args.resume_ckpt,
         init_finn=args.init_finn,
         save_ckpt=args.save_ckpt,
@@ -1916,6 +2474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         quant_mode=args.quant_mode,
         compile_model=args.compile,
         compile_mode=args.compile_mode,
+        use_flex_attn=args.flex_attn,
         zero_history_init=args.zero_history_init,
         symmetric_stm=args.symmetric_stm,
         ema_decay=args.ema_decay,
@@ -1935,11 +2494,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         distill_temp=args.distill_temp,
         seed=args.seed,
     )
-    print(
-        f"stage1 done steps={int(stats['steps'])} "
-        f"initial_loss={stats['initial_loss']:.4f} final_loss={stats['final_loss']:.4f} "
-        f"top1={stats['policy_top1'] * 100.0:.1f}%"
-    )
+    if int(os.environ.get("RANK", "0")) == 0:
+        print(
+            f"stage1 done steps={int(stats['steps'])} "
+            f"initial_loss={stats['initial_loss']:.4f} final_loss={stats['final_loss']:.4f} "
+            f"wdl_kl={stats['wdl_kl']:.4f} top1={stats['policy_top1'] * 100.0:.1f}%"
+        )
     return 0
 
 

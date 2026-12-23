@@ -12,6 +12,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from torch.nn.attention.flex_attention import flex_attention as _torch_flex_attention
+except ImportError:
+    _torch_flex_attention = None
+
 from train.fp8 import can_use_fp8_linear, fp8_linear
 
 FINN_MAGIC = b"FINNWT01"
@@ -71,6 +76,22 @@ class LoopedSmolgenConfig:
             k_tier1=2,
             k_tier2=4,
             n_coda=2,
+            smolgen_hidden=256,
+            smolgen_gen_sz=256,
+        )
+
+    @classmethod
+    def mid60(cls) -> LoopedSmolgenConfig:
+        """~58.7M unique parameters: d_model=640, 20x32 heads, 14 layers Tier-1, 26 Tier-2."""
+        return cls(
+            d_model=640,
+            n_heads=20,
+            d_ff=1920,
+            n_prelude=1,
+            n_loop_layers=6,
+            k_tier1=2,
+            k_tier2=4,
+            n_coda=1,
             smolgen_hidden=256,
             smolgen_gen_sz=256,
         )
@@ -260,6 +281,7 @@ class SmolgenAttention(nn.Module):
         self.smolgen_gen_sz = cfg.smolgen_gen_sz
         self.dropout = cfg.dropout
         self.use_fp8_linear = False
+        self.use_flex_attn = False
         self.track_qk_max = False
         self.last_qk_max: torch.Tensor | None = None
 
@@ -314,13 +336,30 @@ class SmolgenAttention(nn.Module):
                 k_max = k.detach().float().norm(dim=-1).amax(dim=(0, 2))
                 self.last_qk_max = q_max * k_max * (float(self.d_head) ** -0.5)
 
-        attn_out = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=bias.to(q.dtype),
-            dropout_p=self.dropout if self.training else 0.0,
-        )
+        bias_q = bias.to(q.dtype)
+        if (
+            self.use_flex_attn
+            and _torch_flex_attention is not None
+            and not (self.dropout > 0.0 and self.training)
+        ):
+            def _smolgen_score_mod(
+                score: torch.Tensor,
+                b: torch.Tensor,
+                h: torch.Tensor,
+                q_idx: torch.Tensor,
+                kv_idx: torch.Tensor,
+            ) -> torch.Tensor:
+                return score + bias_q[b, h, q_idx, kv_idx]
+
+            attn_out = _torch_flex_attention(q, k, v, score_mod=_smolgen_score_mod)
+        else:
+            attn_out = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=bias_q,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
         merged = attn_out.transpose(1, 2).reshape(bsz, BOARD_SQUARES, self.d_model)
         if self.use_fp8_linear and not self.out_proj.qat_enabled:
             return _linear_op(merged, self.out_proj.weight, None, True)
@@ -422,9 +461,17 @@ class PolicyHead(nn.Module):
 class LoopedSmolgenNet(nn.Module):
     """Prelude -> weight-tied recurrent loop core -> coda transformer with 4 chess heads."""
 
-    def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: LoopedSmolgenConfig,
+        qat_enabled: bool = False,
+        mlh_norm_scale: float = 1.0,
+    ) -> None:
         super().__init__()
+        if mlh_norm_scale <= 0.0:
+            raise ValueError(f"mlh_norm_scale must be positive, got {mlh_norm_scale}")
         self.cfg = cfg
+        self.mlh_norm_scale = float(mlh_norm_scale)
 
         self.input_proj = QatLinear(
             cfg.input_planes, cfg.d_model, bias=False, qat_enabled=qat_enabled
@@ -477,6 +524,16 @@ class LoopedSmolgenNet(nn.Module):
             if isinstance(mod, (QatLinear, TransformerBlock)):
                 mod.qat_enabled = enabled
 
+    def set_flex_attn(self, enabled: bool) -> int:
+        flag = bool(enabled) and (_torch_flex_attention is not None)
+        count = 0
+        for mod in self.modules():
+            if isinstance(mod, SmolgenAttention):
+                mod.use_flex_attn = flag
+                if flag:
+                    count += 1
+        return count
+
     def set_qk_tracking(self, enabled: bool) -> int:
         flag = bool(enabled)
         count = 0
@@ -517,10 +574,16 @@ class LoopedSmolgenNet(nn.Module):
         h = self.final_norm(x)
         pooled = h.mean(dim=1)
         head_out = self.value_head(pooled)
+        # S * softplus(z, beta=S) == softplus(S * z, beta=1), matching finn-gpu after row-4 export scaling.
+        mlh_out = (
+            F.softplus(head_out[:, 4], beta=self.mlh_norm_scale)
+            if abs(self.mlh_norm_scale - 1.0) > 1e-6
+            else F.softplus(head_out[:, 4])
+        )
         return ModelOutput(
             wdl_logits=head_out[:, :3],
             uncertainty_logvar=head_out[:, 3].clamp(-8.0, 4.0),
-            mlh=F.softplus(head_out[:, 4]),
+            mlh=mlh_out,
             policy_logits=self.policy_head(h),
         )
 
@@ -626,10 +689,18 @@ def export_finn_weights(
     model: LoopedSmolgenNet,
     output_path: Path,
     quant_mode: str = "int8",
+    *,
+    mlh_norm_scale: float | None = None,
 ) -> dict[str, int]:
     """Serialize LoopedSmolgenNet state_dict into 64-byte-aligned CRC32 FINNWT01 v1 binary format."""
     if quant_mode not in QUANT_MODE_IDS:
         raise ValueError(f"unsupported quant_mode {quant_mode!r}; choose from {sorted(QUANT_MODE_IDS)}")
+
+    eff_mlh_scale = float(
+        getattr(model, "mlh_norm_scale", 1.0) if mlh_norm_scale is None else mlh_norm_scale
+    )
+    if eff_mlh_scale <= 0.0:
+        raise ValueError(f"mlh_norm_scale must be positive, got {eff_mlh_scale}")
 
     cfg = model.cfg
     records: list[tuple[str, int, tuple[int, ...], bytes]] = []
@@ -648,6 +719,9 @@ def export_finn_weights(
                 state[raw_name] = raw_tensor
         for raw_name in sorted(state):
             tensor = state[raw_name].detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if abs(eff_mlh_scale - 1.0) > 1e-6 and raw_name in ("value_head.weight", "value_head.bias"):
+                tensor = tensor.clone()
+                tensor[4].mul_(eff_mlh_scale)
             shape = tuple(int(d) for d in tensor.shape)
             if len(shape) > 4:
                 raise ValueError(f"tensor {raw_name!r} has {len(shape)} dims (max 4)")
@@ -760,9 +834,20 @@ def _import_tensor_name(exported_name: str) -> str:
     return exported_name
 
 
-def load_finn_weights(model: LoopedSmolgenNet, input_path: Path) -> dict[str, int]:
+def load_finn_weights(
+    model: LoopedSmolgenNet,
+    input_path: Path,
+    *,
+    mlh_norm_scale: float | None = None,
+) -> dict[str, int]:
     """Load and dequantize a FINNWT01 v1 binary into `model` with config, FNV1a, and CRC32 checks."""
     import numpy as np
+
+    eff_mlh_scale = float(
+        getattr(model, "mlh_norm_scale", 1.0) if mlh_norm_scale is None else mlh_norm_scale
+    )
+    if eff_mlh_scale <= 0.0:
+        raise ValueError(f"mlh_norm_scale must be positive, got {eff_mlh_scale}")
 
     raw = input_path.read_bytes()
     if len(raw) < FINN_HEADER_SIZE or raw[:8] != FINN_MAGIC:
@@ -886,6 +971,13 @@ def load_finn_weights(model: LoopedSmolgenNet, input_path: Path) -> dict[str, in
             continue
         else:
             state[name] = tensor
+
+    if abs(eff_mlh_scale - 1.0) > 1e-6:
+        inv_scale = 1.0 / eff_mlh_scale
+        for key in ("value_head.weight", "value_head.bias"):
+            if key in state:
+                state[key] = state[key].clone()
+                state[key][4].mul_(inv_scale)
 
     model.load_state_dict(state, strict=True)
     return {
