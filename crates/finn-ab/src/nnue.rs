@@ -201,23 +201,180 @@ impl DeepHeadV5 {
     }
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE_ADVISORY: std::ffi::c_int = 14;
+
+/// 64-byte-aligned `i16` storage with transparent hugepage advisory for multi-MiB FT tables.
+pub struct AlignedI16Slice {
+    ptr: std::ptr::NonNull<i16>,
+    len: usize,
+}
+
+// SAFETY: `AlignedI16Slice` uniquely owns its heap allocation of plain `i16` values.
+unsafe impl Send for AlignedI16Slice {}
+unsafe impl Sync for AlignedI16Slice {}
+
+impl AlignedI16Slice {
+    pub fn zeroed(len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                ptr: std::ptr::NonNull::<[i16; 32]>::dangling().cast(),
+                len: 0,
+            };
+        }
+        let bytes = len.checked_mul(std::mem::size_of::<i16>()).expect("FT table size overflow");
+        let layout = std::alloc::Layout::from_size_align(bytes, 64).expect("FT table layout overflow");
+        // SAFETY: `bytes > 0` and alignment 64 is a power of two; zero-init is valid for `i16`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(ptr) = std::ptr::NonNull::new(raw.cast::<i16>()) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        #[cfg(target_os = "linux")]
+        if bytes >= 2 * 1024 * 1024 {
+            // SAFETY: `ptr` spans `bytes` bytes of freshly allocated memory.
+            let _thp_rc = unsafe { madvise(ptr.as_ptr().cast(), bytes, MADV_HUGEPAGE_ADVISORY) };
+        }
+        Self { ptr, len }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[i16] {
+        // SAFETY: `ptr` is valid and initialized for `len` elements for `&self`'s lifetime.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [i16] {
+        // SAFETY: `ptr` is uniquely owned, valid, and initialized for `len` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedI16Slice {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let bytes = self.len * std::mem::size_of::<i16>();
+        let layout = std::alloc::Layout::from_size_align(bytes, 64).expect("FT table layout");
+        // SAFETY: `ptr` was allocated with this exact `layout` in `AlignedI16Slice::zeroed`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast(), layout) };
+    }
+}
+
+impl Clone for AlignedI16Slice {
+    fn clone(&self) -> Self {
+        let mut out = Self::zeroed(self.len);
+        out.as_mut_slice().copy_from_slice(self.as_slice());
+        out
+    }
+}
+
+impl std::ops::Deref for AlignedI16Slice {
+    type Target = [i16];
+
+    #[inline]
+    fn deref(&self) -> &[i16] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AlignedI16Slice {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [i16] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for AlignedI16Slice {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for AlignedI16Slice {}
+
+impl std::fmt::Debug for AlignedI16Slice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedI16Slice").field("len", &self.len).finish()
+    }
+}
+
+impl From<Vec<i16>> for AlignedI16Slice {
+    fn from(v: Vec<i16>) -> Self {
+        let mut out = Self::zeroed(v.len());
+        out.as_mut_slice().copy_from_slice(&v);
+        out
+    }
+}
+
+impl From<Box<[i16]>> for AlignedI16Slice {
+    fn from(v: Box<[i16]>) -> Self {
+        let mut out = Self::zeroed(v.len());
+        out.as_mut_slice().copy_from_slice(&v);
+        out
+    }
+}
+
+/// Odd-cache-line row stride (`l1_size + 32` = +64 B) for wide FT tables so consecutive feature
+/// rows rotate across all 64 L1D sets without 4K-aliasing conflicts while staying 64B-aligned.
+#[inline]
+pub const fn ft_stride_for(l1_size: usize) -> usize {
+    if l1_size >= 512 && l1_size.is_multiple_of(64) {
+        l1_size + 32
+    } else {
+        l1_size
+    }
+}
+
 /// Threat-Input SCReLU / Pairwise-SCReLU NNUE weights supporting FNNUE001 (1-bucket),
 /// FNNUE002 (8 output buckets), FNNUE003 (8 mirrored king buckets x 8 output buckets),
 /// FNNUE004 (variable L1 up to 1536, Pairwise SCReLU, 8 mirrored king x 8 output buckets),
 /// and FNNUE005 (12 king buckets, 3,072 exact-square pawn/non-pawn threats, deep L2/L3 head).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct NnueWeights {
     pub l1_size: usize,
+    pub ft_stride: usize,
     pub king_buckets: usize,
     pub pairwise: bool,
     pub ft_biases: Box<[i16]>,
-    pub ft_weights: Box<[i16]>,
+    pub ft_weights: AlignedI16Slice,
     pub out_weights: Box<[i8]>,
     pub out_biases: [i32; OUTPUT_BUCKETS],
     pub threat_v5: bool,
     pub deep_head: Option<Box<DeepHeadV5>>,
     pub psqt_weights: Option<Box<[i32]>>,
 }
+
+impl PartialEq for NnueWeights {
+    fn eq(&self, other: &Self) -> bool {
+        if self.l1_size != other.l1_size
+            || self.king_buckets != other.king_buckets
+            || self.pairwise != other.pairwise
+            || self.ft_biases != other.ft_biases
+            || self.out_weights != other.out_weights
+            || self.out_biases != other.out_biases
+            || self.threat_v5 != other.threat_v5
+            || self.deep_head != other.deep_head
+            || self.psqt_weights != other.psqt_weights
+        {
+            return false;
+        }
+        let n_self = if self.ft_stride == 0 { 0 } else { self.ft_weights.len() / self.ft_stride };
+        let n_other = if other.ft_stride == 0 { 0 } else { other.ft_weights.len() / other.ft_stride };
+        if n_self != n_other {
+            return false;
+        }
+        (0..n_self).all(|f| self.ft_row(f) == other.ft_row(f))
+    }
+}
+
+impl Eq for NnueWeights {}
 
 /// Perspective-split L1 accumulator + incremental PSQT bypass refreshed or updated per move.
 #[repr(C, align(64))]
@@ -1526,13 +1683,13 @@ impl NnueWeights {
 
     #[inline]
     pub fn ft_row(&self, feature: usize) -> &[i16] {
-        let start = feature * self.l1_size;
+        let start = feature * self.ft_stride;
         &self.ft_weights[start..start + self.l1_size]
     }
 
     #[inline]
     pub fn ft_row_mut(&mut self, feature: usize) -> &mut [i16] {
-        let start = feature * self.l1_size;
+        let start = feature * self.ft_stride;
         &mut self.ft_weights[start..start + self.l1_size]
     }
 
@@ -1603,12 +1760,14 @@ impl NnueWeights {
     /// nonlinear synergies (bishop pair, castled shield, 7th-rank rooks, multi-piece forks)
     /// use thresholded SCReLU neurons.
     pub fn bootstrap() -> Self {
+        let ft_stride = ft_stride_for(L1_SIZE);
         let mut weights = NnueWeights {
             l1_size: L1_SIZE,
+            ft_stride,
             king_buckets: 1,
             pairwise: false,
             ft_biases: vec![0i16; L1_SIZE].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES * L1_SIZE].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES * ft_stride),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
@@ -1892,12 +2051,14 @@ impl NnueWeights {
     /// elementary chess principles (zero external engine weights or data).
     pub fn bootstrap_fast() -> Self {
         const L1_FAST: usize = 256;
+        let ft_stride = ft_stride_for(L1_FAST);
         let mut weights = NnueWeights {
             l1_size: L1_FAST,
+            ft_stride,
             king_buckets: 1,
             pairwise: false,
             ft_biases: vec![0i16; L1_FAST].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES * L1_FAST].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES * ft_stride),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_FAST].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
@@ -2854,8 +3015,54 @@ unsafe fn apply_deltas_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
+fn x86_simd_tier() -> u8 {
+    // 1 = scalar, 2 = avx2, 3 = avx512f+bw, 4 = avx512f+bw+vnni
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vnni"
+    ))]
+    {
+        return 4;
+    }
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        not(target_feature = "avx512vnni")
+    ))]
+    {
+        return 3;
+    }
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static TIER: AtomicU8 = AtomicU8::new(0);
+        let cached = TIER.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let detected = if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            if std::arch::is_x86_feature_detected!("avx512vnni") {
+                4
+            } else {
+                3
+            }
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            2
+        } else {
+            1
+        };
+        TIER.store(detected, Ordering::Relaxed);
+        detected
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
-unsafe fn apply_deltas_avx512(
+unsafe fn apply_deltas_avx512_pass(
     dst_ptr: *mut i16,
     src_ptr: *const i16,
     subs: &[*const i16],
@@ -2863,57 +3070,253 @@ unsafe fn apply_deltas_avx512(
     n: usize,
 ) {
     use std::arch::x86_64::{
-        _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_sub_epi16,
+        _MM_HINT_T0, _mm_prefetch, _mm512_add_epi16, _mm512_loadu_si512, _mm512_storeu_si512,
+        _mm512_sub_epi16,
     };
     debug_assert_eq!(n % 32, 0);
     let mut i = 0usize;
+
+    macro_rules! tile16_load {
+        ($p:expr, $base:expr) => {{
+            (
+                _mm512_loadu_si512($p.add($base).cast()),
+                _mm512_loadu_si512($p.add($base + 32).cast()),
+                _mm512_loadu_si512($p.add($base + 64).cast()),
+                _mm512_loadu_si512($p.add($base + 96).cast()),
+                _mm512_loadu_si512($p.add($base + 128).cast()),
+                _mm512_loadu_si512($p.add($base + 160).cast()),
+                _mm512_loadu_si512($p.add($base + 192).cast()),
+                _mm512_loadu_si512($p.add($base + 224).cast()),
+                _mm512_loadu_si512($p.add($base + 256).cast()),
+                _mm512_loadu_si512($p.add($base + 288).cast()),
+                _mm512_loadu_si512($p.add($base + 320).cast()),
+                _mm512_loadu_si512($p.add($base + 352).cast()),
+                _mm512_loadu_si512($p.add($base + 384).cast()),
+                _mm512_loadu_si512($p.add($base + 416).cast()),
+                _mm512_loadu_si512($p.add($base + 448).cast()),
+                _mm512_loadu_si512($p.add($base + 480).cast()),
+            )
+        }};
+    }
+    macro_rules! tile16_sub {
+        ($a:ident, $p:expr, $base:expr) => {{
+            $a.0 = _mm512_sub_epi16($a.0, _mm512_loadu_si512($p.add($base).cast()));
+            $a.1 = _mm512_sub_epi16($a.1, _mm512_loadu_si512($p.add($base + 32).cast()));
+            $a.2 = _mm512_sub_epi16($a.2, _mm512_loadu_si512($p.add($base + 64).cast()));
+            $a.3 = _mm512_sub_epi16($a.3, _mm512_loadu_si512($p.add($base + 96).cast()));
+            $a.4 = _mm512_sub_epi16($a.4, _mm512_loadu_si512($p.add($base + 128).cast()));
+            $a.5 = _mm512_sub_epi16($a.5, _mm512_loadu_si512($p.add($base + 160).cast()));
+            $a.6 = _mm512_sub_epi16($a.6, _mm512_loadu_si512($p.add($base + 192).cast()));
+            $a.7 = _mm512_sub_epi16($a.7, _mm512_loadu_si512($p.add($base + 224).cast()));
+            $a.8 = _mm512_sub_epi16($a.8, _mm512_loadu_si512($p.add($base + 256).cast()));
+            $a.9 = _mm512_sub_epi16($a.9, _mm512_loadu_si512($p.add($base + 288).cast()));
+            $a.10 = _mm512_sub_epi16($a.10, _mm512_loadu_si512($p.add($base + 320).cast()));
+            $a.11 = _mm512_sub_epi16($a.11, _mm512_loadu_si512($p.add($base + 352).cast()));
+            $a.12 = _mm512_sub_epi16($a.12, _mm512_loadu_si512($p.add($base + 384).cast()));
+            $a.13 = _mm512_sub_epi16($a.13, _mm512_loadu_si512($p.add($base + 416).cast()));
+            $a.14 = _mm512_sub_epi16($a.14, _mm512_loadu_si512($p.add($base + 448).cast()));
+            $a.15 = _mm512_sub_epi16($a.15, _mm512_loadu_si512($p.add($base + 480).cast()));
+        }};
+    }
+    macro_rules! tile16_add {
+        ($a:ident, $p:expr, $base:expr) => {{
+            $a.0 = _mm512_add_epi16($a.0, _mm512_loadu_si512($p.add($base).cast()));
+            $a.1 = _mm512_add_epi16($a.1, _mm512_loadu_si512($p.add($base + 32).cast()));
+            $a.2 = _mm512_add_epi16($a.2, _mm512_loadu_si512($p.add($base + 64).cast()));
+            $a.3 = _mm512_add_epi16($a.3, _mm512_loadu_si512($p.add($base + 96).cast()));
+            $a.4 = _mm512_add_epi16($a.4, _mm512_loadu_si512($p.add($base + 128).cast()));
+            $a.5 = _mm512_add_epi16($a.5, _mm512_loadu_si512($p.add($base + 160).cast()));
+            $a.6 = _mm512_add_epi16($a.6, _mm512_loadu_si512($p.add($base + 192).cast()));
+            $a.7 = _mm512_add_epi16($a.7, _mm512_loadu_si512($p.add($base + 224).cast()));
+            $a.8 = _mm512_add_epi16($a.8, _mm512_loadu_si512($p.add($base + 256).cast()));
+            $a.9 = _mm512_add_epi16($a.9, _mm512_loadu_si512($p.add($base + 288).cast()));
+            $a.10 = _mm512_add_epi16($a.10, _mm512_loadu_si512($p.add($base + 320).cast()));
+            $a.11 = _mm512_add_epi16($a.11, _mm512_loadu_si512($p.add($base + 352).cast()));
+            $a.12 = _mm512_add_epi16($a.12, _mm512_loadu_si512($p.add($base + 384).cast()));
+            $a.13 = _mm512_add_epi16($a.13, _mm512_loadu_si512($p.add($base + 416).cast()));
+            $a.14 = _mm512_add_epi16($a.14, _mm512_loadu_si512($p.add($base + 448).cast()));
+            $a.15 = _mm512_add_epi16($a.15, _mm512_loadu_si512($p.add($base + 480).cast()));
+        }};
+    }
+    macro_rules! tile16_store {
+        ($p:expr, $base:expr, $a:ident) => {{
+            _mm512_storeu_si512($p.add($base).cast(), $a.0);
+            _mm512_storeu_si512($p.add($base + 32).cast(), $a.1);
+            _mm512_storeu_si512($p.add($base + 64).cast(), $a.2);
+            _mm512_storeu_si512($p.add($base + 96).cast(), $a.3);
+            _mm512_storeu_si512($p.add($base + 128).cast(), $a.4);
+            _mm512_storeu_si512($p.add($base + 160).cast(), $a.5);
+            _mm512_storeu_si512($p.add($base + 192).cast(), $a.6);
+            _mm512_storeu_si512($p.add($base + 224).cast(), $a.7);
+            _mm512_storeu_si512($p.add($base + 256).cast(), $a.8);
+            _mm512_storeu_si512($p.add($base + 288).cast(), $a.9);
+            _mm512_storeu_si512($p.add($base + 320).cast(), $a.10);
+            _mm512_storeu_si512($p.add($base + 352).cast(), $a.11);
+            _mm512_storeu_si512($p.add($base + 384).cast(), $a.12);
+            _mm512_storeu_si512($p.add($base + 416).cast(), $a.13);
+            _mm512_storeu_si512($p.add($base + 448).cast(), $a.14);
+            _mm512_storeu_si512($p.add($base + 480).cast(), $a.15);
+        }};
+    }
+    macro_rules! prefetch_tile {
+        ($p:expr, $next:expr) => {{
+            _mm_prefetch::<_MM_HINT_T0>($p.add($next).cast());
+            _mm_prefetch::<_MM_HINT_T0>($p.add($next + 128).cast());
+            _mm_prefetch::<_MM_HINT_T0>($p.add($next + 256).cast());
+            _mm_prefetch::<_MM_HINT_T0>($p.add($next + 384).cast());
+        }};
+    }
+
     // SAFETY: `n` is a multiple of 32 and every source/destination pointer spans at least `n` elements.
     unsafe {
-        if subs.len() == 1 && adds.len() == 1 {
-            let sp = subs[0];
-            let ap = adds[0];
-            while i + 256 <= n {
-                macro_rules! step11 {
-                    ($off:expr) => {{
-                        let v = _mm512_loadu_si512(src_ptr.add(i + $off).cast());
-                        let v = _mm512_sub_epi16(v, _mm512_loadu_si512(sp.add(i + $off).cast()));
-                        let v = _mm512_add_epi16(v, _mm512_loadu_si512(ap.add(i + $off).cast()));
-                        _mm512_storeu_si512(dst_ptr.add(i + $off).cast(), v);
-                    }};
+        match (subs.len(), adds.len()) {
+            (1, 1) => {
+                let (s0, a0) = (subs[0], adds[0]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_add!(v, a0, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
                 }
-                step11!(0);
-                step11!(32);
-                step11!(64);
-                step11!(96);
-                step11!(128);
-                step11!(160);
-                step11!(192);
-                step11!(224);
-                i += 256;
             }
-        } else if subs.len() == 2 && adds.len() == 1 {
-            let sp0 = subs[0];
-            let sp1 = subs[1];
-            let ap = adds[0];
-            while i + 256 <= n {
-                macro_rules! step21 {
-                    ($off:expr) => {{
-                        let v = _mm512_loadu_si512(src_ptr.add(i + $off).cast());
-                        let v = _mm512_sub_epi16(v, _mm512_loadu_si512(sp0.add(i + $off).cast()));
-                        let v = _mm512_sub_epi16(v, _mm512_loadu_si512(sp1.add(i + $off).cast()));
-                        let v = _mm512_add_epi16(v, _mm512_loadu_si512(ap.add(i + $off).cast()));
-                        _mm512_storeu_si512(dst_ptr.add(i + $off).cast(), v);
-                    }};
+            (2, 1) => {
+                let (s0, s1, a0) = (subs[0], subs[1], adds[0]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(s1, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_sub!(v, s1, i);
+                    tile16_add!(v, a0, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
                 }
-                step21!(0);
-                step21!(32);
-                step21!(64);
-                step21!(96);
-                step21!(128);
-                step21!(160);
-                step21!(192);
-                step21!(224);
-                i += 256;
+            }
+            (1, 2) => {
+                let (s0, a0, a1) = (subs[0], adds[0], adds[1]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                        prefetch_tile!(a1, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_add!(v, a0, i);
+                    tile16_add!(v, a1, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
+            }
+            (2, 2) => {
+                let (s0, s1, a0, a1) = (subs[0], subs[1], adds[0], adds[1]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(s1, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                        prefetch_tile!(a1, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_sub!(v, s1, i);
+                    tile16_add!(v, a0, i);
+                    tile16_add!(v, a1, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
+            }
+            (3, 2) => {
+                let (s0, s1, s2, a0, a1) = (subs[0], subs[1], subs[2], adds[0], adds[1]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(s1, i + 512);
+                        prefetch_tile!(s2, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                        prefetch_tile!(a1, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_sub!(v, s1, i);
+                    tile16_sub!(v, s2, i);
+                    tile16_add!(v, a0, i);
+                    tile16_add!(v, a1, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
+            }
+            (2, 3) => {
+                let (s0, s1, a0, a1, a2) = (subs[0], subs[1], adds[0], adds[1], adds[2]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(s1, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                        prefetch_tile!(a1, i + 512);
+                        prefetch_tile!(a2, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_sub!(v, s1, i);
+                    tile16_add!(v, a0, i);
+                    tile16_add!(v, a1, i);
+                    tile16_add!(v, a2, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
+            }
+            (3, 3) => {
+                let (s0, s1, s2, a0, a1, a2) =
+                    (subs[0], subs[1], subs[2], adds[0], adds[1], adds[2]);
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        prefetch_tile!(s0, i + 512);
+                        prefetch_tile!(s1, i + 512);
+                        prefetch_tile!(s2, i + 512);
+                        prefetch_tile!(a0, i + 512);
+                        prefetch_tile!(a1, i + 512);
+                        prefetch_tile!(a2, i + 512);
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    tile16_sub!(v, s0, i);
+                    tile16_sub!(v, s1, i);
+                    tile16_sub!(v, s2, i);
+                    tile16_add!(v, a0, i);
+                    tile16_add!(v, a1, i);
+                    tile16_add!(v, a2, i);
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
+            }
+            _ => {
+                while i + 512 <= n {
+                    if i + 1024 <= n {
+                        for &sp in subs {
+                            prefetch_tile!(sp, i + 512);
+                        }
+                        for &ap in adds {
+                            prefetch_tile!(ap, i + 512);
+                        }
+                    }
+                    let mut v = tile16_load!(src_ptr, i);
+                    for &sp in subs {
+                        tile16_sub!(v, sp, i);
+                    }
+                    for &ap in adds {
+                        tile16_add!(v, ap, i);
+                    }
+                    tile16_store!(dst_ptr, i, v);
+                    i += 512;
+                }
             }
         }
         while i + 256 <= n {
@@ -2983,6 +3386,43 @@ unsafe fn apply_deltas_avx512(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn apply_deltas_avx512(
+    dst_ptr: *mut i16,
+    src_ptr: *const i16,
+    subs: &[*const i16],
+    adds: &[*const i16],
+    n: usize,
+) {
+    // Keep concurrent memory streams <= 6 per pass so Skylake-SP's 10 LFBs never thrash on heavy threat flips.
+    if subs.len() + adds.len() <= 6 {
+        // SAFETY: Same invariants as caller.
+        unsafe { apply_deltas_avx512_pass(dst_ptr, src_ptr, subs, adds, n) };
+        return;
+    }
+    let mut cur_src = src_ptr;
+    let mut s_off = 0usize;
+    let mut a_off = 0usize;
+    while s_off < subs.len() || a_off < adds.len() {
+        let s_take = (subs.len() - s_off).min(3);
+        let a_take = (adds.len() - a_off).min(6 - s_take);
+        // SAFETY: Slices are in-bounds and `dst_ptr`/`cur_src` span `n` elements.
+        unsafe {
+            apply_deltas_avx512_pass(
+                dst_ptr,
+                cur_src,
+                &subs[s_off..s_off + s_take],
+                &adds[a_off..a_off + a_take],
+                n,
+            );
+        }
+        cur_src = dst_ptr.cast_const();
+        s_off += s_take;
+        a_off += a_take;
+    }
+}
+
 #[inline]
 fn apply_psqt_deltas(
     psqt_dst: &mut [i32; OUTPUT_BUCKETS],
@@ -3030,26 +3470,22 @@ fn apply_feature_deltas(
     let n = dst.len();
     #[cfg(target_arch = "x86_64")]
     {
-        let use_avx512 = n.is_multiple_of(32)
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw");
-        let use_avx2 =
-            !use_avx512 && n.is_multiple_of(16) && std::arch::is_x86_feature_detected!("avx2");
+        let tier = x86_simd_tier();
+        let use_avx512 = tier >= 3 && n.is_multiple_of(32);
+        let use_avx2 = !use_avx512 && tier >= 2 && n.is_multiple_of(16);
         if use_avx512 || use_avx2 {
-            let mut sub_ptrs = [std::ptr::null::<i16>(); DELTA_BATCH_CAP];
-            let mut add_ptrs = [std::ptr::null::<i16>(); DELTA_BATCH_CAP];
-            for (dst_p, &feat) in sub_ptrs.iter_mut().zip(subs) {
+            let mut sub_ptrs = [std::mem::MaybeUninit::<*const i16>::uninit(); DELTA_BATCH_CAP];
+            let mut add_ptrs = [std::mem::MaybeUninit::<*const i16>::uninit(); DELTA_BATCH_CAP];
+            for (idx, &feat) in subs.iter().enumerate() {
                 let row = weights.ft_row(feat);
                 debug_assert_eq!(row.len(), n);
-                *dst_p = row.as_ptr();
+                sub_ptrs[idx].write(row.as_ptr());
             }
-            for (dst_p, &feat) in add_ptrs.iter_mut().zip(adds) {
+            for (idx, &feat) in adds.iter().enumerate() {
                 let row = weights.ft_row(feat);
                 debug_assert_eq!(row.len(), n);
-                *dst_p = row.as_ptr();
+                add_ptrs[idx].write(row.as_ptr());
             }
-            let s_ptrs = &sub_ptrs[..subs.len()];
-            let a_ptrs = &add_ptrs[..adds.len()];
             let dst_ptr = dst.as_mut_ptr();
             let src_ptr = match src {
                 Some(s) => {
@@ -3058,8 +3494,16 @@ fn apply_feature_deltas(
                 }
                 None => dst_ptr.cast_const(),
             };
-            // SAFETY: Pointers derive cleanly from validated slices of length `n`, and SIMD support was verified above.
+            // SAFETY: The first `subs.len()` / `adds.len()` entries were initialized above from validated slices of length `n`, and SIMD support was verified by `x86_simd_tier()`.
             unsafe {
+                let s_ptrs = std::slice::from_raw_parts(
+                    sub_ptrs.as_ptr().cast::<*const i16>(),
+                    subs.len(),
+                );
+                let a_ptrs = std::slice::from_raw_parts(
+                    add_ptrs.as_ptr().cast::<*const i16>(),
+                    adds.len(),
+                );
                 if use_avx512 {
                     apply_deltas_avx512(dst_ptr, src_ptr, s_ptrs, a_ptrs, n);
                 } else {
@@ -3800,25 +4244,49 @@ unsafe fn eval_deep_v5_avx512(
     bucket: usize,
 ) -> i32 {
     use std::arch::x86_64::{
-        _mm256_set1_epi16, _mm256_storeu_si256, _mm512_add_epi32, _mm512_cvtepi16_epi8,
-        _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_max_epi16,
-        _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16, _mm512_set1_epi32,
-        _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512, _mm512_test_epi32_mask,
+        _mm_add_epi16, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_set1_epi16,
+        _mm_shuffle_epi32, _mm_storeu_si128, _mm256_castsi256_ps, _mm256_castsi256_si128,
+        _mm256_cmpeq_epi32, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_movemask_ps,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_storeu_si256, _mm512_add_epi32,
+        _mm512_broadcast_i64x4, _mm512_castsi512_si256, _mm512_cvtepi16_epi8,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16,
+        _mm512_max_epi16, _mm512_min_epi16, _mm512_mulhrs_epi16, _mm512_set1_epi16,
+        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
     };
+
+    #[inline(always)]
+    unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
+        unsafe {
+            let lo = _mm256_castsi256_si128(v);
+            let hi = _mm256_extracti128_si256::<1>(v);
+            let sum4 = _mm_add_epi32(lo, hi);
+            let sum2 = _mm_add_epi32(sum4, _mm_shuffle_epi32::<0x4E>(sum4));
+            let sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32::<0xB1>(sum2));
+            _mm_cvtsi128_si32(sum1)
+        }
+    }
 
     let l1 = stm.len();
     debug_assert_eq!(ntm.len(), l1);
     debug_assert_eq!(l1 % 64, 0);
+    debug_assert!(l1 <= L1_MAX);
     let half = l1 / 2;
     let mut ft_out = AlignedActV5::uninit();
     let ft_ptr = ft_out.as_mut_ptr();
+    let mut nnz_buf = [0u16; L1_MAX / 4 + 16];
+    let nnz_ptr = nnz_buf.as_mut_ptr();
+    let mut nnz_cnt = 0usize;
     let mut acc0 = [0i32; L2_SIZE_V5];
 
-    // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, `l1 % 64 == 0`, and `0..l1` is initialized before read.
+    // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW; `nnz_buf` has 16 extra tail lanes.
     unsafe {
         let zero = _mm512_setzero_si512();
+        let zero256 = _mm256_setzero_si256();
         let qa_vec = _mm512_set1_epi16(QA as i16);
         let ones16 = _mm512_set1_epi16(1);
+        let step8 = _mm_set1_epi16(8);
+        let mut s_base = _mm_set1_epi16(0);
+        let mut n_base = _mm_set1_epi16((half >> 2) as i16);
 
         let stm_lo = stm.as_ptr();
         let stm_hi = stm.as_ptr().add(half);
@@ -3832,49 +4300,77 @@ unsafe fn eval_deep_v5_avx512(
             let s_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_lo.add(i).cast()), zero), qa_vec);
             let s_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(stm_hi.add(i).cast()), zero), qa_vec);
             let s_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(s_a), s_b);
-            _mm256_storeu_si256(out_stm.add(i).cast(), _mm512_cvtepi16_epi8(s_p));
+            let s_packed = _mm512_cvtepi16_epi8(s_p);
+            _mm256_storeu_si256(out_stm.add(i).cast(), s_packed);
+            let s_mask =
+                ((!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(s_packed, zero256))))
+                    & 0xFF) as usize;
+            let s_idx = _mm_add_epi16(
+                _mm_loadu_si128(NNZ_TABLE.as_ptr().add(s_mask).cast()),
+                s_base,
+            );
+            _mm_storeu_si128(nnz_ptr.add(nnz_cnt).cast(), s_idx);
+            nnz_cnt += s_mask.count_ones() as usize;
 
             let n_a = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_lo.add(i).cast()), zero), qa_vec);
             let n_b = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(ntm_hi.add(i).cast()), zero), qa_vec);
             let n_p = _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(n_a), n_b);
-            _mm256_storeu_si256(out_ntm.add(i).cast(), _mm512_cvtepi16_epi8(n_p));
+            let n_packed = _mm512_cvtepi16_epi8(n_p);
+            _mm256_storeu_si256(out_ntm.add(i).cast(), n_packed);
+            let n_mask =
+                ((!_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(n_packed, zero256))))
+                    & 0xFF) as usize;
+            let n_idx = _mm_add_epi16(
+                _mm_loadu_si128(NNZ_TABLE.as_ptr().add(n_mask).cast()),
+                n_base,
+            );
+            _mm_storeu_si128(nnz_ptr.add(nnz_cnt).cast(), n_idx);
+            nnz_cnt += n_mask.count_ones() as usize;
 
+            s_base = _mm_add_epi16(s_base, step8);
+            n_base = _mm_add_epi16(n_base, step8);
             i += 32;
         }
 
-        let mut acc0_vec = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
-        let fc0_b = head.fc0_bucket(bucket, l1);
+        let mut acc0_a = _mm512_loadu_si512(head.fc0_biases[bucket].as_ptr().cast());
+        let mut acc0_b = zero;
+        let mut acc0_c = zero;
+        let mut acc0_d = zero;
+        let fc0_ptr = head.fc0_bucket(bucket, l1).as_ptr();
         let chunk_ptr = ft_ptr.cast::<u32>();
-        let n_chunks = l1 / 4;
-        let mut g = 0usize;
-        while g + 16 <= n_chunks {
-            let v_chunks = _mm512_loadu_si512(chunk_ptr.add(g).cast());
-            let mut nz_mask = _mm512_test_epi32_mask(v_chunks, v_chunks);
-            while nz_mask != 0 {
-                let bit = nz_mask.trailing_zeros() as usize;
-                nz_mask &= nz_mask - 1;
-                let c = g + bit;
-                let chunk = chunk_ptr.add(c).read();
-                let u_vec = _mm512_set1_epi32(chunk as i32);
-                let w_ptr = fc0_b.as_ptr().add(c * 64);
-                let p = _mm512_maddubs_epi16(u_vec, _mm512_loadu_si512(w_ptr.cast()));
-                acc0_vec = _mm512_add_epi32(acc0_vec, _mm512_madd_epi16(p, ones16));
-            }
-            g += 16;
+        let mut k = 0usize;
+        while k + 3 < nnz_cnt {
+            let c0 = *nnz_ptr.add(k) as usize;
+            let c1 = *nnz_ptr.add(k + 1) as usize;
+            let c2 = *nnz_ptr.add(k + 2) as usize;
+            let c3 = *nnz_ptr.add(k + 3) as usize;
+            let u0 = _mm512_set1_epi32(chunk_ptr.add(c0).read() as i32);
+            let u1 = _mm512_set1_epi32(chunk_ptr.add(c1).read() as i32);
+            let u2 = _mm512_set1_epi32(chunk_ptr.add(c2).read() as i32);
+            let u3 = _mm512_set1_epi32(chunk_ptr.add(c3).read() as i32);
+            let p0 = _mm512_maddubs_epi16(u0, _mm512_loadu_si512(fc0_ptr.add(c0 * 64).cast()));
+            let p1 = _mm512_maddubs_epi16(u1, _mm512_loadu_si512(fc0_ptr.add(c1 * 64).cast()));
+            let p2 = _mm512_maddubs_epi16(u2, _mm512_loadu_si512(fc0_ptr.add(c2 * 64).cast()));
+            let p3 = _mm512_maddubs_epi16(u3, _mm512_loadu_si512(fc0_ptr.add(c3 * 64).cast()));
+            acc0_a = _mm512_add_epi32(acc0_a, _mm512_madd_epi16(p0, ones16));
+            acc0_b = _mm512_add_epi32(acc0_b, _mm512_madd_epi16(p1, ones16));
+            acc0_c = _mm512_add_epi32(acc0_c, _mm512_madd_epi16(p2, ones16));
+            acc0_d = _mm512_add_epi32(acc0_d, _mm512_madd_epi16(p3, ones16));
+            k += 4;
         }
-        for c in g..n_chunks {
-            let chunk = chunk_ptr.add(c).read();
-            if chunk == 0 {
-                continue;
-            }
-            let u_vec = _mm512_set1_epi32(chunk as i32);
-            let w_ptr = fc0_b.as_ptr().add(c * 64);
-            let p = _mm512_maddubs_epi16(u_vec, _mm512_loadu_si512(w_ptr.cast()));
-            acc0_vec = _mm512_add_epi32(acc0_vec, _mm512_madd_epi16(p, ones16));
+        acc0_a = _mm512_add_epi32(
+            _mm512_add_epi32(acc0_a, acc0_b),
+            _mm512_add_epi32(acc0_c, acc0_d),
+        );
+        while k < nnz_cnt {
+            let c = *nnz_ptr.add(k) as usize;
+            let u = _mm512_set1_epi32(chunk_ptr.add(c).read() as i32);
+            let p = _mm512_maddubs_epi16(u, _mm512_loadu_si512(fc0_ptr.add(c * 64).cast()));
+            acc0_a = _mm512_add_epi32(acc0_a, _mm512_madd_epi16(p, ones16));
+            k += 1;
         }
-        _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_vec);
+        _mm512_storeu_si512(acc0.as_mut_ptr().cast(), acc0_a);
 
-        let ones16_256 = _mm256_set1_epi16(1);
         let skip = acc0[15];
         let mut h1 = [0u8; 32];
         for j in 0..15 {
@@ -3882,12 +4378,22 @@ unsafe fn eval_deep_v5_avx512(
             h1[j] = t as u8;
             h1[15 + j] = ((t * t + Q_ACT_V5 / 2) / Q_ACT_V5) as u8;
         }
+        let h1_256 = _mm256_loadu_si256(h1.as_ptr().cast());
+        let h1_512 = _mm512_broadcast_i64x4(h1_256);
+        let fc1_ptr = head.fc1_weights[bucket].as_ptr().cast::<i8>();
         let mut h2 = [0u8; L3_SIZE_V5];
-        for m in 0..L3_SIZE_V5 {
-            let acc1 = head.fc1_biases[bucket][m]
-                + dot_u8_i8_32_avx2(&h1, &head.fc1_weights[bucket][m], ones16_256);
-            h2[m] = ((acc1 + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+        let mut m = 0usize;
+        while m < L3_SIZE_V5 {
+            let w_pair = _mm512_loadu_si512(fc1_ptr.add(m * 32).cast());
+            let dp = _mm512_madd_epi16(_mm512_maddubs_epi16(h1_512, w_pair), ones16);
+            let acc_lo = head.fc1_biases[bucket][m] + hsum_epi32_256(_mm512_castsi512_si256(dp));
+            let acc_hi = head.fc1_biases[bucket][m + 1]
+                + hsum_epi32_256(_mm512_extracti64x4_epi64::<1>(dp));
+            h2[m] = ((acc_lo + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            h2[m + 1] = ((acc_hi + 32) >> 6).clamp(0, Q_ACT_V5) as u8;
+            m += 2;
         }
+        let ones16_256 = _mm256_set1_epi16(1);
         let fc2 = head.fc2_biases[bucket]
             + dot_u8_i8_32_avx2(&h2, &head.fc2_weights[bucket], ones16_256);
         scale_deep_v5_i64((fc2 as i64) + (skip as i64))
@@ -4064,20 +4570,22 @@ fn eval_deep_v5_dispatch(
     #[cfg(target_arch = "x86_64")]
     {
         let l1 = stm.len();
-        if l1.is_multiple_of(64)
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-        {
-            if std::arch::is_x86_feature_detected!("avx512vnni") {
-                // SAFETY: CPU feature detection verified AVX-512F, AVX-512BW, and AVX-512 VNNI, and `l1 % 64 == 0`.
-                return unsafe { eval_deep_v5_avx512vnni(stm, ntm, head, bucket) };
+        if l1.is_multiple_of(64) {
+            match x86_simd_tier() {
+                4 => {
+                    // SAFETY: `x86_simd_tier() == 4` verified AVX-512F, AVX-512BW, and AVX-512 VNNI, and `l1 % 64 == 0`.
+                    return unsafe { eval_deep_v5_avx512vnni(stm, ntm, head, bucket) };
+                }
+                3 => {
+                    // SAFETY: `x86_simd_tier() == 3` verified AVX-512F and AVX-512BW, and `l1 % 64 == 0`.
+                    return unsafe { eval_deep_v5_avx512(stm, ntm, head, bucket) };
+                }
+                2 => {
+                    // SAFETY: `x86_simd_tier() == 2` verified AVX2 and `l1 % 64 == 0`.
+                    return unsafe { eval_deep_v5_avx2(stm, ntm, head, bucket) };
+                }
+                _ => {}
             }
-            // SAFETY: CPU feature detection verified AVX-512F and AVX-512BW, and `l1 % 64 == 0`.
-            return unsafe { eval_deep_v5_avx512(stm, ntm, head, bucket) };
-        }
-        if l1.is_multiple_of(64) && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: CPU feature detection verified AVX2 and `l1 % 64 == 0`.
-            return unsafe { eval_deep_v5_avx2(stm, ntm, head, bucket) };
         }
     }
     eval_deep_v5_scalar(stm, ntm, head, bucket)
@@ -4126,8 +4634,9 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
             || expected_features == 0
             || !(64..=L1_MAX).contains(&l1)
             || !l1.is_multiple_of(64)
+            || weights.ft_stride < l1
             || weights.ft_biases.len() != l1
-            || weights.ft_weights.len() != expected_features * l1
+            || weights.ft_weights.len() != expected_features * weights.ft_stride
             || head.fc0_weights.len() != OUTPUT_BUCKETS * l1 * L2_SIZE_V5
             || (is_v6
                 && weights
@@ -4169,8 +4678,10 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
         for &v in weights.ft_biases.iter() {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        for &v in weights.ft_weights.iter() {
-            buf.extend_from_slice(&v.to_le_bytes());
+        for feat in 0..expected_features {
+            for &v in weights.ft_row(feat) {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
         if is_v6 {
             if let Some(psqt_w) = weights.psqt_weights.as_deref() {
@@ -4239,8 +4750,10 @@ pub fn write_nnue_file(path: impl AsRef<Path>, weights: &NnueWeights) -> io::Res
     for &v in weights.ft_biases.iter() {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    for &v in weights.ft_weights.iter() {
-        buf.extend_from_slice(&v.to_le_bytes());
+    for feat in 0..num_features {
+        for &v in weights.ft_row(feat) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
     for &v in weights.out_weights.iter() {
         buf.push(v as u8);
@@ -4380,15 +4893,19 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
     }
 
     let mut ft_biases = vec![0i16; l1_size].into_boxed_slice();
-    let mut ft_weights = vec![0i16; expected_features * l1_size].into_boxed_slice();
+    let ft_stride = ft_stride_for(l1_size);
+    let mut ft_weights = AlignedI16Slice::zeroed(expected_features * ft_stride);
     let mut off = HEADER_LEN;
     for v in ft_biases.iter_mut() {
         *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
         off += 2;
     }
-    for v in ft_weights.iter_mut() {
-        *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
-        off += 2;
+    for feat in 0..expected_features {
+        let row = &mut ft_weights[feat * ft_stride..feat * ft_stride + l1_size];
+        for v in row.iter_mut() {
+            *v = i16::from_le_bytes([buf[off], buf[off + 1]]);
+            off += 2;
+        }
     }
 
     if format_ver >= 5 {
@@ -4437,6 +4954,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
         }
         return Ok(NnueWeights {
             l1_size,
+            ft_stride,
             king_buckets,
             pairwise,
             ft_biases,
@@ -4458,6 +4976,7 @@ pub fn load_nnue_file(path: impl AsRef<Path>) -> io::Result<NnueWeights> {
 
     let mut weights = NnueWeights {
         l1_size,
+        ft_stride,
         king_buckets,
         pairwise,
         ft_biases,
@@ -4574,12 +5093,14 @@ mod v3_tests {
 
     #[test]
     fn fnnue_v3_incremental_matches_refresh_and_scalar_across_king_buckets() {
+        let ft_stride = ft_stride_for(L1_SIZE);
         let mut weights = NnueWeights {
             l1_size: L1_SIZE,
+            ft_stride,
             king_buckets: KING_BUCKETS,
             pairwise: false,
             ft_biases: vec![0i16; L1_SIZE].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES_V3 * L1_SIZE].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES_V3 * ft_stride),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * L1_SIZE].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
@@ -4653,12 +5174,14 @@ mod v3_tests {
     fn fnnue_v4_pairwise_1536_incremental_simd_and_roundtrip() {
         let l1 = L1_MAX;
         let out_w = l1 / 2;
+        let ft_stride = ft_stride_for(l1);
         let mut weights = NnueWeights {
             l1_size: l1,
+            ft_stride,
             king_buckets: KING_BUCKETS,
             pairwise: true,
             ft_biases: vec![0i16; l1].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES_V3 * ft_stride),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
@@ -4727,12 +5250,14 @@ mod v3_tests {
     fn fnnue_v4_finny_cached_refresh_matches_fresh_across_multi_ply_crossings() {
         let l1 = L1_MAX;
         let out_w = l1 / 2;
+        let ft_stride = ft_stride_for(l1);
         let mut weights = NnueWeights {
             l1_size: l1,
+            ft_stride,
             king_buckets: KING_BUCKETS,
             pairwise: true,
             ft_biases: vec![0i16; l1].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES_V3 * l1].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES_V3 * ft_stride),
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * out_w].into_boxed_slice(),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: false,
@@ -4874,12 +5399,14 @@ mod v3_tests {
             fc2_biases,
         });
 
+        let ft_stride = ft_stride_for(l1);
         let mut weights = NnueWeights {
             l1_size: l1,
+            ft_stride,
             king_buckets: KING_BUCKETS_V5,
             pairwise: true,
             ft_biases: vec![0i16; l1].into_boxed_slice(),
-            ft_weights: vec![0i16; NUM_FEATURES_V5 * l1].into_boxed_slice(),
+            ft_weights: AlignedI16Slice::zeroed(NUM_FEATURES_V5 * ft_stride),
             out_weights: Box::new([]),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: true,
@@ -5340,10 +5867,11 @@ mod v3_tests {
         let ft_biases = vec![7i16; l1].into_boxed_slice();
         let weights = NnueWeights {
             l1_size: l1,
+            ft_stride: l1,
             king_buckets: KING_BUCKETS_V5,
             pairwise: true,
             threat_v5: true,
-            ft_weights: ft_weights.into_boxed_slice(),
+            ft_weights: ft_weights.into(),
             ft_biases,
             out_weights: vec![0i8; OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
             out_biases: [0i32; OUTPUT_BUCKETS],
@@ -5455,10 +5983,11 @@ mod v3_tests {
 
         let weights = NnueWeights {
             l1_size: l1,
+            ft_stride: l1,
             king_buckets: KING_BUCKETS_V6,
             pairwise: true,
             ft_biases,
-            ft_weights,
+            ft_weights: ft_weights.into(),
             out_weights: Box::new([]),
             out_biases: [0; OUTPUT_BUCKETS],
             threat_v5: true,
@@ -5539,6 +6068,119 @@ mod v3_tests {
                 let mut next_acc = Accumulator::default();
                 next_acc.update_from_cached(&acc_inc, &prev, mv, &pos, &loaded, &mut finny);
                 acc_inc = next_acc;
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_aligned_strided_deltas_and_deep_eval_parity() {
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state
+        };
+
+        for l1 in [512usize, 1024, 1536, 3072] {
+            let ft_stride = ft_stride_for(l1);
+            assert_eq!(ft_stride, l1 + 32);
+            let num_feat = 32usize;
+            let mut ft_weights = AlignedI16Slice::zeroed(num_feat * ft_stride);
+            assert_eq!(ft_weights.as_ptr() as usize % 64, 0, "FT table must be 64B-aligned");
+            for f in 0..num_feat {
+                let row = &mut ft_weights[f * ft_stride..f * ft_stride + l1];
+                assert_eq!(row.as_ptr() as usize % 64, 0, "each FT row must be 64B-aligned");
+                for v in row.iter_mut() {
+                    *v = ((next_u64() % 201) as i16) - 100;
+                }
+            }
+            let weights = NnueWeights {
+                l1_size: l1,
+                ft_stride,
+                king_buckets: KING_BUCKETS_V5,
+                pairwise: true,
+                ft_biases: vec![0i16; l1].into_boxed_slice(),
+                ft_weights,
+                out_weights: Box::new([]),
+                out_biases: [0; OUTPUT_BUCKETS],
+                threat_v5: true,
+                deep_head: None,
+                psqt_weights: None,
+            };
+
+            let mut src = vec![0i16; l1];
+            for v in &mut src {
+                *v = ((next_u64() % 401) as i16) - 200;
+            }
+            let cases: &[(&[usize], &[usize])] = &[
+                (&[], &[]),
+                (&[0], &[1]),
+                (&[0, 2], &[3]),
+                (&[1], &[2, 4]),
+                (&[0, 3], &[5, 6]),
+                (&[0, 1, 2], &[3, 4]),
+                (&[0, 1], &[2, 3, 4]),
+                (&[0, 1, 2], &[3, 4, 5]),
+                (&[0, 1, 2, 3, 4, 5, 6], &[7, 8, 9, 10, 11]),
+            ];
+            for &(subs, adds) in cases {
+                let mut got = vec![0i16; l1];
+                let mut ref_out = vec![0i16; l1];
+                let mut psqt_g = [0i32; OUTPUT_BUCKETS];
+                let psqt_r = [0i32; OUTPUT_BUCKETS];
+                apply_feature_deltas(&mut got, Some(&src), &mut psqt_g, None, subs, adds, &weights);
+                apply_deltas_scalar(&mut ref_out, Some(&src), subs, adds, &weights);
+                assert_eq!(got, ref_out, "delta mismatch l1={l1} subs={} adds={}", subs.len(), adds.len());
+
+                // In-place update parity.
+                let mut got_ip = src.clone();
+                let mut ref_ip = src.clone();
+                apply_feature_deltas(&mut got_ip, None, &mut psqt_g, None, subs, adds, &weights);
+                apply_deltas_scalar(&mut ref_ip, None, subs, adds, &weights);
+                assert_eq!(got_ip, ref_ip, "in-place delta mismatch l1={l1}");
+                assert_eq!(psqt_g, psqt_r);
+            }
+
+            // Deep head SIMD vs scalar oracle parity across all 8 output buckets.
+            let mut fc0_weights = vec![0i8; OUTPUT_BUCKETS * l1 * L2_SIZE_V5].into_boxed_slice();
+            for v in fc0_weights.iter_mut() {
+                *v = ((next_u64() % 97) as i32 - 48) as i8;
+            }
+            let mut fc0_biases = [[0i32; L2_SIZE_V5]; OUTPUT_BUCKETS];
+            let mut fc1_weights = [[[0i8; 32]; L3_SIZE_V5]; OUTPUT_BUCKETS];
+            let mut fc1_biases = [[0i32; L3_SIZE_V5]; OUTPUT_BUCKETS];
+            let mut fc2_weights = [[0i8; L3_SIZE_V5]; OUTPUT_BUCKETS];
+            let mut fc2_biases = [0i32; OUTPUT_BUCKETS];
+            for b in 0..OUTPUT_BUCKETS {
+                for j in 0..L2_SIZE_V5 {
+                    fc0_biases[b][j] = ((next_u64() % 2048) as i32) - 1024;
+                }
+                for m in 0..L3_SIZE_V5 {
+                    fc1_biases[b][m] = ((next_u64() % 1024) as i32) - 512;
+                    fc2_weights[b][m] = ((next_u64() % 81) as i32 - 40) as i8;
+                    for k in 0..30 {
+                        fc1_weights[b][m][k] = ((next_u64() % 81) as i32 - 40) as i8;
+                    }
+                }
+                fc2_biases[b] = ((next_u64() % 1024) as i32) - 512;
+            }
+            let head = DeepHeadV5 {
+                fc0_weights,
+                fc0_biases,
+                fc1_weights,
+                fc1_biases,
+                fc2_weights,
+                fc2_biases,
+            };
+            let mut stm = vec![0i16; l1];
+            let mut ntm = vec![0i16; l1];
+            for idx in 0..l1 {
+                stm[idx] = if (idx & 3) == 0 { -80 } else { ((next_u64() % 340) as i16) - 60 };
+                ntm[idx] = if (idx & 3) == 1 { -70 } else { ((next_u64() % 340) as i16) - 60 };
+            }
+            for b in 0..OUTPUT_BUCKETS {
+                let want = eval_deep_v5_scalar(&stm, &ntm, &head, b);
+                let got = eval_deep_v5_dispatch(&stm, &ntm, &head, b);
+                assert_eq!(got, want, "deep eval dispatch mismatch l1={l1} bucket={b}");
             }
         }
     }

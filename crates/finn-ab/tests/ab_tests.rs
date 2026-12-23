@@ -681,10 +681,11 @@ fn finny_table_matches_fresh_refresh_across_king_buckets() {
     }
     let v4_weights = NnueWeights {
         l1_size: l1,
+        ft_stride: l1,
         king_buckets: finn_ab::nnue::KING_BUCKETS,
         pairwise: true,
         ft_biases: ft_biases.into_boxed_slice(),
-        ft_weights: ft_weights.into_boxed_slice(),
+        ft_weights: ft_weights.into(),
         out_weights: vec![1i8; finn_ab::nnue::OUTPUT_BUCKETS * 2 * (l1 / 2)].into_boxed_slice(),
         out_biases: [0; finn_ab::nnue::OUTPUT_BUCKETS],
         threat_v5: false,

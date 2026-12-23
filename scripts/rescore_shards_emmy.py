@@ -290,14 +290,20 @@ def main() -> int:
     parser.add_argument("--max-kl", type=float, default=1e-3)
     parser.add_argument("--emmy-timeout-s", type=int, default=120)
     parser.add_argument("--max-shards", type=int, default=0)
+    parser.add_argument("--shard-mod", type=int, default=1)
+    parser.add_argument("--shard-rem", type=int, default=0)
     parser.add_argument("--check-mirror-bias", action="store_true")
     parser.add_argument("--report-json", type=Path, default=None)
     args = parser.parse_args()
+    if args.shard_mod < 1 or not (0 <= args.shard_rem < args.shard_mod):
+        raise SystemExit(f"Invalid --shard-mod={args.shard_mod} --shard-rem={args.shard_rem}")
 
     # e1 (file=4, mirrored=True) and c1 (file=2, mirrored=False) verify exact un-mirroring.
     _verify_fen_decode("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", mirrored=True, expect_stm_king_sq=4)
     _verify_fen_decode("2kr3r/pppp1ppp/8/8/8/8/PPPP1PPP/2KR3R w - - 0 1", mirrored=False, expect_stm_king_sq=2)
     stm_files = sorted(args.in_dir.glob("*_stm_idx.npy"))
+    if args.shard_mod > 1:
+        stm_files = [p for idx, p in enumerate(stm_files) if idx % args.shard_mod == args.shard_rem]
     if args.max_shards > 0:
         stm_files = stm_files[: args.max_shards]
     if not stm_files:
