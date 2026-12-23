@@ -3319,44 +3319,157 @@ unsafe fn apply_deltas_avx512_pass(
                 }
             }
         }
-        while i + 256 <= n {
-            let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
-            let mut a1 = _mm512_loadu_si512(src_ptr.add(i + 32).cast());
-            let mut a2 = _mm512_loadu_si512(src_ptr.add(i + 64).cast());
-            let mut a3 = _mm512_loadu_si512(src_ptr.add(i + 96).cast());
-            let mut a4 = _mm512_loadu_si512(src_ptr.add(i + 128).cast());
-            let mut a5 = _mm512_loadu_si512(src_ptr.add(i + 160).cast());
-            let mut a6 = _mm512_loadu_si512(src_ptr.add(i + 192).cast());
-            let mut a7 = _mm512_loadu_si512(src_ptr.add(i + 224).cast());
-            for &sp in subs {
-                a0 = _mm512_sub_epi16(a0, _mm512_loadu_si512(sp.add(i).cast()));
-                a1 = _mm512_sub_epi16(a1, _mm512_loadu_si512(sp.add(i + 32).cast()));
-                a2 = _mm512_sub_epi16(a2, _mm512_loadu_si512(sp.add(i + 64).cast()));
-                a3 = _mm512_sub_epi16(a3, _mm512_loadu_si512(sp.add(i + 96).cast()));
-                a4 = _mm512_sub_epi16(a4, _mm512_loadu_si512(sp.add(i + 128).cast()));
-                a5 = _mm512_sub_epi16(a5, _mm512_loadu_si512(sp.add(i + 160).cast()));
-                a6 = _mm512_sub_epi16(a6, _mm512_loadu_si512(sp.add(i + 192).cast()));
-                a7 = _mm512_sub_epi16(a7, _mm512_loadu_si512(sp.add(i + 224).cast()));
+        macro_rules! tile8_load {
+            ($p:expr, $base:expr) => {{
+                (
+                    _mm512_loadu_si512($p.add($base).cast()),
+                    _mm512_loadu_si512($p.add($base + 32).cast()),
+                    _mm512_loadu_si512($p.add($base + 64).cast()),
+                    _mm512_loadu_si512($p.add($base + 96).cast()),
+                    _mm512_loadu_si512($p.add($base + 128).cast()),
+                    _mm512_loadu_si512($p.add($base + 160).cast()),
+                    _mm512_loadu_si512($p.add($base + 192).cast()),
+                    _mm512_loadu_si512($p.add($base + 224).cast()),
+                )
+            }};
+        }
+        macro_rules! tile8_sub {
+            ($a:ident, $p:expr, $base:expr) => {{
+                $a.0 = _mm512_sub_epi16($a.0, _mm512_loadu_si512($p.add($base).cast()));
+                $a.1 = _mm512_sub_epi16($a.1, _mm512_loadu_si512($p.add($base + 32).cast()));
+                $a.2 = _mm512_sub_epi16($a.2, _mm512_loadu_si512($p.add($base + 64).cast()));
+                $a.3 = _mm512_sub_epi16($a.3, _mm512_loadu_si512($p.add($base + 96).cast()));
+                $a.4 = _mm512_sub_epi16($a.4, _mm512_loadu_si512($p.add($base + 128).cast()));
+                $a.5 = _mm512_sub_epi16($a.5, _mm512_loadu_si512($p.add($base + 160).cast()));
+                $a.6 = _mm512_sub_epi16($a.6, _mm512_loadu_si512($p.add($base + 192).cast()));
+                $a.7 = _mm512_sub_epi16($a.7, _mm512_loadu_si512($p.add($base + 224).cast()));
+            }};
+        }
+        macro_rules! tile8_add {
+            ($a:ident, $p:expr, $base:expr) => {{
+                $a.0 = _mm512_add_epi16($a.0, _mm512_loadu_si512($p.add($base).cast()));
+                $a.1 = _mm512_add_epi16($a.1, _mm512_loadu_si512($p.add($base + 32).cast()));
+                $a.2 = _mm512_add_epi16($a.2, _mm512_loadu_si512($p.add($base + 64).cast()));
+                $a.3 = _mm512_add_epi16($a.3, _mm512_loadu_si512($p.add($base + 96).cast()));
+                $a.4 = _mm512_add_epi16($a.4, _mm512_loadu_si512($p.add($base + 128).cast()));
+                $a.5 = _mm512_add_epi16($a.5, _mm512_loadu_si512($p.add($base + 160).cast()));
+                $a.6 = _mm512_add_epi16($a.6, _mm512_loadu_si512($p.add($base + 192).cast()));
+                $a.7 = _mm512_add_epi16($a.7, _mm512_loadu_si512($p.add($base + 224).cast()));
+            }};
+        }
+        macro_rules! tile8_store {
+            ($p:expr, $base:expr, $a:ident) => {{
+                _mm512_storeu_si512($p.add($base).cast(), $a.0);
+                _mm512_storeu_si512($p.add($base + 32).cast(), $a.1);
+                _mm512_storeu_si512($p.add($base + 64).cast(), $a.2);
+                _mm512_storeu_si512($p.add($base + 96).cast(), $a.3);
+                _mm512_storeu_si512($p.add($base + 128).cast(), $a.4);
+                _mm512_storeu_si512($p.add($base + 160).cast(), $a.5);
+                _mm512_storeu_si512($p.add($base + 192).cast(), $a.6);
+                _mm512_storeu_si512($p.add($base + 224).cast(), $a.7);
+            }};
+        }
+        if i + 256 <= n {
+            match (subs.len(), adds.len()) {
+                (1, 1) => {
+                    let (s0, a0) = (subs[0], adds[0]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_add!(v, a0, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (2, 1) => {
+                    let (s0, s1, a0) = (subs[0], subs[1], adds[0]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_sub!(v, s1, i);
+                        tile8_add!(v, a0, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (1, 2) => {
+                    let (s0, a0, a1) = (subs[0], adds[0], adds[1]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_add!(v, a0, i);
+                        tile8_add!(v, a1, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (2, 2) => {
+                    let (s0, s1, a0, a1) = (subs[0], subs[1], adds[0], adds[1]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_sub!(v, s1, i);
+                        tile8_add!(v, a0, i);
+                        tile8_add!(v, a1, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (3, 2) => {
+                    let (s0, s1, s2, a0, a1) = (subs[0], subs[1], subs[2], adds[0], adds[1]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_sub!(v, s1, i);
+                        tile8_sub!(v, s2, i);
+                        tile8_add!(v, a0, i);
+                        tile8_add!(v, a1, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (2, 3) => {
+                    let (s0, s1, a0, a1, a2) = (subs[0], subs[1], adds[0], adds[1], adds[2]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_sub!(v, s1, i);
+                        tile8_add!(v, a0, i);
+                        tile8_add!(v, a1, i);
+                        tile8_add!(v, a2, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                (3, 3) => {
+                    let (s0, s1, s2, a0, a1, a2) =
+                        (subs[0], subs[1], subs[2], adds[0], adds[1], adds[2]);
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        tile8_sub!(v, s0, i);
+                        tile8_sub!(v, s1, i);
+                        tile8_sub!(v, s2, i);
+                        tile8_add!(v, a0, i);
+                        tile8_add!(v, a1, i);
+                        tile8_add!(v, a2, i);
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
+                _ => {
+                    while i + 256 <= n {
+                        let mut v = tile8_load!(src_ptr, i);
+                        for &sp in subs {
+                            tile8_sub!(v, sp, i);
+                        }
+                        for &ap in adds {
+                            tile8_add!(v, ap, i);
+                        }
+                        tile8_store!(dst_ptr, i, v);
+                        i += 256;
+                    }
+                }
             }
-            for &ap in adds {
-                a0 = _mm512_add_epi16(a0, _mm512_loadu_si512(ap.add(i).cast()));
-                a1 = _mm512_add_epi16(a1, _mm512_loadu_si512(ap.add(i + 32).cast()));
-                a2 = _mm512_add_epi16(a2, _mm512_loadu_si512(ap.add(i + 64).cast()));
-                a3 = _mm512_add_epi16(a3, _mm512_loadu_si512(ap.add(i + 96).cast()));
-                a4 = _mm512_add_epi16(a4, _mm512_loadu_si512(ap.add(i + 128).cast()));
-                a5 = _mm512_add_epi16(a5, _mm512_loadu_si512(ap.add(i + 160).cast()));
-                a6 = _mm512_add_epi16(a6, _mm512_loadu_si512(ap.add(i + 192).cast()));
-                a7 = _mm512_add_epi16(a7, _mm512_loadu_si512(ap.add(i + 224).cast()));
-            }
-            _mm512_storeu_si512(dst_ptr.add(i).cast(), a0);
-            _mm512_storeu_si512(dst_ptr.add(i + 32).cast(), a1);
-            _mm512_storeu_si512(dst_ptr.add(i + 64).cast(), a2);
-            _mm512_storeu_si512(dst_ptr.add(i + 96).cast(), a3);
-            _mm512_storeu_si512(dst_ptr.add(i + 128).cast(), a4);
-            _mm512_storeu_si512(dst_ptr.add(i + 160).cast(), a5);
-            _mm512_storeu_si512(dst_ptr.add(i + 192).cast(), a6);
-            _mm512_storeu_si512(dst_ptr.add(i + 224).cast(), a7);
-            i += 256;
         }
         while i + 64 <= n {
             let mut a0 = _mm512_loadu_si512(src_ptr.add(i).cast());
@@ -5770,6 +5883,87 @@ mod v3_tests {
                 apply_deltas_avx2(got.as_mut_ptr(), src.as_ptr(), &sub_ptrs, &add_ptrs, n);
             }
             assert_eq!(got, expected, "AVX2 delta parity mismatch at n={n}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn oracle_apply_deltas_avx512_parity() {
+        if !(std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw"))
+        {
+            return;
+        }
+        let shapes = [
+            (0usize, 1usize),
+            (1, 0),
+            (1, 1),
+            (2, 1),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (2, 3),
+            (3, 3),
+            (1, 3),
+            (3, 1),
+            (DELTA_BATCH_CAP, DELTA_BATCH_CAP),
+        ];
+        // Exercise L1=768 (512 + 256 specialized tail), pure 256, and general 32-aligned widths.
+        for &n in &[32usize, 64, 256, 320, 512, 768, 1024, 2048] {
+            let src: Vec<i16> = (0..n).map(|i| ((i * 73 + 17) % 1024) as i16 - 512).collect();
+            let sub_rows: Vec<Vec<i16>> = (0..DELTA_BATCH_CAP)
+                .map(|r| (0..n).map(|i| (((i + r * 19) * 31) % 256) as i16 - 128).collect())
+                .collect();
+            let add_rows: Vec<Vec<i16>> = (0..DELTA_BATCH_CAP)
+                .map(|r| (0..n).map(|i| (((i + r * 29) * 37) % 256) as i16 - 128).collect())
+                .collect();
+
+            for &(ns, na) in &shapes {
+                let mut expected = src.clone();
+                for row in &sub_rows[..ns] {
+                    for (d, &v) in expected.iter_mut().zip(row) {
+                        *d = d.wrapping_sub(v);
+                    }
+                }
+                for row in &add_rows[..na] {
+                    for (d, &v) in expected.iter_mut().zip(row) {
+                        *d = d.wrapping_add(v);
+                    }
+                }
+
+                let sub_ptrs: Vec<*const i16> =
+                    sub_rows[..ns].iter().map(|r| r.as_ptr()).collect();
+                let add_ptrs: Vec<*const i16> =
+                    add_rows[..na].iter().map(|r| r.as_ptr()).collect();
+
+                let mut got_oop = vec![0i16; n];
+                let mut got_ip = src.clone();
+                // SAFETY: all slices span `n` elements (multiple of 32) and AVX-512F+BW verified above.
+                unsafe {
+                    apply_deltas_avx512(
+                        got_oop.as_mut_ptr(),
+                        src.as_ptr(),
+                        &sub_ptrs,
+                        &add_ptrs,
+                        n,
+                    );
+                    apply_deltas_avx512(
+                        got_ip.as_mut_ptr(),
+                        got_ip.as_ptr(),
+                        &sub_ptrs,
+                        &add_ptrs,
+                        n,
+                    );
+                }
+                assert_eq!(
+                    got_oop, expected,
+                    "AVX-512 out-of-place delta mismatch at n={n} ({ns}s,{na}a)"
+                );
+                assert_eq!(
+                    got_ip, expected,
+                    "AVX-512 in-place delta mismatch at n={n} ({ns}s,{na}a)"
+                );
+            }
         }
     }
 

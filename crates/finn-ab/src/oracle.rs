@@ -1,29 +1,33 @@
-//! Lock-free single-cache-line Blackwell interior oracle shared between CPU AB
-//! search threads (`finn-ab`) and the asynchronous GPU batch feeder (`finn-hybrid`).
+//! Lock-free 64-byte-slot interior oracle shared between CPU AB search threads
+//! (`finn-ab`) and asynchronous GPU batch feeders (`finn-hybrid`).
 //!
 //! Design invariants:
-//! - `OracleSlot` is strictly 64 bytes (1 L1/L2 cache line) with zero atomic writes on probe
-//!   (no MESI ping-pong across 20-48 Lazy SMP cores).
-//! - Each search thread owns an isolated SPSC request ring (`try_enqueue` never blocks,
-//!   never contends with other CPU threads, and drops silently when full).
-//! - A 64K-bit L1-resident atomic bitset deduplicates in-flight GPU requests without
-//!   dirtying cache lines when a position is already queued.
+//! - `OracleSlot` is strictly 64 bytes (1 cache line) in a 2-way set-associative
+//!   table with zero atomic writes on probe (no MESI ping-pong across SMP cores).
+//! - Each search thread owns 3 isolated SPSC priority rings (`Q_HIGH`, `Q_MID`,
+//!   `Q_LOW`, 64 slots each). `try_enqueue_prio` checks `is_full()` before touching
+//!   the shared 64 KiB (512K-bit) inflight dedup bitset to avoid atomic RMW storms.
+//! - Closed-loop backpressure adjusts `effective_min_depth` from per-batch queue
+//!   occupancy EMA while 2-way replacement protects current-gen depth>=8 slots from
+//!   depth<=4 evictions.
 
 use std::cell::UnsafeCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use finn_core::{Color, Move, Position, move_to_policy_idx};
 
 pub const ORACLE_TOP_K: usize = 10;
 pub const MAX_ORACLE_THREADS: usize = 64;
-const RING_CAP: usize = 128;
+const NUM_PRIO_TIERS: usize = 3;
+const RING_CAP: usize = 64;
 const RING_MASK: usize = RING_CAP - 1;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
 const PRIOR_Q15_SCALE: f32 = 32_767.0;
-const INFLIGHT_WORDS: usize = 1024; // 65,536 bits = 8 KiB
+const INFLIGHT_WORDS: usize = 8192; // 524,288 bits = 64 KiB
 const INFLIGHT_MASK: usize = INFLIGHT_WORDS - 1;
 const MAX_PROBE_RETRIES: usize = 2;
+const LEGACY_STORE_DEPTH: u8 = 6;
 
 /// Runtime-tunable interior oracle blending & LMR parameters (`FINN_ORACLE_CFG`).
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +177,8 @@ impl OracleHit {
     }
 }
 
-/// Single 64-byte cache-line seqlock slot holding packed value, uncertainty, entropy, and top-10 priors.
+/// Single 64-byte cache-line seqlock slot holding packed value, uncertainty, entropy,
+/// tier:u4, count:u4, gen:u4, depth_bucket:u4, and top-10 priors.
 #[repr(C, align(64))]
 struct OracleSlot {
     seq: AtomicU64,
@@ -195,15 +200,41 @@ impl OracleSlot {
     }
 }
 
+#[inline]
+fn decode_meta_tier(meta: u64) -> u8 {
+    ((meta >> 48) & 0x0F) as u8
+}
+
+#[inline]
+fn decode_meta_count(meta: u64) -> u8 {
+    ((meta >> 52) & 0x0F) as u8
+}
+
+#[inline]
+fn decode_meta_gen(meta: u64) -> u8 {
+    ((meta >> 56) & 0x0F) as u8
+}
+
+#[inline]
+fn decode_meta_depth(meta: u64) -> u8 {
+    ((meta >> 60) & 0x0F) as u8
+}
+
 #[repr(C, align(64))]
 struct PaddedAtomicU64(AtomicU64);
+
+#[derive(Clone, Copy)]
+struct RingEntry {
+    pos: Position,
+    depth: u8,
+}
 
 /// Lock-free per-thread SPSC ring buffer (producer = CPU thread `tid`, consumer = GPU feeder).
 #[repr(C, align(64))]
 struct ThreadRing {
     tail: PaddedAtomicU64,
     head: PaddedAtomicU64,
-    slots: Box<[UnsafeCell<Position>; RING_CAP]>,
+    slots: Box<[UnsafeCell<RingEntry>; RING_CAP]>,
 }
 
 // SAFETY: Single-producer (unique `tid` worker thread) writes only `slots[tail & MASK]` and `tail`;
@@ -214,8 +245,13 @@ unsafe impl Send for ThreadRing {}
 
 impl ThreadRing {
     fn new() -> Self {
-        let slots: Box<[UnsafeCell<Position>; RING_CAP]> = (0..RING_CAP)
-            .map(|_| UnsafeCell::new(Position::startpos()))
+        let slots: Box<[UnsafeCell<RingEntry>; RING_CAP]> = (0..RING_CAP)
+            .map(|_| {
+                UnsafeCell::new(RingEntry {
+                    pos: Position::startpos(),
+                    depth: 0,
+                })
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice()
             .try_into()
@@ -228,7 +264,21 @@ impl ThreadRing {
     }
 
     #[inline]
-    fn try_push(&self, pos: &Position) -> bool {
+    fn is_full(&self) -> bool {
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        tail.wrapping_sub(head) >= RING_CAP as u64
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Relaxed);
+        (tail.wrapping_sub(head) as usize).min(RING_CAP)
+    }
+
+    #[inline]
+    fn try_push(&self, pos: &Position, depth: u8) -> bool {
         let tail = self.tail.0.load(Ordering::Relaxed);
         let head = self.head.0.load(Ordering::Acquire);
         if tail.wrapping_sub(head) >= RING_CAP as u64 {
@@ -237,14 +287,14 @@ impl ThreadRing {
         let idx = (tail as usize) & RING_MASK;
         // SAFETY: Producer owns slot `idx` while `tail - head < RING_CAP`.
         unsafe {
-            *self.slots[idx].get() = *pos;
+            *self.slots[idx].get() = RingEntry { pos: *pos, depth };
         }
         self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
     #[inline]
-    fn pop_into(&self, out: &mut Vec<Position>, limit: usize) -> usize {
+    fn pop_positions_into(&self, out: &mut Vec<Position>, limit: usize) -> usize {
         let mut head = self.head.0.load(Ordering::Relaxed);
         let tail = self.tail.0.load(Ordering::Acquire);
         let avail = tail.wrapping_sub(head) as usize;
@@ -255,8 +305,28 @@ impl ThreadRing {
         for _ in 0..take {
             let idx = (head as usize) & RING_MASK;
             // SAFETY: Consumer owns slot `idx` after Acquire load of `tail`.
-            let pos = unsafe { *self.slots[idx].get() };
-            out.push(pos);
+            let entry = unsafe { *self.slots[idx].get() };
+            out.push(entry.pos);
+            head = head.wrapping_add(1);
+        }
+        self.head.0.store(head, Ordering::Release);
+        take
+    }
+
+    #[inline]
+    fn pop_entries_into(&self, out: &mut Vec<(Position, u8)>, limit: usize) -> usize {
+        let mut head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head) as usize;
+        if avail == 0 || limit == 0 {
+            return 0;
+        }
+        let take = avail.min(limit);
+        for _ in 0..take {
+            let idx = (head as usize) & RING_MASK;
+            // SAFETY: Consumer owns slot `idx` after Acquire load of `tail`.
+            let entry = unsafe { *self.slots[idx].get() };
+            out.push((entry.pos, entry.depth));
             head = head.wrapping_add(1);
         }
         self.head.0.store(head, Ordering::Release);
@@ -269,17 +339,38 @@ impl ThreadRing {
     }
 }
 
-/// Shared lock-free interior oracle cache + per-thread non-blocking GPU request queues.
+struct ThreadPrioRings {
+    tiers: [ThreadRing; NUM_PRIO_TIERS],
+}
+
+impl ThreadPrioRings {
+    fn new() -> Self {
+        Self {
+            tiers: [ThreadRing::new(), ThreadRing::new(), ThreadRing::new()],
+        }
+    }
+}
+
+/// Shared lock-free 2-way interior oracle cache + 3-tier per-thread SPSC GPU request queues.
 pub struct InteriorOracle {
     slots: Box<[OracleSlot]>,
-    mask: usize,
-    rings: Box<[ThreadRing]>,
+    bucket_mask: usize,
+    rings: Box<[ThreadPrioRings]>,
     inflight: Box<[AtomicU64; INFLIGHT_WORDS]>,
     drain_cursor: AtomicU64,
+    effective_min_depth: AtomicU8,
+    min_depth_floor: AtomicU8,
+    min_depth_ceil: AtomicU8,
+    occupancy_ema_pm: AtomicU32,
+    generation: AtomicU8,
     config: OracleConfig,
 }
 
 impl InteriorOracle {
+    pub const PRIO_HIGH: u8 = 0;
+    pub const PRIO_MID: u8 = 1;
+    pub const PRIO_LOW: u8 = 2;
+
     pub fn new(mb: usize) -> Self {
         let slot_bytes = size_of::<OracleSlot>();
         let requested_bytes = mb.max(1).saturating_mul(1024 * 1024);
@@ -293,8 +384,8 @@ impl InteriorOracle {
         for _ in 0..len {
             slots.push(OracleSlot::new());
         }
-        let rings: Box<[ThreadRing]> = (0..MAX_ORACLE_THREADS)
-            .map(|_| ThreadRing::new())
+        let rings: Box<[ThreadPrioRings]> = (0..MAX_ORACLE_THREADS)
+            .map(|_| ThreadPrioRings::new())
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let inflight: Box<[AtomicU64; INFLIGHT_WORDS]> = (0..INFLIGHT_WORDS)
@@ -303,14 +394,46 @@ impl InteriorOracle {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| panic!("inflight words mismatch"));
+        let config = OracleConfig::from_env();
+        let num_buckets = (len / 2).max(1);
         Self {
             slots: slots.into_boxed_slice(),
-            mask: len - 1,
+            bucket_mask: num_buckets - 1,
             rings,
             inflight,
             drain_cursor: AtomicU64::new(0),
-            config: OracleConfig::from_env(),
+            effective_min_depth: AtomicU8::new(config.min_depth),
+            min_depth_floor: AtomicU8::new(config.min_depth),
+            min_depth_ceil: AtomicU8::new(config.min_depth.saturating_add(4).min(12)),
+            occupancy_ema_pm: AtomicU32::new(0),
+            generation: AtomicU8::new(0),
+            config,
         }
+    }
+
+    /// Configures closed-loop `effective_min_depth` bounds for the active `(threads, gpus)` topology.
+    pub fn with_threads(self, num_threads: usize, num_gpus: usize) -> Self {
+        let tpg = num_threads.max(1).div_ceil(num_gpus.max(1));
+        let (base, lo, hi) = if tpg <= 1 {
+            (3u8, 3u8, 5u8)
+        } else if tpg < 4 {
+            (4u8, 3u8, 7u8)
+        } else if tpg < 8 {
+            (5u8, 4u8, 8u8)
+        } else {
+            (6u8, 6u8, 10u8)
+        };
+        let (base, lo, hi) = if self.config.min_depth != 3 {
+            let cfg = self.config.min_depth;
+            (cfg, cfg, cfg.saturating_add(4).min(16))
+        } else {
+            (base, lo, hi)
+        };
+        self.effective_min_depth.store(base, Ordering::Relaxed);
+        self.min_depth_floor.store(lo, Ordering::Relaxed);
+        self.min_depth_ceil.store(hi, Ordering::Relaxed);
+        self.occupancy_ema_pm.store(0, Ordering::Relaxed);
+        self
     }
 
     #[inline]
@@ -318,8 +441,21 @@ impl InteriorOracle {
         self.config
     }
 
+    #[inline]
+    pub fn effective_min_depth(&self) -> u8 {
+        self.effective_min_depth.load(Ordering::Relaxed)
+    }
+
     pub fn capacity(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Advances the 4-bit search generation used by 2-way depth-protected replacement.
+    #[inline]
+    pub fn bump_generation(&self) {
+        let cur = self.generation.load(Ordering::Relaxed);
+        self.generation
+            .store(cur.wrapping_add(1) & 0x0F, Ordering::Relaxed);
     }
 
     /// Clears both cached evaluations and pending request queues (call on `ucinewgame`).
@@ -332,22 +468,27 @@ impl InteriorOracle {
                 p.store(0, Ordering::Relaxed);
             }
         }
+        self.generation.store(0, Ordering::Relaxed);
+        self.occupancy_ema_pm.store(0, Ordering::Relaxed);
         self.reset_queues();
     }
 
-    /// Drops stale queued requests and clears in-flight dedup bits while keeping cached evals hot.
+    /// Drops stale queued requests, clears in-flight dedup bits, and advances cache generation.
     pub fn reset_queues(&self) {
-        for ring in self.rings.iter() {
-            ring.discard_all();
+        for thread_rings in self.rings.iter() {
+            for ring in &thread_rings.tiers {
+                ring.discard_all();
+            }
         }
         for w in self.inflight.iter() {
             w.store(0, Ordering::Relaxed);
         }
+        self.bump_generation();
     }
 
     #[inline]
-    fn slot_index(&self, hash: u64) -> usize {
-        ((hash ^ (hash >> 32)) as usize) & self.mask
+    fn bucket_base(&self, hash: u64) -> usize {
+        (((hash ^ (hash >> 32)) as usize) & self.bucket_mask) * 2
     }
 
     #[inline]
@@ -357,10 +498,8 @@ impl InteriorOracle {
         (word, bit)
     }
 
-    /// Non-blocking single-cache-line lookup. Performs ZERO atomic writes on hit or miss.
     #[inline]
-    pub fn probe(&self, hash: u64) -> Option<OracleHit> {
-        let slot = &self.slots[self.slot_index(hash)];
+    fn probe_slot(slot: &OracleSlot, hash: u64) -> Option<OracleHit> {
         for _ in 0..MAX_PROBE_RETRIES {
             let s1 = slot.seq.load(Ordering::Acquire);
             if s1 == 0 || (s1 & 1) != 0 {
@@ -384,8 +523,8 @@ impl InteriorOracle {
                 let v_cp = (meta & 0xFFFF) as u16 as i16;
                 let sigma = ((meta >> 16) & 0xFFFF) as f32 / 4096.0;
                 let entropy = ((meta >> 32) & 0xFFFF) as f32 / 4096.0;
-                let tier = ((meta >> 48) & 0xFF) as u8;
-                let count = ((meta >> 56) & 0xFF) as u8;
+                let tier = decode_meta_tier(meta);
+                let count = decode_meta_count(meta);
                 return Some(OracleHit {
                     v_cp,
                     sigma,
@@ -399,10 +538,25 @@ impl InteriorOracle {
         None
     }
 
-    /// Non-blocking drop-on-full enqueue from CPU search thread `tid`.
+    /// Non-blocking 2-way cache lookup. Performs ZERO atomic writes on hit or miss.
     #[inline]
-    pub fn try_enqueue(&self, tid: usize, pos: &Position) -> bool {
+    pub fn probe(&self, hash: u64) -> Option<OracleHit> {
+        let base = self.bucket_base(hash);
+        if let Some(hit) = Self::probe_slot(&self.slots[base], hash) {
+            return Some(hit);
+        }
+        Self::probe_slot(&self.slots[base + 1], hash)
+    }
+
+    /// Non-blocking priority enqueue from CPU search thread `tid`.
+    /// Checks ring capacity before touching the shared inflight atomic bitset.
+    #[inline]
+    pub fn try_enqueue_prio(&self, tid: usize, prio: u8, depth: u8, pos: &Position) -> bool {
         if tid >= MAX_ORACLE_THREADS {
+            return false;
+        }
+        let ring = &self.rings[tid].tiers[(prio as usize).min(NUM_PRIO_TIERS - 1)];
+        if ring.is_full() {
             return false;
         }
         let (word, bit) = Self::inflight_word_bit(pos.hash);
@@ -412,11 +566,17 @@ impl InteriorOracle {
         if (self.inflight[word].fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
             return false;
         }
-        if !self.rings[tid].try_push(pos) {
+        if !ring.try_push(pos, depth) {
             self.inflight[word].fetch_and(!bit, Ordering::Relaxed);
             return false;
         }
         true
+    }
+
+    /// Non-blocking drop-on-full enqueue from CPU search thread `tid` at `PRIO_MID`.
+    #[inline]
+    pub fn try_enqueue(&self, tid: usize, pos: &Position) -> bool {
+        self.try_enqueue_prio(tid, Self::PRIO_MID, LEGACY_STORE_DEPTH, pos)
     }
 
     /// Clears the in-flight dedup bit for `hash` (called by GPU feeder after storing or skipping).
@@ -426,31 +586,49 @@ impl InteriorOracle {
         self.inflight[word].fetch_and(!bit, Ordering::Relaxed);
     }
 
-    /// Round-robin batch drain across `0..num_threads` SPSC rings (single consumer: GPU feeder).
-    pub fn drain_batch(&self, num_threads: usize, out: &mut Vec<Position>, max_batch: usize) -> usize {
-        out.clear();
+    /// Updates closed-loop `effective_min_depth` from per-GPU queue occupancy EMA.
+    pub fn update_backpressure(&self, num_threads: usize, gpu_id: usize, num_gpus: usize) -> u8 {
         let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
-        let start = (self.drain_cursor.fetch_add(1, Ordering::Relaxed) as usize) % nt;
-        let mut total = 0usize;
-        // Take up to 4 per ring first for fairness across all threads, then fill remainder.
-        for pass_cap in [4usize, max_batch] {
-            for off in 0..nt {
-                if total >= max_batch {
-                    return total;
-                }
-                let tid = (start + off) % nt;
-                let want = (max_batch - total).min(pass_cap);
-                total += self.rings[tid].pop_into(out, want);
-            }
-            if total == 0 || total >= max_batch {
-                break;
-            }
+        let ng = num_gpus.max(1);
+        if gpu_id >= nt {
+            return self.effective_min_depth();
         }
-        total
+        let mut queued = 0usize;
+        let mut owned = 0usize;
+        let mut tid = gpu_id;
+        while tid < nt {
+            owned += 1;
+            for ring in &self.rings[tid].tiers {
+                queued += ring.len();
+            }
+            tid += ng;
+        }
+        let cap = (owned * NUM_PRIO_TIERS * RING_CAP).max(1);
+        let occ_pm = ((queued * 1000) / cap).min(1000) as u32;
+        let prev_ema = self.occupancy_ema_pm.load(Ordering::Relaxed);
+        let next_ema = (prev_ema * 3 + occ_pm) / 4;
+        self.occupancy_ema_pm.store(next_ema, Ordering::Relaxed);
+
+        let lo = self.min_depth_floor.load(Ordering::Relaxed);
+        let hi = self.min_depth_ceil.load(Ordering::Relaxed).max(lo);
+        let mut cur = self.effective_min_depth.load(Ordering::Relaxed).clamp(lo, hi);
+        if next_ema >= 550 && cur < hi {
+            cur += 1;
+        } else if next_ema <= 200 && cur > lo {
+            cur -= 1;
+        }
+        self.effective_min_depth.store(cur, Ordering::Relaxed);
+        cur
     }
 
-    /// Disjoint SPSC ring drain for multi-GPU feeder `gpu_id` out of `num_gpus`.
-    /// Each GPU thread exclusively consumes rings `tid % num_gpus == gpu_id`, preserving SPSC safety.
+    /// Priority-ordered batch drain across `0..num_threads` SPSC rings:
+    /// `tid=0 Q_HIGH -> helper Q_HIGH -> Q_MID -> Q_LOW`.
+    pub fn drain_batch(&self, num_threads: usize, out: &mut Vec<Position>, max_batch: usize) -> usize {
+        self.drain_batch_sharded(num_threads, 0, 1, out, max_batch)
+    }
+
+    /// Disjoint priority-ordered SPSC ring drain for multi-GPU feeder `gpu_id` out of `num_gpus`.
+    /// Each GPU exclusively consumes rings `tid % num_gpus == gpu_id`, preserving SPSC safety.
     pub fn drain_batch_sharded(
         &self,
         num_threads: usize,
@@ -459,35 +637,108 @@ impl InteriorOracle {
         out: &mut Vec<Position>,
         max_batch: usize,
     ) -> usize {
-        let ng = num_gpus.max(1);
-        if ng == 1 {
-            return self.drain_batch(num_threads, out, max_batch);
-        }
         out.clear();
+        if max_batch == 0 {
+            return 0;
+        }
         let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
+        let ng = num_gpus.max(1);
         if gpu_id >= nt {
             return 0;
         }
         let owned = ((nt - 1 - gpu_id) / ng) + 1;
         let start = (self.drain_cursor.fetch_add(1, Ordering::Relaxed) as usize) % owned;
         let mut total = 0usize;
-        for pass_cap in [4usize, max_batch] {
-            for off in 0..owned {
-                if total >= max_batch {
-                    return total;
-                }
-                let tid = gpu_id + ((start + off) % owned) * ng;
-                let want = (max_batch - total).min(pass_cap);
-                total += self.rings[tid].pop_into(out, want);
+
+        // 1. tid=0 Q_HIGH gets first service on GPU 0.
+        if gpu_id == 0 {
+            total += self.rings[0].tiers[Self::PRIO_HIGH as usize]
+                .pop_positions_into(out, max_batch);
+            if total >= max_batch {
+                return total;
             }
-            if total == 0 || total >= max_batch {
-                break;
+        }
+
+        // 2. Remaining owned Q_HIGH, then Q_MID, then Q_LOW with 4-per-ring fairness pass.
+        for prio in 0..NUM_PRIO_TIERS {
+            for pass_cap in [4usize, max_batch] {
+                let mut drained_pass = 0usize;
+                for off in 0..owned {
+                    if total >= max_batch {
+                        return total;
+                    }
+                    let tid = gpu_id + ((start + off) % owned) * ng;
+                    if prio == Self::PRIO_HIGH as usize && tid == 0 {
+                        continue;
+                    }
+                    let want = (max_batch - total).min(pass_cap);
+                    let got = self.rings[tid].tiers[prio].pop_positions_into(out, want);
+                    total += got;
+                    drained_pass += got;
+                }
+                if drained_pass == 0 || total >= max_batch {
+                    break;
+                }
             }
         }
         total
     }
 
-    /// Stores a GPU evaluation + top-10 priors into the 64-byte seqlock slot and clears in-flight bit.
+    /// Disjoint priority-ordered SPSC drain returning `(Position, depth)` pairs for depth-protected stores.
+    pub fn drain_batch_sharded_with_depth(
+        &self,
+        num_threads: usize,
+        gpu_id: usize,
+        num_gpus: usize,
+        out: &mut Vec<(Position, u8)>,
+        max_batch: usize,
+    ) -> usize {
+        out.clear();
+        if max_batch == 0 {
+            return 0;
+        }
+        let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
+        let ng = num_gpus.max(1);
+        if gpu_id >= nt {
+            return 0;
+        }
+        let owned = ((nt - 1 - gpu_id) / ng) + 1;
+        let start = (self.drain_cursor.fetch_add(1, Ordering::Relaxed) as usize) % owned;
+        let mut total = 0usize;
+
+        if gpu_id == 0 {
+            total += self.rings[0].tiers[Self::PRIO_HIGH as usize]
+                .pop_entries_into(out, max_batch);
+            if total >= max_batch {
+                return total;
+            }
+        }
+
+        for prio in 0..NUM_PRIO_TIERS {
+            for pass_cap in [4usize, max_batch] {
+                let mut drained_pass = 0usize;
+                for off in 0..owned {
+                    if total >= max_batch {
+                        return total;
+                    }
+                    let tid = gpu_id + ((start + off) % owned) * ng;
+                    if prio == Self::PRIO_HIGH as usize && tid == 0 {
+                        continue;
+                    }
+                    let want = (max_batch - total).min(pass_cap);
+                    let got = self.rings[tid].tiers[prio].pop_entries_into(out, want);
+                    total += got;
+                    drained_pass += got;
+                }
+                if drained_pass == 0 || total >= max_batch {
+                    break;
+                }
+            }
+        }
+        total
+    }
+
+    /// Stores a GPU evaluation + top-10 priors into the 2-way depth-protected cache and clears in-flight bit.
     #[inline]
     pub fn store(
         &self,
@@ -498,18 +749,106 @@ impl InteriorOracle {
         tier: u8,
         top_priors: &[(u16, u16)],
     ) {
-        let slot = &self.slots[self.slot_index(hash)];
-        let s = slot.seq.load(Ordering::Acquire);
-        if (s & 1) != 0 {
-            self.clear_inflight(hash);
-            return;
+        self.store_with_depth(
+            hash,
+            v_cp,
+            sigma,
+            entropy,
+            tier,
+            LEGACY_STORE_DEPTH,
+            top_priors,
+        );
+    }
+
+    /// Stores a GPU evaluation with explicit search depth into the 2-way depth-protected cache.
+    /// Prevents shallow (`depth <= 4`) entries from evicting current-gen deep (`depth >= 8`) slots.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn store_with_depth(
+        &self,
+        hash: u64,
+        v_cp: i16,
+        sigma: f32,
+        entropy: f32,
+        tier: u8,
+        depth: u8,
+        top_priors: &[(u16, u16)],
+    ) {
+        let base = self.bucket_base(hash);
+        let cur_gen = self.generation.load(Ordering::Relaxed) & 0x0F;
+        let new_db = depth.min(15);
+
+        let mut way_seq = [0u64; 2];
+        let mut way_hash = [0u64; 2];
+        let mut way_meta = [0u64; 2];
+        for w in 0..2 {
+            let sl = &self.slots[base + w];
+            way_seq[w] = sl.seq.load(Ordering::Acquire);
+            way_hash[w] = sl.hash.load(Ordering::Relaxed);
+            way_meta[w] = sl.meta.load(Ordering::Relaxed);
         }
-        if s > 0 && slot.hash.load(Ordering::Relaxed) == hash {
-            let existing_tier = ((slot.meta.load(Ordering::Relaxed) >> 48) & 0xFF) as u8;
-            if existing_tier > tier {
+
+        // 1. Update matching hash in place if present.
+        let mut chosen: Option<(usize, u8)> = None;
+        for w in 0..2 {
+            if way_seq[w] > 0 && (way_seq[w] & 1) == 0 && way_hash[w] == hash {
+                let existing_tier = decode_meta_tier(way_meta[w]);
+                let existing_db = decode_meta_depth(way_meta[w]);
+                let existing_gen = decode_meta_gen(way_meta[w]);
+                if existing_tier > tier && existing_gen == cur_gen && existing_db >= new_db {
+                    self.clear_inflight(hash);
+                    return;
+                }
+                let merged_db = if existing_gen == cur_gen {
+                    existing_db.max(new_db)
+                } else {
+                    new_db
+                };
+                chosen = Some((w, merged_db));
+                break;
+            }
+        }
+
+        // 2. Otherwise pick an empty slot or select a victim under 2-way depth protection.
+        let (victim_w, store_db) = if let Some(hit) = chosen {
+            hit
+        } else if way_seq[0] == 0 {
+            (0, new_db)
+        } else if way_seq[1] == 0 {
+            (1, new_db)
+        } else {
+            let mut protected = [false; 2];
+            let mut rank = [0u16; 2];
+            for w in 0..2 {
+                let g = decode_meta_gen(way_meta[w]);
+                let db = decode_meta_depth(way_meta[w]);
+                let is_cur = g == cur_gen;
+                protected[w] = is_cur && db >= 8 && new_db <= 4;
+                rank[w] = (u16::from(is_cur) << 5) | u16::from(db);
+            }
+            if protected[0] && protected[1] {
                 self.clear_inflight(hash);
                 return;
             }
+            let w = if protected[0] {
+                1
+            } else if protected[1] {
+                0
+            } else if rank[0] < rank[1] {
+                0
+            } else if rank[1] < rank[0] {
+                1
+            } else {
+                (hash & 1) as usize
+            };
+            (w, new_db)
+        };
+
+        let slot = &self.slots[base + victim_w];
+        let s = way_seq[victim_w];
+        if (s & 1) != 0 {
+            self.clear_inflight(hash);
+            return;
         }
         if slot
             .seq
@@ -535,8 +874,10 @@ impl InteriorOracle {
         let meta = (v_cp as u16 as u64)
             | (sigma_q12 << 16)
             | (ent_q12 << 32)
-            | ((tier as u64) << 48)
-            | ((count as u64) << 56);
+            | ((u64::from(tier & 0x0F)) << 48)
+            | ((u64::from(count & 0x0F)) << 52)
+            | ((u64::from(cur_gen & 0x0F)) << 56)
+            | ((u64::from(store_db & 0x0F)) << 60);
 
         slot.hash.store(hash, Ordering::Relaxed);
         slot.meta.store(meta, Ordering::Relaxed);
@@ -649,7 +990,6 @@ mod tests {
             let mut pos = root;
             pos.make_move(mv);
             if tid >= slice.len() {
-                // Make a distinct second ply for threads >= 16 if needed, ensure all 16 hashes are unique.
                 let mut m2 = MoveList::new();
                 pos.generate_legal_moves(&mut m2);
                 pos.make_move(m2.as_slice()[(tid + 1) % m2.len()]);
@@ -675,5 +1015,79 @@ mod tests {
             }
         }
         assert_eq!(seen_all.len(), expected_owner.len());
+    }
+
+    #[test]
+    fn oracle_priority_drain_order_and_full_before_inflight() {
+        let oracle = InteriorOracle::new(1).with_threads(4, 1);
+        assert_eq!(oracle.effective_min_depth(), 5);
+
+        let mut p_t0_hi = Position::startpos();
+        let mut p_t1_hi = Position::startpos();
+        let mut p_mid = Position::startpos();
+        let mut p_low = Position::startpos();
+        p_t0_hi.hash = 0x1001;
+        p_t1_hi.hash = 0x2002;
+        p_mid.hash = 0x3003;
+        p_low.hash = 0x4004;
+
+        // Enqueue in reverse priority order.
+        assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_LOW, 5, &p_low));
+        assert!(oracle.try_enqueue_prio(2, InteriorOracle::PRIO_MID, 7, &p_mid));
+        assert!(oracle.try_enqueue_prio(1, InteriorOracle::PRIO_HIGH, 9, &p_t1_hi));
+        assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_HIGH, 10, &p_t0_hi));
+
+        let mut out = Vec::new();
+        let n = oracle.drain_batch_sharded_with_depth(4, 0, 1, &mut out, 8);
+        assert_eq!(n, 4);
+        assert_eq!(out[0].0.hash, p_t0_hi.hash);
+        assert_eq!(out[0].1, 10);
+        assert_eq!(out[1].0.hash, p_t1_hi.hash);
+        assert_eq!(out[1].1, 9);
+        assert_eq!(out[2].0.hash, p_mid.hash);
+        assert_eq!(out[2].1, 7);
+        assert_eq!(out[3].0.hash, p_low.hash);
+        assert_eq!(out[3].1, 5);
+
+        // Fill tid=0 Q_LOW completely (64 slots), then verify a rejected push does NOT set inflight.
+        oracle.reset_queues();
+        for i in 0..RING_CAP {
+            let mut p = Position::startpos();
+            p.hash = 0xA000_0000 + i as u64;
+            assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_LOW, 5, &p));
+        }
+        let mut overflow = Position::startpos();
+        overflow.hash = 0xBEEF_CAFE_0001;
+        assert!(!oracle.try_enqueue_prio(0, InteriorOracle::PRIO_LOW, 5, &overflow));
+        // Because is_full() returned before touching inflight, tid=1 can still enqueue the exact hash.
+        assert!(oracle.try_enqueue_prio(1, InteriorOracle::PRIO_HIGH, 9, &overflow));
+    }
+
+    #[test]
+    fn oracle_two_way_depth_protection_preserves_deep_current_gen() {
+        let oracle = InteriorOracle::new(1);
+        let stride = (oracle.bucket_mask + 1) as u64;
+        // Three hashes guaranteed to collide in the exact same 2-way bucket.
+        let h_deep0 = 0x100u64;
+        let h_deep1 = h_deep0 + stride;
+        let h_shallow = h_deep0 + 2 * stride;
+        assert_eq!(oracle.bucket_base(h_deep0), oracle.bucket_base(h_deep1));
+        assert_eq!(oracle.bucket_base(h_deep0), oracle.bucket_base(h_shallow));
+
+        oracle.store_with_depth(h_deep0, 111, 0.15, 1.2, 1, 10, &[]);
+        oracle.store_with_depth(h_deep1, 222, 0.15, 1.2, 1, 9, &[]);
+        assert_eq!(oracle.probe(h_deep0).map(|h| h.v_cp), Some(111));
+        assert_eq!(oracle.probe(h_deep1).map(|h| h.v_cp), Some(222));
+
+        // Shallow depth<=4 store must NOT evict current-gen depth>=8 slots.
+        oracle.store_with_depth(h_shallow, 333, 0.25, 1.5, 1, 4, &[]);
+        assert_eq!(oracle.probe(h_deep0).map(|h| h.v_cp), Some(111));
+        assert_eq!(oracle.probe(h_deep1).map(|h| h.v_cp), Some(222));
+        assert!(oracle.probe(h_shallow).is_none());
+
+        // After advancing generation, stale-gen entries may be evicted normally.
+        oracle.bump_generation();
+        oracle.store_with_depth(h_shallow, 333, 0.25, 1.5, 1, 4, &[]);
+        assert_eq!(oracle.probe(h_shallow).map(|h| h.v_cp), Some(333));
     }
 }

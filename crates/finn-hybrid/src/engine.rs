@@ -470,9 +470,15 @@ impl HybridEngine {
     ) -> Self {
         let tt = Arc::new(TranspositionTable::new_parallel(config.hash_mb, config.cpu_threads));
         let shared_hist = Arc::new(SharedHistory::new());
-        let oracle = Arc::new(InteriorOracle::new(16));
+        let oracle_mb = if config.cpu_threads >= 2 { 64 } else { 16 };
+        let oracle = Arc::new(
+            InteriorOracle::new(oracle_mb)
+                .with_threads(config.cpu_threads, config.num_gpus.max(1)),
+        );
         let cache = Arc::new(NeuralCache::new(config.cache_mb));
         let mcgs = McgsSearch::with_mb(config.arena_mb, config.mcgs);
+        let nnue = Arc::new(nnue);
+        let tb = Arc::new(tb);
         let disagree_log = config
             .disagree_log
             .clone()
@@ -489,18 +495,35 @@ impl HybridEngine {
         let pool_threads = (config.gpu_threads.max(1) + config.cpu_threads)
             .max(config.cpu_threads.clamp(1, 64));
         let worker_pool = WorkerPool::new(pool_threads);
-        let pinned_ab = Arc::new((0..64).map(|_| Mutex::new(None)).collect::<Vec<_>>());
+        let prealloc_threads = config.cpu_threads.clamp(1, 64);
+        let pinned_ab = Arc::new(
+            (0..64)
+                .map(|tid| {
+                    let searcher = if tid < prealloc_threads {
+                        Some(
+                            TacticalSearcher::new(Arc::clone(&nnue), Arc::clone(&tt))
+                                .with_shared_history(Arc::clone(&shared_hist))
+                                .with_syzygy(Arc::clone(&tb))
+                                .with_thread_idx(tid),
+                        )
+                    } else {
+                        None
+                    };
+                    Mutex::new(searcher)
+                })
+                .collect::<Vec<_>>(),
+        );
         Self {
             config: Arc::new(config),
             backend: Arc::new(backend),
-            nnue: Arc::new(nnue),
+            nnue,
             small_nnue: None,
             small_nnue_threshold: 310,
             tt,
             shared_hist,
             oracle,
             cache,
-            tb: Arc::new(tb),
+            tb,
             mcgs: Arc::new(mcgs),
             ab_pool: Arc::new(Mutex::new(Vec::new())),
             pinned_ab,
@@ -1374,8 +1397,8 @@ impl HybridEngine {
             hard_cap: Option<u64>,
             tr: &Tid0Tracker,
         ) -> u64 {
-            let node_tm = if tr.depth >= 7 {
-                ((1.52 - tr.best_node_frac) * 1.35).clamp(0.52, 1.78)
+            let node_tm = if tr.depth >= 6 {
+                ((1.21 - tr.best_node_frac) * 1.80).clamp(0.38, 2.15)
             } else {
                 1.0
             };
@@ -1394,7 +1417,20 @@ impl HybridEngine {
             } else {
                 1.0
             };
-            let mult = (node_tm * fall * instab).clamp(0.45, 2.25);
+            let score_swing = if tr.depth >= 5
+                && tr.cur_score.abs() < MATE_THRESHOLD
+                && tr.prev_score.abs() < MATE_THRESHOLD
+            {
+                let diff = (tr.cur_score - tr.prev_score).abs();
+                if diff >= 80 {
+                    (1.12 + ((diff - 80) as f32 / 400.0)).min(1.40)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let mult = (node_tm * fall * instab * score_swing).clamp(0.32, 2.50);
             let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
             hard_cap.map_or(dyn_ms, |h| dyn_ms.min(h))
         }
@@ -1454,20 +1490,18 @@ impl HybridEngine {
                 return (best_delay, vec![best_delay]);
             }
 
-            // Filter out forced-loss threads when non-losing alternatives exist.
+            // Filter out forced-loss threads and shallow lagging threads (>2 plies behind max depth).
             valid.retain(|(_, t)| !t.is_mate);
+            let max_nonmate_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
+            valid.retain(|(_, t)| t.depth >= max_nonmate_d.saturating_sub(2));
             let min_score = valid.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
 
-            // Accumulate smooth SF19-style weighted votes across all completed threads.
+            // Weighted votes across deep completed threads with capped score_delta and 1.5x tid=0 weight.
             let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
             for &(tid, t) in &valid {
-                let score_delta = (t.score_cp - min_score).max(0) as i64;
+                let score_delta = (t.score_cp - min_score).clamp(0, 60) as i64;
                 let base_w = (score_delta + 14) * (t.depth as i64).max(1);
-                let w = if tid == 0 {
-                    base_w * 115 / 100
-                } else {
-                    base_w
-                };
+                let w = if tid == 0 { base_w * 3 / 2 } else { base_w };
                 if let Some(entry) = votes.iter_mut().find(|(m, _, _)| *m == t.best_move) {
                     entry.1 = entry.1.saturating_add(w);
                     if t.depth > entry.2.depth || (t.depth == entry.2.depth && tid == 0) {
@@ -1569,6 +1603,7 @@ impl HybridEngine {
         );
         let tid0_tracker = Arc::new(Mutex::new(Tid0Tracker::default()));
         let tid0_node_frac_pm = Arc::new(AtomicU16::new(500));
+        let tid0_failing_low = Arc::new(AtomicBool::new(false));
         let scaled_soft_ms = limits
             .soft_time_ms
             .map(|s| ((s as f32) * time_scale).round().max(1.0) as u64);
@@ -1619,6 +1654,15 @@ impl HybridEngine {
         let root_pos_copy = *root_pos;
         let gpu_t1_evals = Arc::new(AtomicU64::new(0));
         let num_oracle_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
+        let threads_per_gpu = threads.div_ceil(num_oracle_gpus);
+        let thread_batch_floor = if threads_per_gpu >= 8 {
+            256
+        } else if threads_per_gpu >= 4 {
+            128
+        } else {
+            64
+        };
+        let feeder_max_batch = self.config.max_batch_size.max(thread_batch_floor).min(256);
         let mut oracle_feeder_handles: Vec<thread::JoinHandle<()>> = Vec::new();
         if use_gpu {
             self.oracle.reset_queues();
@@ -1626,6 +1670,8 @@ impl HybridEngine {
                 let backend = Arc::clone(&self.backend);
                 let oracle = Arc::clone(&self.oracle);
                 let cache = Arc::clone(&self.cache);
+                let tt_ref = Arc::clone(&self.tt);
+                let nnue_ref = Arc::clone(&self.nnue);
                 let stop_flag = Arc::clone(&local_stop);
                 let t1_counter = Arc::clone(&gpu_t1_evals);
                 let root_hist_owned: Vec<Position> = root_history.to_vec();
@@ -1633,33 +1679,62 @@ impl HybridEngine {
                 let policy_temp = self.config.policy_temp;
                 let root_policy_temp = self.config.policy_temp * self.config.root_policy_temp_mult;
                 let num_threads = threads;
+                let max_batch = feeder_max_batch;
 
                 oracle_feeder_handles.push(thread::spawn(move || {
-                    const MAX_BATCH: usize = 64;
-                    let mut planes_buf = vec![0u8; MAX_BATCH * PLANE_STRIDE];
-                    let mut evals_buf = vec![EvalOut::default(); MAX_BATCH];
-                    let mut policy_buf = vec![0.0f32; MAX_BATCH * POLICY_SIZE];
+                    let mut planes_buf = vec![0u8; max_batch * PLANE_STRIDE];
+                    let mut evals_buf = vec![EvalOut::default(); max_batch];
+                    let mut policy_buf = vec![0.0f32; max_batch * POLICY_SIZE];
                     let mut priors_buf = Vec::with_capacity(64);
-                    let mut batch: Vec<Position> = Vec::with_capacity(MAX_BATCH);
-                    let mut extra: Vec<Position> = Vec::with_capacity(MAX_BATCH);
+                    let mut batch: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
+                    let mut extra: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
                     let mut moves = MoveList::new();
 
-                    // 1. Warm root + up to 15 root children once on GPU 0 at t=0ms.
-                    if gpu_id == 0
-                        && !stop_flag.load(Ordering::Acquire)
-                        && oracle.probe(root_pos_copy.hash).is_none()
-                    {
-                        let mut warm_positions: Vec<Position> = Vec::with_capacity(16);
-                        let mut child_hist: Vec<Position> =
-                            Vec::with_capacity(root_hist_owned.len() + 1);
-                        warm_positions.push(root_pos_copy);
-                        let root_arr: &mut [u8; PLANE_STRIDE] =
-                            (&mut planes_buf[..PLANE_STRIDE]).try_into().expect("plane stride");
-                        encode_position_planes(&root_hist_owned, root_arr);
-
-                        for &mv in root_moves_owned.iter().take(15) {
+                    // 1. Warm root and top uncached children individually, ordered by tt_move + NNUE.
+                    if gpu_id == 0 && !stop_flag.load(Ordering::Acquire) {
+                        let tt_move = tt_ref
+                            .probe(root_pos_copy.hash)
+                            .map_or(Move::NONE, |e| e.best_move);
+                        let mut root_acc = finn_ab::Accumulator::default();
+                        root_acc.refresh(&root_pos_copy, &nnue_ref);
+                        let mut scored_children: Vec<(i32, Position)> =
+                            Vec::with_capacity(root_moves_owned.len());
+                        for &mv in &root_moves_owned {
                             let mut child = root_pos_copy;
                             child.make_move(mv);
+                            let sc = if mv == tt_move {
+                                i32::MAX
+                            } else {
+                                let mut child_acc = root_acc;
+                                child_acc.update_for_move(&root_pos_copy, mv, &child, &nnue_ref);
+                                -nnue_ref.evaluate_bucket(
+                                    &child_acc,
+                                    child.side,
+                                    child.occupancy().count_ones(),
+                                )
+                            };
+                            scored_children.push((sc, child));
+                        }
+                        scored_children.sort_by(|a, b| b.0.cmp(&a.0));
+
+                        let mut warm_positions: Vec<(Position, bool)> = Vec::with_capacity(16);
+                        let mut child_hist: Vec<Position> =
+                            Vec::with_capacity(root_hist_owned.len() + 1);
+                        if oracle.probe(root_pos_copy.hash).is_none() {
+                            let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf[..PLANE_STRIDE])
+                                .try_into()
+                                .expect("plane stride");
+                            encode_position_planes(&root_hist_owned, dst);
+                            warm_positions.push((root_pos_copy, true));
+                        }
+
+                        for &(_, child) in &scored_children {
+                            if warm_positions.len() >= 16 {
+                                break;
+                            }
+                            if oracle.probe(child.hash).is_some() {
+                                continue;
+                            }
                             let slot_i = warm_positions.len();
                             child_hist.clear();
                             child_hist.extend_from_slice(&root_hist_owned);
@@ -1669,24 +1744,25 @@ impl HybridEngine {
                                 .try_into()
                                 .expect("plane stride");
                             encode_position_planes(&child_hist, dst);
-                            warm_positions.push(child);
+                            warm_positions.push((child, false));
                         }
                         let b_len = warm_positions.len();
-                        if backend
-                            .eval_tier1_batch(
-                                gpu_id,
-                                &planes_buf[..b_len * PLANE_STRIDE],
-                                b_len,
-                                &mut evals_buf[..b_len],
-                                &mut policy_buf[..b_len * POLICY_SIZE],
-                            )
-                            .is_ok()
+                        if b_len > 0
+                            && backend
+                                .eval_tier1_batch(
+                                    gpu_id,
+                                    &planes_buf[..b_len * PLANE_STRIDE],
+                                    b_len,
+                                    &mut evals_buf[..b_len],
+                                    &mut policy_buf[..b_len * POLICY_SIZE],
+                                )
+                                .is_ok()
                         {
                             t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
-                            for (i, pos) in warm_positions.iter().enumerate() {
+                            for (i, &(pos, is_root)) in warm_positions.iter().enumerate() {
                                 let e = evals_buf[i];
                                 let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
-                                let (mv_slice, temp) = if i == 0 {
+                                let (mv_slice, temp) = if is_root {
                                     (root_moves_owned.as_slice(), root_policy_temp)
                                 } else {
                                     moves.clear();
@@ -1694,41 +1770,43 @@ impl HybridEngine {
                                     (moves.as_slice(), policy_temp)
                                 };
                                 let top_priors =
-                                    softmax_legal_policy(pos, mv_slice, p_slice, temp, &mut priors_buf);
+                                    softmax_legal_policy(&pos, mv_slice, p_slice, temp, &mut priors_buf);
                                 let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
-                                oracle.store(
+                                oracle.store_with_depth(
                                     pos.hash,
                                     wdl_q_to_cp(q),
                                     e.uncertainty,
                                     e.policy_entropy,
                                     e.tier,
+                                    15,
                                     &top_priors,
                                 );
-                                if i == 0 || i <= 8 {
+                                if is_root || i <= 8 {
                                     cache.store(pos.hash, e, top_priors);
                                 }
                             }
                         }
                     }
 
-                    // 2. Continuous interior batch loop draining GPU-owned SPSC rings.
+                    // 2. Continuous interior batch loop draining GPU-owned SPSC priority rings.
                     while !stop_flag.load(Ordering::Acquire) {
-                        oracle.drain_batch_sharded(
+                        oracle.drain_batch_sharded_with_depth(
                             num_threads,
                             gpu_id,
                             num_oracle_gpus,
                             &mut batch,
-                            MAX_BATCH,
+                            max_batch,
                         );
                         if batch.is_empty() {
+                            oracle.update_backpressure(num_threads, gpu_id, num_oracle_gpus);
                             thread::sleep(Duration::from_micros(50));
                             continue;
                         }
                         if batch.len() < 16 && !stop_flag.load(Ordering::Acquire) {
                             thread::sleep(Duration::from_micros(50));
-                            let rem = MAX_BATCH - batch.len();
+                            let rem = max_batch - batch.len();
                             if rem > 0 {
-                                oracle.drain_batch_sharded(
+                                oracle.drain_batch_sharded_with_depth(
                                     num_threads,
                                     gpu_id,
                                     num_oracle_gpus,
@@ -1738,14 +1816,15 @@ impl HybridEngine {
                                 batch.extend_from_slice(&extra);
                             }
                         }
+                        oracle.update_backpressure(num_threads, gpu_id, num_oracle_gpus);
                         if stop_flag.load(Ordering::Acquire) {
-                            for pos in &batch {
+                            for (pos, _) in &batch {
                                 oracle.clear_inflight(pos.hash);
                             }
                             break;
                         }
                         let b_len = batch.len();
-                        for (i, pos) in batch.iter().enumerate() {
+                        for (i, (pos, _)) in batch.iter().enumerate() {
                             let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
                                 [i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE])
                                 .try_into()
@@ -1762,13 +1841,13 @@ impl HybridEngine {
                             )
                             .is_err()
                         {
-                            for pos in &batch {
+                            for (pos, _) in &batch {
                                 oracle.clear_inflight(pos.hash);
                             }
                             break;
                         }
                         t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
-                        for (i, pos) in batch.iter().enumerate() {
+                        for (i, (pos, depth)) in batch.iter().enumerate() {
                             let e = evals_buf[i];
                             let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
                             moves.clear();
@@ -1781,12 +1860,13 @@ impl HybridEngine {
                                 &mut priors_buf,
                             );
                             let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
-                            oracle.store(
+                            oracle.store_with_depth(
                                 pos.hash,
                                 wdl_q_to_cp(q),
                                 e.uncertainty,
                                 e.policy_entropy,
                                 e.tier,
+                                *depth,
                                 &top_priors,
                             );
                         }
@@ -1813,6 +1893,7 @@ impl HybridEngine {
             let slots_ref = Arc::clone(&worker_slots);
             let tracker_ref = Arc::clone(&tid0_tracker);
             let node_frac_ref = Arc::clone(&tid0_node_frac_pm);
+            let failing_low_ref = Arc::clone(&tid0_failing_low);
             let local_stop_ref = Arc::clone(&local_stop);
             let ext_stop = Arc::clone(&stop);
 
@@ -1834,8 +1915,10 @@ impl HybridEngine {
                 searcher.set_neural_lmr_bias(neural_lmr_bias);
                 if tid == 0 {
                     searcher.set_root_node_frac_sink(Some(Arc::clone(&node_frac_ref)));
+                    searcher.set_root_failing_low(Some(Arc::clone(&failing_low_ref)));
                 } else {
                     searcher.set_root_node_frac_sink(None);
+                    searcher.set_root_failing_low(None);
                 }
                 searcher.set_root_node_limit(
                     limits.max_nodes.map(|n| (n / (threads as u64).max(1)).max(1)),
@@ -1916,8 +1999,7 @@ impl HybridEngine {
                                         limits.max_time_ms,
                                         &tr_snap,
                                     );
-                                    let boundary_ms = (eff_soft.saturating_mul(72) / 100).max(1);
-                                    if start.elapsed().as_millis() as u64 >= boundary_ms {
+                                    if start.elapsed().as_millis() as u64 >= eff_soft.max(1) {
                                         iter_soft_stop = true;
                                     }
                                 }
@@ -1984,14 +2066,18 @@ impl HybridEngine {
                 last_info_at = Instant::now();
             }
 
-            let mid_iter_soft_ms = if is_timed_game
+            // Never mid-iteration soft-kill during an active root aspiration fail-low;
+            // allow fail-lows to resolve up to hard_ms.
+            let failing_low = tid0_failing_low.load(Ordering::Acquire);
+            let mid_iter_cap_ms = if is_timed_game
+                && !failing_low
                 && let Some(base_soft) = scaled_soft_ms
             {
                 let tr = *tid0_tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let eff_soft = compute_effective_soft_ms(base_soft, limits.max_time_ms, &tr);
-                let cap = eff_soft.saturating_mul(135) / 100;
+                let cap = eff_soft.saturating_mul(2);
                 Some(limits.max_time_ms.map_or(cap.max(1), |h| cap.max(1).min(h)))
             } else {
                 limits.max_time_ms
@@ -2000,7 +2086,8 @@ impl HybridEngine {
             let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
             let local_hit = local_stop.load(Ordering::Acquire);
             let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-            let soft_hit = mid_iter_soft_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let soft_hit = !failing_low
+                && mid_iter_cap_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
             let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
             let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
@@ -2032,23 +2119,30 @@ impl HybridEngine {
         }
         let (mut final_snap, candidates) = select_voted_best(&snap_buf, root_moves[0]);
 
-        // Contested-root Blackwell micro-burst tie-breaker: when multiple distinct SMP candidates
-        // sit within 18cp of the voted leader (non-mate), run one batched Tier-2 evaluation of up
-        // to 4 child positions and break near-ties only on confident high-margin GPU preference.
+        // Contested-root Tier-2 tie-breaker: disabled at depth >= 16, requiring near-equal
+        // depth (>= final_snap.depth - 1) and tight <= 12cp gap.
         let elapsed_after_ab = start.elapsed().as_millis() as u64;
         let within_hard_budget = limits
             .max_time_ms
             .is_none_or(|h| h >= 80 || elapsed_after_ab.saturating_add(10) < h);
-        if use_gpu && !final_snap.is_mate && within_hard_budget && candidates.len() >= 2 {
+        if use_gpu
+            && !final_snap.is_mate
+            && final_snap.depth < 16
+            && within_hard_budget
+            && candidates.len() >= 2
+        {
             let mut contested: Vec<ThreadBest> = Vec::with_capacity(4);
             for cand in candidates {
                 if cand.is_mate || cand.best_move == Move::NONE {
                     continue;
                 }
+                if cand.depth < final_snap.depth.saturating_sub(1) {
+                    continue;
+                }
                 if !root_pos.is_legal_move(cand.best_move) {
                     continue;
                 }
-                if (final_snap.score_cp - cand.score_cp).abs() <= 18
+                if (final_snap.score_cp - cand.score_cp).abs() <= 12
                     && !contested.iter().any(|c| c.best_move == cand.best_move)
                 {
                     contested.push(cand);
