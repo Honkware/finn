@@ -13,7 +13,7 @@
 //!   and TT-verified surprise-child PV harvesting.
 //! - Direct zero-copy Rust **NumPy `.npy` shard writer** with online Fisher-Yates ring shuffler
 //!   (`shard_XXXXX_{stm_idx,ntm_idx,cp,res,weight,flags,bucket}.npy`) eliminating Python OOM
-//!   conversion, plus optional legacy `FNSP0001` `.finndat` and soft top-4 policy JSONL export.
+//!   conversion, plus optional legacy `FNSP0001` `.finndat` and soft top-8 policy JSONL export.
 //! - **MuZero Reanalyze (`--reanalyze-fens`)** off-policy relabeling of prior-generation FENs
 //!   at `3-4x` labeled pos/s with zero fast-ply or opening overhead.
 
@@ -56,7 +56,7 @@ const V6_PAD_IDX: i16 = NUM_FEATURES_V6 as i16; // 27_648 (32 * 768 + 3072)
 const WORKER_FLUSH_RECORDS: usize = 4_096;
 const POL_BITS_LEN: usize = 108 * 8;
 const POL_TAIL_LEN: usize = 4 * 64;
-const POL_TOP_K: usize = 4;
+const POL_TOP_K: usize = 8;
 const WORKER_POL_FLUSH: usize = 2_048;
 
 #[inline]
@@ -116,8 +116,11 @@ struct Config {
     surprise_cp: i32,
     save_fast: bool,
     policy_prob_pct: u32,
+    policy_deep_only: bool,
+    policy_temp_cp: f32,
     pin_threads: bool,
     cpu_offset: usize,
+    cpu_offset_set: bool,
     small_thresh: i32,
     random_plies: usize,
     dfrc_pct: u32,
@@ -163,8 +166,11 @@ impl Default for Config {
             surprise_cp: 170,
             save_fast: true,
             policy_prob_pct: 100,
+            policy_deep_only: false,
+            policy_temp_cp: 30.0,
             pin_threads: true,
             cpu_offset: 0,
+            cpu_offset_set: false,
             small_thresh: 960,
             random_plies: 8,
             dfrc_pct: 40,
@@ -555,64 +561,241 @@ fn pack_position_planes_bitpacked(pos: &Position) -> ([u8; POL_BITS_LEN], [u8; P
     (bits, tail)
 }
 
-/// Computes `(win, draw, loss)` target probabilities blending `0.80` search sigmoid + `0.20` outcome.
+const WDL_DRAW_PEAK: f32 = 0.70;
+const FAST_POLICY_TAU: f32 = 0.75;
+const POLICY_Q_BLEND: f64 = 0.85;
+const POLICY_NODE_BLEND: f64 = 0.15;
+const POLICY_Q_WDL_SCALE_CP: f64 = 350.0;
+// Margin exceeds float16 ULP (~5e-4 at 0.5) so best_move stays strict argmax in trainer fp16 tensors.
+const POLICY_ARGMAX_EPS: f64 = 2e-3;
+const DRAW_ADJ_MAX_PIECES: u32 = 14;
+const DRAW_ADJ_MIN_PLY: usize = 80;
+const DRAW_ADJ_MAX_CP: i32 = 10;
+const DRAW_ADJ_STREAK: u8 = 8;
+
+/// Calibrated Bradley-Terry-Davidson WDL distribution from centipawns.
+/// Guarantees strict positivity, exact W/L symmetry, and `draw(0) == draw_peak`.
+fn wdl_from_cp(score_cp: i16, scale_cp: f32, draw_peak: f32) -> [f32; 3] {
+    let scale = f64::from(scale_cp.max(10.0));
+    let dp = f64::from(draw_peak.clamp(0.01, 0.98));
+    let x = (f64::from(score_cp) / scale).clamp(-20.0, 20.0);
+    let nu_ln = (2.0 * dp / (1.0 - dp)).ln();
+    let m = x.abs().max(nu_ln);
+    let ew = (x - m).exp();
+    let ed = (nu_ln - m).exp();
+    let el = (-x - m).exp();
+    let sum = ew + ed + el;
+    [(ew / sum) as f32, (ed / sum) as f32, (el / sum) as f32]
+}
+
+/// Blends `0.80 * wdl_from_cp(cp, td_scale_cp, 0.70) + 0.20 * onehot(W/D/L)`.
+/// Returns pure `wdl_from_cp` when `stm_res_i8` is outside `{-1, 0, 1}`.
 fn compute_wdl_target(score_cp: i16, stm_res_i8: i8, td_scale_cp: f32) -> [f32; 3] {
-    let scale = td_scale_cp.max(10.0);
-    let x = (f32::from(score_cp) / scale).clamp(-20.0, 20.0);
-    let w_s = 1.0 / (1.0 + (-x).exp());
-    let res_f = match stm_res_i8 {
-        1 => 1.0f32,
-        -1 => 0.0f32,
-        _ => 0.5f32,
+    let base = wdl_from_cp(score_cp, td_scale_cp, WDL_DRAW_PEAK);
+    let onehot = match stm_res_i8 {
+        1 => [1.0f32, 0.0, 0.0],
+        -1 => [0.0f32, 0.0, 1.0],
+        0 => [0.0f32, 1.0, 0.0],
+        _ => return base,
     };
-    let val = 0.80 * w_s + 0.20 * res_f;
-    let draw_p = (0.55 * (1.0 - (2.0 * val - 1.0).abs().powf(1.4))).max(0.02);
-    let win_p = (val - 0.5 * draw_p).max(0.0);
-    let loss_p = (1.0 - win_p - draw_p).max(0.0);
-    let sum = (win_p + draw_p + loss_p).max(1e-6);
-    [win_p / sum, draw_p / sum, loss_p / sum]
+    let w = (0.80 * base[0] + 0.20 * onehot[0]).max(0.0);
+    let d = (0.80 * base[1] + 0.20 * onehot[1]).max(0.0);
+    let l = (0.80 * base[2] + 0.20 * onehot[2]).max(0.0);
+    let sum = (w + d + l).max(1e-6);
+    [w / sum, d / sum, l / sum]
 }
 
-/// Computes pure centipawn `(win, draw, loss)` probabilities when no game outcome is attached.
-fn compute_wdl_pure_cp(score_cp: i16, scale_cp: f32) -> [f32; 3] {
-    let scale = scale_cp.max(10.0);
-    let x = (f32::from(score_cp) / scale).clamp(-20.0, 20.0);
-    let val = 1.0 / (1.0 + (-x).exp());
-    let draw_p = (0.55 * (1.0 - (2.0 * val - 1.0).abs().powf(1.4))).max(0.02);
-    let win_p = (val - 0.5 * draw_p).max(0.0);
-    let loss_p = (1.0 - win_p - draw_p).max(0.0);
-    let sum = (win_p + draw_p + loss_p).max(1e-6);
-    [win_p / sum, draw_p / sum, loss_p / sum]
+/// Updates consecutive draw-adjudication streak; returns true once draw adjudication triggers.
+#[inline]
+fn update_draw_adjudication(
+    piece_count: u32,
+    ply: usize,
+    abs_white_cp: i32,
+    draw_streak: &mut u8,
+) -> bool {
+    if (piece_count <= DRAW_ADJ_MAX_PIECES || ply >= DRAW_ADJ_MIN_PLY)
+        && abs_white_cp <= DRAW_ADJ_MAX_CP
+    {
+        *draw_streak = draw_streak.saturating_add(1);
+        *draw_streak >= DRAW_ADJ_STREAK
+    } else {
+        *draw_streak = 0;
+        false
+    }
 }
 
-#[cfg(test)]
+/// Packs up to `POL_TOP_K` root moves from node counts using temperature `tau = 0.75`
+/// (`p_i ~ n_i^(1/tau)`), deduplicated by policy index with slot 0 guaranteed strict argmax.
 fn pack_top_policy_indices(
     pos: &Position,
     raw: &[(Move, u64)],
 ) -> Option<([i16; POL_TOP_K], [f32; POL_TOP_K])> {
     let mut idx_out = [0i16; POL_TOP_K];
-    let mut prob_out = [0.0f32; POL_TOP_K];
-    let total: u64 = raw.iter().take(POL_TOP_K).map(|&(_, n)| n).sum();
-    if total == 0 {
-        return None;
-    }
+    let mut weights = [0.0f64; POL_TOP_K];
+    let inv_tau = 1.0f64 / f64::from(FAST_POLICY_TAU);
     let mut k = 0usize;
-    let mut psum = 0.0f32;
-    for &(mv, n) in raw.iter().take(POL_TOP_K) {
-        let pidx = move_to_policy_idx(mv, pos.side) as usize;
-        if pidx < POLICY_SIZE && n > 0 {
-            let p = ((n as f32) / (total as f32)).max(1e-4);
-            idx_out[k] = pidx as i16;
-            prob_out[k] = p;
-            psum += p;
-            k += 1;
+
+    for &(mv, n) in raw {
+        if n == 0 {
+            continue;
+        }
+        let pidx_u = move_to_policy_idx(mv, pos.side) as usize;
+        if pidx_u >= POLICY_SIZE {
+            continue;
+        }
+        let pidx = pidx_u as i16;
+        if idx_out[..k].contains(&pidx) {
+            continue;
+        }
+        idx_out[k] = pidx;
+        weights[k] = (n as f64).powf(inv_tau);
+        k += 1;
+        if k == POL_TOP_K {
+            break;
         }
     }
-    if k == 0 || psum <= 0.0 {
+    if k == 0 {
         return None;
     }
-    for p in &mut prob_out[..k] {
-        *p /= psum;
+
+    let wsum: f64 = weights[..k].iter().sum();
+    if !(wsum > 0.0) || !wsum.is_finite() {
+        return None;
+    }
+    let mut probs = [0.0f64; POL_TOP_K];
+    for i in 0..k {
+        probs[i] = weights[i] / wsum;
+    }
+    if k > 1 {
+        let max_other = probs[1..k].iter().copied().fold(0.0f64, f64::max);
+        if probs[0] <= max_other + POLICY_ARGMAX_EPS {
+            probs[0] = max_other + POLICY_ARGMAX_EPS;
+        }
+        let norm: f64 = probs[..k].iter().sum();
+        for p in &mut probs[..k] {
+            *p /= norm;
+        }
+    }
+    let mut prob_out = [0.0f32; POL_TOP_K];
+    let mut f32_sum = 0.0f32;
+    for i in 0..k {
+        prob_out[i] = probs[i] as f32;
+        f32_sum += prob_out[i];
+    }
+    if f32_sum > 0.0 {
+        for p in &mut prob_out[..k] {
+            *p /= f32_sum;
+        }
+    }
+    Some((idx_out, prob_out))
+}
+
+/// Converts root candidate scores and node shares into soft WDL-Q Boltzmann probabilities
+/// (`0.85 * P_Q + 0.15 * P_nodes`) over up to `POL_TOP_K` unique moves.
+/// Guarantees `best_move` stays at slot 0 as strict argmax and probabilities sum to 1.0.
+fn pack_q_policy_indices(
+    pos: &Position,
+    best_move: Move,
+    q_cands: &[(Move, i32)],
+    node_cands: &[(Move, u64)],
+    temp_cp: f32,
+) -> Option<([i16; POL_TOP_K], [f32; POL_TOP_K])> {
+    let best_pidx_u = move_to_policy_idx(best_move, pos.side) as usize;
+    if best_move == Move::NONE || best_pidx_u >= POLICY_SIZE {
+        return None;
+    }
+    let best_pidx = best_pidx_u as i16;
+    let best_score = q_cands
+        .iter()
+        .find(|&&(m, _)| m == best_move)
+        .map(|&(_, sc)| sc)
+        .or_else(|| q_cands.first().map(|&(_, sc)| sc))?;
+
+    let lookup_nodes = |target_pidx: i16| -> u64 {
+        node_cands
+            .iter()
+            .filter_map(|&(m, n)| {
+                let p = move_to_policy_idx(m, pos.side) as usize;
+                (p < POLICY_SIZE && p as i16 == target_pidx).then_some(n)
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut entries = [(0i16, i32::MIN, 0u64); 16];
+    entries[0] = (best_pidx, best_score, lookup_nodes(best_pidx));
+    let mut n_entries = 1usize;
+
+    for &(mv, sc) in q_cands {
+        let pidx_u = move_to_policy_idx(mv, pos.side) as usize;
+        if mv == Move::NONE || pidx_u >= POLICY_SIZE {
+            continue;
+        }
+        let pidx = pidx_u as i16;
+        if let Some(slot) = entries[..n_entries].iter_mut().find(|e| e.0 == pidx) {
+            if pidx != best_pidx && sc > slot.1 {
+                slot.1 = sc.min(best_score);
+            }
+            continue;
+        }
+        if n_entries < entries.len() {
+            entries[n_entries] = (pidx, sc.min(best_score), lookup_nodes(pidx));
+            n_entries += 1;
+        }
+    }
+
+    if n_entries > 2 {
+        entries[1..n_entries].sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    }
+    let k = n_entries.min(POL_TOP_K);
+
+    let t_q = f64::from(temp_cp.max(1.0)) / POLICY_Q_WDL_SCALE_CP;
+    let q_best = (f64::from(best_score) / POLICY_Q_WDL_SCALE_CP).tanh();
+    let mut p_q = [0.0f64; POL_TOP_K];
+    let mut sum_q = 0.0f64;
+    for i in 0..k {
+        let q_i = (f64::from(entries[i].1) / POLICY_Q_WDL_SCALE_CP).tanh();
+        let w = ((q_i - q_best) / t_q).clamp(-60.0, 0.0).exp();
+        p_q[i] = w;
+        sum_q += w;
+    }
+    if !(sum_q > 0.0) || !sum_q.is_finite() {
+        return None;
+    }
+    for p in &mut p_q[..k] {
+        *p /= sum_q;
+    }
+
+    let sum_nodes: u64 = entries[..k].iter().map(|e| e.2).sum();
+    let mut probs = [0.0f64; POL_TOP_K];
+    for i in 0..k {
+        let p_n = if sum_nodes > 0 {
+            (entries[i].2 as f64) / (sum_nodes as f64)
+        } else {
+            p_q[i]
+        };
+        probs[i] = POLICY_Q_BLEND * p_q[i] + POLICY_NODE_BLEND * p_n;
+    }
+
+    if k > 1 {
+        let max_other = probs[1..k].iter().copied().fold(0.0f64, f64::max);
+        if probs[0] <= max_other + POLICY_ARGMAX_EPS {
+            probs[0] = max_other + POLICY_ARGMAX_EPS;
+        }
+    }
+    let sum_p: f64 = probs[..k].iter().sum();
+    let mut idx_out = [0i16; POL_TOP_K];
+    let mut prob_out = [0.0f32; POL_TOP_K];
+    let mut f32_sum = 0.0f32;
+    for i in 0..k {
+        idx_out[i] = entries[i].0;
+        prob_out[i] = (probs[i] / sum_p) as f32;
+        f32_sum += prob_out[i];
+    }
+    if f32_sum > 0.0 {
+        for p in &mut prob_out[..k] {
+            *p /= f32_sum;
+        }
     }
     Some((idx_out, prob_out))
 }
@@ -884,8 +1067,12 @@ fn spawn_io_writer(
 }
 
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config::default();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
+fn parse_args_from(args: &[String]) -> Result<Config, String> {
+    let mut cfg = Config::default();
     let mut i = 0;
     while i < args.len() {
         let next = |idx: usize| -> Result<&str, String> {
@@ -969,6 +1156,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--cpu-offset" => {
                 cfg.cpu_offset = next(i)?.parse::<usize>().map_err(|e| e.to_string())?.min(1024);
+                cfg.cpu_offset_set = true;
                 i += 2;
             }
             "--positions" => {
@@ -983,11 +1171,11 @@ fn parse_args() -> Result<Config, String> {
                 cfg.soft_fast_nodes = next(i)?.parse::<u64>().map_err(|e| e.to_string())?;
                 i += 2;
             }
-            "--deep-nodes" => {
+            "--deep-nodes" | "--full-nodes" => {
                 cfg.deep_nodes = next(i)?.parse::<u64>().map_err(|e| e.to_string())?.max(200);
                 i += 2;
             }
-            "--soft-deep-nodes" => {
+            "--soft-deep-nodes" | "--soft-full-nodes" => {
                 cfg.soft_deep_nodes = next(i)?.parse::<u64>().map_err(|e| e.to_string())?;
                 i += 2;
             }
@@ -1009,6 +1197,18 @@ fn parse_args() -> Result<Config, String> {
             }
             "--policy-prob-pct" => {
                 cfg.policy_prob_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
+                i += 2;
+            }
+            "--policy-deep-only" => {
+                cfg.policy_deep_only = true;
+                i += 1;
+            }
+            "--policy-temp-cp" => {
+                let v = next(i)?.parse::<f32>().map_err(|e| e.to_string())?;
+                if !v.is_finite() {
+                    return Err("invalid non-finite --policy-temp-cp".to_string());
+                }
+                cfg.policy_temp_cp = v.clamp(1.0, 500.0);
                 i += 2;
             }
             "--no-pin" => {
@@ -1125,15 +1325,17 @@ fn parse_args() -> Result<Config, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "finn-datagen [--npy-dir <dir>] [--out <file.finndat>] [--policy-out <file.jsonl>] \
+                    "finn-datagen [--npy-dir <dir>] [--policy-npy-dir <dir>] [--out <file.finndat>] \
+                     [--policy-out <file.jsonl>] [--shard-prefix <str>] [--arch v5|v6] \
                      [--reanalyze-fens <prior_policy.jsonl>] \
-                     [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] [--small-thresh 310] \
-                     [--weights <path.finn>] [--syzygy <dir>] [--threads N] [--positions N] \
-                     [--fast-nodes 1800] [--soft-fast-nodes 1000] [--deep-nodes 7500] [--soft-deep-nodes 3500] \
-                     [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] [--policy-prob-pct 100] \
+                     [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] [--small-thresh 960] \
+                     [--weights <path.finn>] [--syzygy <dir>] [--threads N] [--cpu-offset N] [--positions N] \
+                     [--fast-nodes 1800] [--soft-fast-nodes 1000] [--deep-nodes|--full-nodes 7500] [--soft-deep-nodes 3500] \
+                     [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] \
+                     [--policy-prob-pct 100] [--policy-deep-only] [--policy-temp-cp 30.0] \
                      [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
                      [--asym-open-pct 0] [--asym-max-cp 450] [--root-softmax-plies 0] [--root-temp-cp 45.0] \
-                     [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 320.0] \
+                     [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 175.0] \
                      [--oracle-blend 0.0] [--oracle-max-sigma 0.22] [--oracle-distill-only] \
                      [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
@@ -1763,7 +1965,7 @@ fn run_reanalyze_mode(
         let total_nodes = Arc::clone(&total_nodes);
 
         handles.push(thread::spawn(move || {
-            if cfg.pin_threads && cfg.threads >= 4 {
+            if cfg.pin_threads && (cfg.threads >= 4 || cfg.cpu_offset_set) {
                 pin_thread_to_cpu(cfg.cpu_offset + tid);
             }
             let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
@@ -1887,7 +2089,7 @@ fn run_reanalyze_mode(
                     feat_arena.extend_from_slice(&tmp_b[..b_len as usize]);
 
                     let top_moves = if want_pol {
-                        format_top_moves(&searcher.top_root_moves(&pos, mv, 4))
+                        format_top_moves(&searcher.top_root_moves(&pos, mv, POL_TOP_K))
                     } else {
                         Vec::new()
                     };
@@ -2086,14 +2288,18 @@ fn parse_ingest_tsv_line(
             let (planes_bits, planes_tail) = pack_position_planes_bitpacked(&pos);
             let wdl = match stm_res_opt {
                 Some(r) => compute_wdl_target(cp_i16, r.clamp(-1, 1), td_scale_cp),
-                None => compute_wdl_pure_cp(cp_i16, td_scale_cp),
+                None => wdl_from_cp(cp_i16, td_scale_cp, WDL_DRAW_PEAK),
             };
+            let mut policy_idx = [0i16; POL_TOP_K];
+            let mut policy_prob = [0.0f32; POL_TOP_K];
+            policy_idx[0] = pidx as i16;
+            policy_prob[0] = 1.0;
             Some(PolicyNpyRecord {
                 planes_bits,
                 planes_tail,
                 wdl,
-                policy_idx: [pidx as i16, 0, 0, 0],
-                policy_prob: [1.0, 0.0, 0.0, 0.0],
+                policy_idx,
+                policy_prob,
                 mlh,
                 weight: 1.0,
             })
@@ -2322,9 +2528,11 @@ fn main() -> Result<(), String> {
     let emit_policy = cfg.policy_out.is_some();
     let emit_pol_npy = cfg.policy_npy_dir.is_some();
 
+    let should_pin = cfg.pin_threads && (cfg.threads >= 4 || cfg.cpu_offset_set);
     eprintln!(
-        "finn-datagen: threads={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
+        "finn-datagen: threads={} cpu_offset={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} pol_deep_only={} pol_temp_cp={:.1} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
         cfg.threads,
+        cfg.cpu_offset,
         cfg.target_positions,
         cfg.nnue_mode,
         weights.l1_size,
@@ -2336,6 +2544,8 @@ fn main() -> Result<(), String> {
         cfg.full_prob_pct,
         cfg.save_fast,
         cfg.policy_prob_pct,
+        cfg.policy_deep_only,
+        cfg.policy_temp_cp,
         cfg.dfrc_pct,
         cfg.asym_open_pct,
         cfg.asym_max_cp,
@@ -2344,7 +2554,7 @@ fn main() -> Result<(), String> {
         cfg.td_lambda,
         cfg.oracle_blend,
         cfg.surprise_cp,
-        cfg.pin_threads && cfg.threads >= 4,
+        should_pin,
         oracle.is_some(),
         cfg.oracle_distill_only,
         tb.max_pieces(),
@@ -2368,7 +2578,7 @@ fn main() -> Result<(), String> {
         let total_nodes = Arc::clone(&total_nodes);
 
         handles.push(thread::spawn(move || {
-            if cfg.pin_threads && cfg.threads >= 4 {
+            if should_pin {
                 pin_thread_to_cpu(cfg.cpu_offset + tid);
             }
             let tt = Arc::new(TranspositionTable::new_kb(cfg.hash_kb_per_thread));
@@ -2481,7 +2691,8 @@ fn main() -> Result<(), String> {
                     };
                     let is_full = (rng.next_u64() % 100) < u64::from(cfg.full_prob_pct);
                     let want_pol = (emit_policy || emit_pol_npy)
-                        && (cfg.policy_prob_pct >= 100
+                        && (cfg.policy_deep_only
+                            || cfg.policy_prob_pct >= 100
                             || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
                     let want_softmax = cfg.root_softmax_plies > 0 && ply < cfg.root_softmax_plies;
 
@@ -2533,6 +2744,11 @@ fn main() -> Result<(), String> {
                         && !probe.is_mate
                         && probe.score_cp.abs() < 2_500;
                     let should_save = sample_eligible && is_quiet;
+                    let emit_pol_this_ply = if cfg.policy_deep_only {
+                        was_deep
+                    } else {
+                        want_pol
+                    };
 
                     let surp_excess = ((probe.score_cp - static_cp).abs() - cfg.surprise_cp)
                         .clamp(0, 300) as u16;
@@ -2544,28 +2760,66 @@ fn main() -> Result<(), String> {
                         + sigma_bonus)
                         .min(2_200);
 
-                    let top_raw = if emit_policy && sample_eligible && want_pol && should_save {
+                    let need_pol_npy = emit_pol_npy && sample_eligible && emit_pol_this_ply;
+                    let need_pol_jsonl =
+                        emit_policy && sample_eligible && emit_pol_this_ply && should_save;
+                    // Snapshot root_move_nodes before score_root_candidates runs PVS and overwrites it.
+                    let top_raw = if need_pol_npy || need_pol_jsonl {
                         searcher.top_root_moves(&pos, mv, POL_TOP_K)
                     } else {
                         Vec::new()
                     };
 
-                    if emit_pol_npy && sample_eligible && want_pol {
-                        let pidx = move_to_policy_idx(mv, pos.side) as usize;
-                        if pidx < POLICY_SIZE {
-                            let pol_cp = blend_oracle_score_cp(
+                    let mut scored_root_cands = false;
+                    if need_pol_npy {
+                        let pol_cp = blend_oracle_score_cp(
+                            probe.score_cp,
+                            static_cp,
+                            is_quiet,
+                            oracle_v_cp.map(|v| (oracle_sigma, v)),
+                            cfg.oracle_blend,
+                            cfg.oracle_max_sigma,
+                            cfg.td_scale_cp,
+                        );
+                        let packed = if was_deep && adaptive.legal_count > 1 && !probe.is_mate {
+                            let per_move_nodes = (cfg.deep_nodes / 20).clamp(250, 600);
+                            let extra_nodes = searcher.score_root_candidates(
+                                &pos,
+                                &hashes,
+                                mv,
                                 probe.score_cp,
-                                static_cp,
-                                is_quiet,
-                                oracle_v_cp.map(|v| (oracle_sigma, v)),
-                                cfg.oracle_blend,
-                                cfg.oracle_max_sigma,
-                                cfg.td_scale_cp,
+                                POL_TOP_K,
+                                180,
+                                per_move_nodes,
+                                &stop,
+                                &mut root_cands,
                             );
-                            let mut policy_idx = [0i16; POL_TOP_K];
-                            let mut policy_prob = [0.0f32; POL_TOP_K];
-                            policy_idx[0] = pidx as i16;
-                            policy_prob[0] = 1.0;
+                            total_nodes.fetch_add(extra_nodes, Ordering::Relaxed);
+                            scored_root_cands = true;
+                            pack_q_policy_indices(
+                                &pos,
+                                mv,
+                                &root_cands,
+                                &top_raw,
+                                cfg.policy_temp_cp,
+                            )
+                            .or_else(|| pack_top_policy_indices(&pos, &top_raw))
+                        } else {
+                            pack_top_policy_indices(&pos, &top_raw)
+                        };
+                        let packed = packed.or_else(|| {
+                            let pidx = move_to_policy_idx(mv, pos.side) as usize;
+                            if pidx < POLICY_SIZE {
+                                let mut policy_idx = [0i16; POL_TOP_K];
+                                let mut policy_prob = [0.0f32; POL_TOP_K];
+                                policy_idx[0] = pidx as i16;
+                                policy_prob[0] = 1.0;
+                                Some((policy_idx, policy_prob))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((policy_idx, policy_prob)) = packed {
                             pol_samples.push(PendingPolicySample {
                                 pos,
                                 ply: ply as u16,
@@ -2602,7 +2856,7 @@ fn main() -> Result<(), String> {
                             blended_cnt += 1;
                         }
 
-                        let top_moves = if emit_policy && want_pol {
+                        let top_moves = if emit_policy && emit_pol_this_ply {
                             format_top_moves(&top_raw)
                         } else {
                             Vec::new()
@@ -2650,7 +2904,7 @@ fn main() -> Result<(), String> {
                             flags,
                             was_deep,
                             weight_q,
-                            if emit_policy && want_pol { Some(mv) } else { None },
+                            if emit_policy && emit_pol_this_ply { Some(mv) } else { None },
                             top_moves,
                             &mut feat_arena,
                             &mut tmp_w,
@@ -2712,33 +2966,32 @@ fn main() -> Result<(), String> {
                             game_finished = true;
                             break;
                         }
-                    } else if (piece_count <= 24 || ply >= 60) && white_cp.abs() <= 15 {
-                        draw_streak += 1;
+                    } else {
                         win_streak = 0;
-                        if draw_streak >= 6 {
+                        if update_draw_adjudication(piece_count, ply, white_cp.abs(), &mut draw_streak) {
                             white_result = 0;
                             game_finished = true;
                             break;
                         }
-                    } else {
-                        win_streak = 0;
-                        draw_streak = 0;
                     }
 
                     let played_mv = if want_softmax && !probe.is_mate && adaptive.legal_count > 1 {
-                        let extra_nodes = searcher.score_root_candidates(
-                            &pos,
-                            &hashes,
-                            mv,
-                            probe.score_cp,
-                            6,
-                            120,
-                            250,
-                            &stop,
-                            &mut root_cands,
-                        );
-                        total_nodes.fetch_add(extra_nodes, Ordering::Relaxed);
-                        sample_boltzmann_move(&root_cands, cfg.root_temp_cp, 120, &mut rng)
+                        if !scored_root_cands {
+                            let extra_nodes = searcher.score_root_candidates(
+                                &pos,
+                                &hashes,
+                                mv,
+                                probe.score_cp,
+                                6,
+                                120,
+                                250,
+                                &stop,
+                                &mut root_cands,
+                            );
+                            total_nodes.fetch_add(extra_nodes, Ordering::Relaxed);
+                        }
+                        let cands_slice = &root_cands[..root_cands.len().min(6)];
+                        sample_boltzmann_move(cands_slice, cfg.root_temp_cp, 120, &mut rng)
                     } else {
                         mv
                     };
@@ -3687,5 +3940,246 @@ mod tests {
         );
         // White king on c1 (file 2 < 4) must clear FLAG_STM_MIRRORED.
         assert_eq!(qs_row.expect("qs row").flags & FLAG_STM_MIRRORED, 0);
+    }
+
+    #[test]
+    fn soft_q_policy_packing_k8_oracle_invariants() {
+        assert_eq!(POL_TOP_K, 8);
+        let pos = Position::from_fen(
+            "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+        )
+        .expect("valid fen");
+        let mut legal = MoveList::new();
+        pos.generate_legal_moves(&mut legal);
+        let mvs = legal.as_slice();
+        assert!(mvs.len() >= 10, "expected >= 10 legal moves");
+
+        let best = mvs[0];
+        let scores = [60i32, 45, 30, 15, 0, -20, -45, -80, -110];
+        let mut q_cands: Vec<(Move, i32)> = mvs[..9]
+            .iter()
+            .zip(scores.iter())
+            .map(|(&m, &sc)| (m, sc))
+            .collect();
+        // Inject duplicate candidate with lower score to verify deduplication.
+        q_cands.push((mvs[2], -50));
+
+        let node_cands: Vec<(Move, u64)> = mvs[..9]
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| (m, (1_000 - i * 90) as u64))
+            .collect();
+
+        let (pidx, pprob) =
+            pack_q_policy_indices(&pos, best, &q_cands, &node_cands, 30.0).expect("q policy");
+        let psum: f32 = pprob.iter().sum();
+        assert!((psum - 1.0).abs() < 1e-5, "sum={psum}");
+        assert_eq!(pidx[0], move_to_policy_idx(best, pos.side) as i16);
+
+        // Zero duplicate policy indices across all K=8 populated slots.
+        for i in 0..POL_TOP_K {
+            assert!(pprob[i] > 0.0, "slot {i} should carry positive soft mass");
+            for j in (i + 1)..POL_TOP_K {
+                assert_ne!(pidx[i], pidx[j], "duplicate policy index at {i},{j}");
+            }
+        }
+        // Strict argmax at slot 0 and strict monotonicity in score when nodes agree.
+        for i in 1..POL_TOP_K {
+            assert!(
+                pprob[0] > pprob[i],
+                "best_move prob {} not strict argmax over slot {i} ({})",
+                pprob[0],
+                pprob[i]
+            );
+            assert!(
+                pprob[i - 1] > pprob[i],
+                "expected monotonic probs: slot {} ({}) <= slot {i} ({})",
+                i - 1,
+                pprob[i - 1],
+                pprob[i]
+            );
+        }
+
+        // Reference-oracle parity against direct f64 Boltzmann + node blend.
+        let t_q = 30.0f64 / 350.0;
+        let q_best = (60.0f64 / 350.0).tanh();
+        let raw_q: Vec<f64> = scores[..8]
+            .iter()
+            .map(|&s| (((f64::from(s) / 350.0).tanh() - q_best) / t_q).exp())
+            .collect();
+        let sq: f64 = raw_q.iter().sum();
+        let raw_n: Vec<f64> = (0..8).map(|i| (1_000 - i * 90) as f64).collect();
+        let sn: f64 = raw_n.iter().sum();
+        for i in 0..8 {
+            let expected = (0.85 * (raw_q[i] / sq) + 0.15 * (raw_n[i] / sn)) as f32;
+            assert!(
+                (pprob[i] - expected).abs() < 1e-5,
+                "oracle mismatch slot {i}: got {}, expected {expected}",
+                pprob[i]
+            );
+        }
+
+        // Adversarial tie: runner-up ties best score and has 5x more nodes; best stays strict argmax.
+        let tied_q = vec![(mvs[0], 40), (mvs[1], 40), (mvs[2], 20)];
+        let skewed_nodes = vec![(mvs[0], 100), (mvs[1], 500), (mvs[2], 50)];
+        let (tidx, tprob) =
+            pack_q_policy_indices(&pos, mvs[0], &tied_q, &skewed_nodes, 30.0).expect("tied q");
+        assert_eq!(tidx[0], move_to_policy_idx(mvs[0], pos.side) as i16);
+        assert!(tprob[0] > tprob[1] + 1e-3, "best must stay strict argmax in fp16");
+        assert!((tprob.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Fast-ply node-share packing emits soft K=8 distribution with strict argmax.
+        let fast_raw: Vec<(Move, u64)> = mvs[..8]
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| (m, if i == 0 { 100 } else { (150 - i * 10) as u64 }))
+            .collect();
+        let (fidx, fprob) = pack_top_policy_indices(&pos, &fast_raw).expect("fast policy");
+        assert_eq!(fidx[0], move_to_policy_idx(mvs[0], pos.side) as i16);
+        assert!((fprob.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        for i in 1..POL_TOP_K {
+            assert!(fprob[i] > 0.0, "fast policy should not collapse to 1-hot");
+            assert!(fprob[0] > fprob[i], "fast policy best_move must stay strict argmax");
+        }
+    }
+
+    #[test]
+    fn compute_wdl_target_calibrated_simplex_oracle() {
+        // Pure cp WDL at cp=0 must hit draw_peak = 0.70 with symmetric W == L == 0.15.
+        let pure_zero = wdl_from_cp(0, 175.0, 0.70);
+        assert!((pure_zero[0] - 0.15).abs() < 1e-5, "W={}", pure_zero[0]);
+        assert!((pure_zero[1] - 0.70).abs() < 1e-5, "D={}", pure_zero[1]);
+        assert!((pure_zero[2] - 0.15).abs() < 1e-5, "L={}", pure_zero[2]);
+
+        // Unavailable outcome falls back to pure wdl_from_cp.
+        let no_outcome = compute_wdl_target(0, i8::MIN, 175.0);
+        for k in 0..3 {
+            assert!((no_outcome[k] - pure_zero[k]).abs() < 1e-6);
+        }
+
+        // At cp=0 with draw outcome: 0.80 * [0.15, 0.70, 0.15] + 0.20 * [0, 1, 0] = [0.12, 0.76, 0.12].
+        let draw0 = compute_wdl_target(0, 0, 175.0);
+        assert!((draw0[0] + draw0[1] + draw0[2] - 1.0).abs() < 1e-5);
+        assert!(
+            draw0[1] > 0.69 && draw0[1] < 0.77,
+            "expected calibrated draw peak ~0.70-0.76 at cp=0 draw, got {}",
+            draw0[1]
+        );
+        assert!((draw0[0] - draw0[2]).abs() < 1e-6);
+
+        // Monotonic W/L at +-400cp and exact mirror symmetry across outcomes.
+        let pos400 = compute_wdl_target(400, 1, 175.0);
+        let neg400 = compute_wdl_target(-400, -1, 175.0);
+        let pos400_d = compute_wdl_target(400, 0, 175.0);
+        let neg400_d = compute_wdl_target(-400, 0, 175.0);
+        for w in [pos400, neg400, pos400_d, neg400_d] {
+            let s = w[0] + w[1] + w[2];
+            assert!((s - 1.0).abs() < 1e-5, "simplex sum={s}");
+            assert!(w[0] >= 0.0 && w[1] >= 0.0 && w[2] >= 0.0);
+        }
+        assert!(pos400[0] > draw0[0] && draw0[0] > neg400[0]);
+        assert!(neg400[2] > draw0[2] && draw0[2] > pos400[2]);
+        assert!(pos400_d[0] > draw0[0] && neg400_d[2] > draw0[2]);
+        assert!((pos400[0] - neg400[2]).abs() < 1e-6);
+        assert!((pos400[1] - neg400[1]).abs() < 1e-6);
+
+        // Extreme cp stress check: non-negative finite simplex with no NaN/Inf.
+        for cp in [i16::MIN, -10_000, -400, 0, 400, 10_000, i16::MAX] {
+            for res in [-1i8, 0, 1] {
+                let w = compute_wdl_target(cp, res, 175.0);
+                let s = w[0] + w[1] + w[2];
+                assert!(w.iter().all(|v| v.is_finite() && *v >= 0.0));
+                assert!((s - 1.0).abs() < 1e-5, "cp={cp} res={res} sum={s}");
+            }
+        }
+    }
+
+    #[test]
+    fn tightened_draw_adjudication_boundaries() {
+        // pieces=15, ply=70 must NOT adjudicate even after 12 consecutive plies at 0cp.
+        let mut streak = 0u8;
+        for _ in 0..12 {
+            assert!(!update_draw_adjudication(15, 70, 0, &mut streak));
+        }
+        assert_eq!(streak, 0);
+
+        // pieces=14, ply=80 with |cp|<=10: 7 plies must NOT adjudicate, 8th ply MUST adjudicate.
+        streak = 0;
+        for ply_i in 0..7 {
+            assert!(
+                !update_draw_adjudication(14, 80 + ply_i, 10, &mut streak),
+                "premature draw at streak step {}",
+                ply_i + 1
+            );
+        }
+        assert!(update_draw_adjudication(14, 87, 10, &mut streak));
+
+        // pieces=14 alone (ply=50) adjudicates at 8 plies; |cp|=11 resets streak.
+        streak = 0;
+        for _ in 0..7 {
+            assert!(!update_draw_adjudication(14, 50, 9, &mut streak));
+        }
+        assert!(!update_draw_adjudication(14, 50, 11, &mut streak));
+        assert_eq!(streak, 0);
+
+        // ply=80 alone (pieces=20) adjudicates at 8 plies with |cp|<=10.
+        streak = 0;
+        for _ in 0..7 {
+            assert!(!update_draw_adjudication(20, 80, 10, &mut streak));
+        }
+        assert!(update_draw_adjudication(20, 87, 0, &mut streak));
+    }
+
+    #[test]
+    fn wave2_multi_gpu_cli_flags_parse() {
+        let argv: Vec<String> = [
+            "--npy-dir",
+            "/tmp/npy",
+            "--policy-npy-dir",
+            "/tmp/pol",
+            "--cpu-offset",
+            "6",
+            "--shard-prefix",
+            "gpu2",
+            "--arch",
+            "v6",
+            "--weights",
+            "weights.finn",
+            "--nnue",
+            "model.fnnue",
+            "--asym-open-pct",
+            "35",
+            "--root-softmax-plies",
+            "8",
+            "--full-prob-pct",
+            "12",
+            "--fast-nodes",
+            "1600",
+            "--full-nodes",
+            "12000",
+            "--policy-deep-only",
+            "--policy-temp-cp",
+            "25.0",
+            "--threads",
+            "3",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cfg = parse_args_from(&argv).expect("wave2 cli flags should parse");
+        assert_eq!(cfg.cpu_offset, 6);
+        assert!(cfg.cpu_offset_set);
+        assert_eq!(cfg.shard_prefix, "gpu2");
+        assert!(cfg.use_v6);
+        assert_eq!(cfg.weights_path, Some(PathBuf::from("weights.finn")));
+        assert_eq!(cfg.nnue_mode, "model.fnnue");
+        assert_eq!(cfg.asym_open_pct, 35);
+        assert_eq!(cfg.root_softmax_plies, 8);
+        assert_eq!(cfg.full_prob_pct, 12);
+        assert_eq!(cfg.fast_nodes, 1_600);
+        assert_eq!(cfg.deep_nodes, 12_000);
+        assert!(cfg.policy_deep_only);
+        assert!((cfg.policy_temp_cp - 25.0).abs() < 1e-6);
+        assert_eq!(cfg.threads, 3);
     }
 }
