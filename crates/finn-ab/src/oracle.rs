@@ -44,17 +44,17 @@ pub struct OracleConfig {
 impl Default for OracleConfig {
     fn default() -> Self {
         Self {
-            min_depth: 4,
+            min_depth: 3,
             max_probe_ply: 16,
             max_enqueue_ply: 14,
-            val_mg_pct: 28,
-            val_eg_pct: 16,
-            val_clamp_cp: 180,
+            val_mg_pct: 55,
+            val_eg_pct: 40,
+            val_clamp_cp: 360,
             policy_lmr_scale: 280.0,
             policy_order_scale: 40_000.0,
             prop_quiet_num: 7,
             prop_tac_num: 5,
-            prefetch_max_ply: 4,
+            prefetch_max_ply: 6,
         }
     }
 }
