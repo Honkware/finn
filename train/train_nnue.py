@@ -490,6 +490,7 @@ class NnueTrainConfig:
     hot_split_max_frac: float = 0.05
     lwf_teacher_path: Path | None = None
     lwf_alpha: float = 0.0
+    lwf_wdl_scale: float = 0.0
     hard_mine_beta: float = 0.0
     soup_k: int = 0
     auto_wdl_scale: bool = False
@@ -2995,6 +2996,11 @@ def train_nnue_npy_dir(
         if config.target_wdl_scale > 0.0
         else float(config.wdl_scale)
     )
+    lwf_teacher_scale = (
+        float(config.lwf_wdl_scale)
+        if config.lwf_wdl_scale > 0.0
+        else student_wdl_scale
+    )
     bucket_weights_t: Tensor | None = None
     flg_val: Tensor | None = None
     val_holdout_by_shard: dict[int, np.ndarray] = {}
@@ -3093,7 +3099,7 @@ def train_nnue_npy_dir(
                         else None
                     )
                     t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
-                    t_wdl_train[t0:t1] = torch.sigmoid(t_cp / data_wdl_scale).to(
+                    t_wdl_train[t0:t1] = torch.sigmoid(t_cp / lwf_teacher_scale).to(
                         dst_dev, dtype=torch.float16
                     )
             teacher = None
@@ -3413,7 +3419,7 @@ def train_nnue_npy_dir(
                     assert teacher is not None
                     with torch.no_grad():
                         t_cp = teacher.forward_padded(sb, nb, bb, use_bf16=use_bf16)
-                        t_wdl = torch.sigmoid(t_cp / data_wdl_scale)
+                        t_wdl = torch.sigmoid(t_cp / lwf_teacher_scale)
                 lwf_loss = wdl_sigmoid_mse(
                     eval_cp, t_wdl, wb, scale=student_wdl_scale, loss_power=2.0
                 )
@@ -3531,7 +3537,7 @@ def train_nnue_npy_dir(
                                         else None
                                     )
                                     t_cp = teacher.forward_padded(ts, tn, tb_b, use_bf16=use_bf16)
-                                    t_wdl_ch[t0:t1] = torch.sigmoid(t_cp / data_wdl_scale).to(
+                                    t_wdl_ch[t0:t1] = torch.sigmoid(t_cp / lwf_teacher_scale).to(
                                         ch_dev, dtype=torch.float16
                                     )
 
@@ -4357,6 +4363,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Weight on LwF distillation loss when --lwf-teacher is set",
     )
     parser.add_argument(
+        "--lwf-wdl-scale",
+        type=float,
+        default=0.0,
+        help="WDL sigmoid divisor for --lwf-teacher centipawns (0=use target/student WDL scale)",
+    )
+    parser.add_argument(
         "--hard-mine-beta",
         type=float,
         default=0.0,
@@ -4482,6 +4494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hot_split_every=args.hot_split_every,
         lwf_teacher_path=args.lwf_teacher,
         lwf_alpha=args.lwf_alpha,
+        lwf_wdl_scale=args.lwf_wdl_scale,
         hard_mine_beta=args.hard_mine_beta,
         soup_k=args.soup_k,
         auto_wdl_scale=args.auto_wdl_scale,
