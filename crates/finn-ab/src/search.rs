@@ -1822,7 +1822,7 @@ impl TacticalSearcher {
         {
             tt_move = entry.best_move;
             tt_hit = Some(entry);
-            if ply > 0 && !is_pv && entry.depth >= depth.saturating_add(1) {
+            if ply > 0 && !is_pv && pos.halfmove < 90 && entry.depth >= depth.saturating_add(1) {
                 let tt_score = score_from_tt(entry.score, ply);
                 match entry.bound {
                     ProbeBound::Exact => return tt_score,
@@ -3287,8 +3287,7 @@ impl TacticalSearcher {
                 && best_score.abs() < MATE_THRESHOLD
                 && residual_aligns
             {
-                let base_static = static_eval_here - side_sign * self.oracle_bias_white[ply];
-                let residual = (best_score - base_static).clamp(-1_024, 1_024);
+                let residual = (best_score - static_eval_here).clamp(-1_024, 1_024);
                 let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 4).clamp(-4_096, 4_096);
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
