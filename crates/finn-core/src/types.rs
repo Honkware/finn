@@ -263,10 +263,35 @@ impl Move {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
 pub struct MoveList {
-    moves: [Move; 256],
+    moves: [std::mem::MaybeUninit<Move>; 256],
     len: usize,
+}
+
+impl Copy for MoveList {}
+
+#[allow(clippy::non_canonical_clone_impl)]
+impl Clone for MoveList {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut out = Self::new();
+        let n = self.len;
+        // SAFETY: `self.moves[..n]` is initialized and `out.moves` does not alias `self.moves`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.moves.as_ptr(), out.moves.as_mut_ptr(), n);
+        }
+        out.len = n;
+        out
+    }
+}
+
+impl std::fmt::Debug for MoveList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveList")
+            .field("moves", &self.as_slice())
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 impl Default for MoveList {
@@ -280,7 +305,7 @@ impl MoveList {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            moves: [Move::NONE; 256],
+            moves: [const { std::mem::MaybeUninit::uninit() }; 256],
             len: 0,
         }
     }
@@ -288,7 +313,7 @@ impl MoveList {
     #[inline]
     pub fn push(&mut self, mv: Move) {
         debug_assert!(self.len < 256);
-        self.moves[self.len] = mv;
+        self.moves[self.len].write(mv);
         self.len += 1;
     }
 
@@ -309,12 +334,14 @@ impl MoveList {
 
     #[inline]
     pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.len]
+        // SAFETY: `moves[..self.len]` is initialized by `push` or `clone`.
+        unsafe { std::slice::from_raw_parts(self.moves.as_ptr().cast::<Move>(), self.len) }
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
+        // SAFETY: `moves[..self.len]` is initialized by `push` or `clone`.
+        unsafe { std::slice::from_raw_parts_mut(self.moves.as_mut_ptr().cast::<Move>(), self.len) }
     }
 
     #[inline]

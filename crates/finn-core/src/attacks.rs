@@ -1,4 +1,6 @@
-use std::sync::OnceLock;
+use std::cell::UnsafeCell;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::types::{Color, Square};
 
@@ -41,13 +43,30 @@ const BISHOP_MAGICS: [u64; 64] = [
     0x01a0_0100_0803_0410, 0xa102_0004_8810_2d01, 0x0801_e020_2208_e104, 0x0104_0830_0100_2108,
 ];
 
+const SLIDER_TABLE_LEN: usize = 107_648;
+const ROOK_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+const BISHOP_DIRS: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
+#[repr(C)]
 struct MagicEntry {
     mask: u64,
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     magic: u64,
     offset: usize,
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     shift: u32,
+}
+
+const fn make_entry(mask: u64, _magic: u64, offset: usize, _shift: u32) -> MagicEntry {
+    MagicEntry {
+        mask,
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        magic: _magic,
+        offset,
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        shift: _shift,
+    }
 }
 
 const fn init_knights() -> [u64; 64] {
@@ -125,19 +144,144 @@ const fn init_pawns() -> [[u64; 64]; 2] {
     t
 }
 
+const fn slider_ray_attacks(sq: usize, occ: u64, dirs: &[(i32, i32); 4]) -> u64 {
+    let f0 = (sq & 7) as i32;
+    let r0 = (sq >> 3) as i32;
+    let mut atk = 0u64;
+    let mut d = 0usize;
+    while d < 4 {
+        let (df, dr) = dirs[d];
+        let mut f = f0 + df;
+        let mut r = r0 + dr;
+        while f >= 0 && f < 8 && r >= 0 && r < 8 {
+            let bit = 1u64 << ((r * 8 + f) as usize);
+            atk |= bit;
+            if (occ & bit) != 0 {
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+        d += 1;
+    }
+    atk
+}
+
+const fn init_slider_entries() -> ([MagicEntry; 64], [MagicEntry; 64]) {
+    let empty = make_entry(0, 0, 0, 64);
+    let mut rook_entries = [empty; 64];
+    let mut bishop_entries = [empty; 64];
+    let mut offset = 0usize;
+
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f = sq & 7;
+        let r = sq >> 3;
+        let mut mask = 0u64;
+        let mut rr = r + 1;
+        while rr < 7 {
+            mask |= 1u64 << (rr * 8 + f);
+            rr += 1;
+        }
+        let mut rr = 1;
+        while rr < r {
+            mask |= 1u64 << (rr * 8 + f);
+            rr += 1;
+        }
+        let mut ff = f + 1;
+        while ff < 7 {
+            mask |= 1u64 << (r * 8 + ff);
+            ff += 1;
+        }
+        let mut ff = 1;
+        while ff < f {
+            mask |= 1u64 << (r * 8 + ff);
+            ff += 1;
+        }
+        let bits = mask.count_ones();
+        rook_entries[sq] = make_entry(mask, ROOK_MAGICS[sq], offset, 64 - bits);
+        offset += 1usize << bits;
+        sq += 1;
+    }
+
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f0 = (sq & 7) as i32;
+        let r0 = (sq >> 3) as i32;
+        let mut mask = 0u64;
+        let mut d = 0usize;
+        while d < 4 {
+            let (df, dr) = BISHOP_DIRS[d];
+            let mut f = f0 + df;
+            let mut r = r0 + dr;
+            while f > 0 && f < 7 && r > 0 && r < 7 {
+                mask |= 1u64 << ((r * 8 + f) as usize);
+                f += df;
+                r += dr;
+            }
+            d += 1;
+        }
+        let bits = mask.count_ones();
+        bishop_entries[sq] = make_entry(mask, BISHOP_MAGICS[sq], offset, 64 - bits);
+        offset += 1usize << bits;
+        sq += 1;
+    }
+    assert!(offset == SLIDER_TABLE_LEN);
+    (rook_entries, bishop_entries)
+}
+
+const fn init_between_and_line() -> ([[u64; 64]; 64], [[u64; 64]; 64]) {
+    let mut between = [[0u64; 64]; 64];
+    let mut line = [[0u64; 64]; 64];
+    let mut a = 0usize;
+    while a < 64 {
+        let a_bit = 1u64 << a;
+        let rook_a = slider_ray_attacks(a, 0, &ROOK_DIRS);
+        let bishop_a = slider_ray_attacks(a, 0, &BISHOP_DIRS);
+        let mut b = 0usize;
+        while b < 64 {
+            if a != b {
+                let b_bit = 1u64 << b;
+                if (rook_a & b_bit) != 0 {
+                    let rook_b = slider_ray_attacks(b, 0, &ROOK_DIRS);
+                    line[a][b] = (rook_a & rook_b) | a_bit | b_bit;
+                    between[a][b] = slider_ray_attacks(a, b_bit, &ROOK_DIRS)
+                        & slider_ray_attacks(b, a_bit, &ROOK_DIRS);
+                } else if (bishop_a & b_bit) != 0 {
+                    let bishop_b = slider_ray_attacks(b, 0, &BISHOP_DIRS);
+                    line[a][b] = (bishop_a & bishop_b) | a_bit | b_bit;
+                    between[a][b] = slider_ray_attacks(a, b_bit, &BISHOP_DIRS)
+                        & slider_ray_attacks(b, a_bit, &BISHOP_DIRS);
+                }
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    (between, line)
+}
+
+const SLIDER_ENTRIES_INIT: ([MagicEntry; 64], [MagicEntry; 64]) = init_slider_entries();
+const BETWEEN_AND_LINE_INIT: ([[u64; 64]; 64], [[u64; 64]; 64]) = init_between_and_line();
+
 static KNIGHT_ATTACKS: [u64; 64] = init_knights();
 static KING_ATTACKS: [u64; 64] = init_kings();
 static PAWN_ATTACKS: [[u64; 64]; 2] = init_pawns();
+static ROOK_ENTRIES: [MagicEntry; 64] = SLIDER_ENTRIES_INIT.0;
+static BISHOP_ENTRIES: [MagicEntry; 64] = SLIDER_ENTRIES_INIT.1;
+static BETWEEN_BB: [[u64; 64]; 64] = BETWEEN_AND_LINE_INIT.0;
+static LINE_BB: [[u64; 64]; 64] = BETWEEN_AND_LINE_INIT.1;
 
-struct AttackTables {
-    rook_entries: [MagicEntry; 64],
-    bishop_entries: [MagicEntry; 64],
-    slider_table: Box<[u64]>,
-    between: Box<[[u64; 64]; 64]>,
-    line: Box<[[u64; 64]; 64]>,
-}
+// Flat .bss storage (861 KB) avoids heap Box indirection and binary .rodata bloat.
+struct SliderTableCell(UnsafeCell<[u64; SLIDER_TABLE_LEN]>);
 
-static TABLES: OnceLock<AttackTables> = OnceLock::new();
+// SAFETY: Mutated once inside `SLIDER_ONCE.call_once` before publishing `SLIDER_READY` with Release;
+// all subsequent accesses are shared reads after observing `SLIDER_READY` with Acquire.
+unsafe impl Sync for SliderTableCell {}
+
+static SLIDER_TABLE: SliderTableCell = SliderTableCell(UnsafeCell::new([0u64; SLIDER_TABLE_LEN]));
+static SLIDER_READY: AtomicBool = AtomicBool::new(false);
+static SLIDER_ONCE: Once = Once::new();
 
 #[inline(always)]
 fn slider_idx(e: MagicEntry, occ: u64) -> usize {
@@ -152,176 +296,77 @@ fn slider_idx(e: MagicEntry, occ: u64) -> usize {
     }
 }
 
-fn slider_ray_attacks(sq: usize, occ: u64, dirs: &[(i32, i32)]) -> u64 {
-    let f0 = (sq & 7) as i32;
-    let r0 = (sq >> 3) as i32;
-    let mut atk = 0u64;
-    for &(df, dr) in dirs {
-        let mut f = f0 + df;
-        let mut r = r0 + dr;
-        while (0..8).contains(&f) && (0..8).contains(&r) {
-            let bit = 1u64 << ((r * 8 + f) as usize);
-            atk |= bit;
-            if (occ & bit) != 0 {
-                break;
-            }
-            f += df;
-            r += dr;
-        }
-    }
-    atk
-}
-
-fn init_tables() -> AttackTables {
-    // Fancy magic / PEXT table packs 102,400 rook + 5,248 bishop entries into one 861 KB allocation.
-    let mut slider_table = vec![0u64; 107_648].into_boxed_slice();
-    let empty_entry = MagicEntry {
-        mask: 0,
-        magic: 0,
-        offset: 0,
-        shift: 64,
-    };
-    let mut rook_entries = [empty_entry; 64];
-    let mut bishop_entries = [empty_entry; 64];
-    let mut offset = 0usize;
-
-    let rook_dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    let bishop_dirs = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-
-    for sq in 0..64 {
-        let f = sq & 7;
-        let r = sq >> 3;
-        let mut mask = 0u64;
-        for rr in (r + 1)..7 {
-            mask |= 1u64 << (rr * 8 + f);
-        }
-        for rr in 1..r {
-            mask |= 1u64 << (rr * 8 + f);
-        }
-        for ff in (f + 1)..7 {
-            mask |= 1u64 << (r * 8 + ff);
-        }
-        for ff in 1..f {
-            mask |= 1u64 << (r * 8 + ff);
-        }
-        let bits = mask.count_ones();
-        let shift = 64 - bits;
-        let magic = ROOK_MAGICS[sq];
-        let entry = MagicEntry {
-            mask,
-            magic,
-            offset,
-            shift,
-        };
-        rook_entries[sq] = entry;
-        let mut sub = 0u64;
-        loop {
-            let idx = slider_idx(entry, sub);
-            slider_table[idx] = slider_ray_attacks(sq, sub, &rook_dirs);
-            sub = sub.wrapping_sub(mask) & mask;
-            if sub == 0 {
-                break;
+#[cold]
+#[inline(never)]
+fn init_slider_table_cold() {
+    SLIDER_ONCE.call_once(|| {
+        // SAFETY: `SLIDER_ONCE` guarantees exclusive initialization before `SLIDER_READY` is true.
+        let slider_table = unsafe { &mut *SLIDER_TABLE.0.get() };
+        for sq in 0..64 {
+            let entry = ROOK_ENTRIES[sq];
+            let mask = entry.mask;
+            let mut sub = 0u64;
+            loop {
+                let idx = slider_idx(entry, sub);
+                slider_table[idx] = slider_ray_attacks(sq, sub, &ROOK_DIRS);
+                sub = sub.wrapping_sub(mask) & mask;
+                if sub == 0 {
+                    break;
+                }
             }
         }
-        offset += 1usize << bits;
-    }
-
-    for sq in 0..64 {
-        let f0 = (sq & 7) as i32;
-        let r0 = (sq >> 3) as i32;
-        let mut mask = 0u64;
-        for &(df, dr) in &bishop_dirs {
-            let mut f = f0 + df;
-            let mut r = r0 + dr;
-            while f > 0 && f < 7 && r > 0 && r < 7 {
-                mask |= 1u64 << ((r * 8 + f) as usize);
-                f += df;
-                r += dr;
+        for sq in 0..64 {
+            let entry = BISHOP_ENTRIES[sq];
+            let mask = entry.mask;
+            let mut sub = 0u64;
+            loop {
+                let idx = slider_idx(entry, sub);
+                slider_table[idx] = slider_ray_attacks(sq, sub, &BISHOP_DIRS);
+                sub = sub.wrapping_sub(mask) & mask;
+                if sub == 0 {
+                    break;
+                }
             }
         }
-        let bits = mask.count_ones();
-        let shift = 64 - bits;
-        let magic = BISHOP_MAGICS[sq];
-        let entry = MagicEntry {
-            mask,
-            magic,
-            offset,
-            shift,
-        };
-        bishop_entries[sq] = entry;
-        let mut sub = 0u64;
-        loop {
-            let idx = slider_idx(entry, sub);
-            slider_table[idx] = slider_ray_attacks(sq, sub, &bishop_dirs);
-            sub = sub.wrapping_sub(mask) & mask;
-            if sub == 0 {
-                break;
-            }
-        }
-        offset += 1usize << bits;
-    }
-    debug_assert_eq!(offset, slider_table.len());
-
-    let mut between = Box::new([[0u64; 64]; 64]);
-    let mut line = Box::new([[0u64; 64]; 64]);
-    for a in 0..64 {
-        let a_bit = 1u64 << a;
-        let rook_a = slider_ray_attacks(a, 0, &rook_dirs);
-        let bishop_a = slider_ray_attacks(a, 0, &bishop_dirs);
-        for b in 0..64 {
-            if a == b {
-                continue;
-            }
-            let b_bit = 1u64 << b;
-            if (rook_a & b_bit) != 0 {
-                let rook_b = slider_ray_attacks(b, 0, &rook_dirs);
-                line[a][b] = (rook_a & rook_b) | a_bit | b_bit;
-                between[a][b] =
-                    slider_ray_attacks(a, b_bit, &rook_dirs) & slider_ray_attacks(b, a_bit, &rook_dirs);
-            } else if (bishop_a & b_bit) != 0 {
-                let bishop_b = slider_ray_attacks(b, 0, &bishop_dirs);
-                line[a][b] = (bishop_a & bishop_b) | a_bit | b_bit;
-                between[a][b] = slider_ray_attacks(a, b_bit, &bishop_dirs)
-                    & slider_ray_attacks(b, a_bit, &bishop_dirs);
-            }
-        }
-    }
-
-    AttackTables {
-        rook_entries,
-        bishop_entries,
-        slider_table,
-        between,
-        line,
-    }
+        SLIDER_READY.store(true, Ordering::Release);
+    });
 }
 
 #[inline(always)]
-fn tables() -> &'static AttackTables {
-    TABLES.get_or_init(init_tables)
+fn slider_table() -> &'static [u64; SLIDER_TABLE_LEN] {
+    if !SLIDER_READY.load(Ordering::Acquire) {
+        init_slider_table_cold();
+    }
+    // SAFETY: `SLIDER_TABLE` is fully initialized and immutable once `SLIDER_READY` is observed true.
+    unsafe { &*SLIDER_TABLE.0.get() }
 }
 
 #[inline(always)]
 pub fn bishop_attacks(sq: Square, occ: u64) -> u64 {
-    let t = tables();
-    let e = t.bishop_entries[sq.index() & 63];
+    let table = slider_table();
+    let e = BISHOP_ENTRIES[sq.index() & 63];
     let idx = slider_idx(e, occ);
     // SAFETY: `slider_idx` maps any occupancy into `e.offset .. e.offset + (1 << bits) <= 107_648`.
-    unsafe { *t.slider_table.get_unchecked(idx) }
+    unsafe { *table.get_unchecked(idx) }
 }
 
 #[inline(always)]
 pub fn rook_attacks(sq: Square, occ: u64) -> u64 {
-    let t = tables();
-    let e = t.rook_entries[sq.index() & 63];
+    let table = slider_table();
+    let e = ROOK_ENTRIES[sq.index() & 63];
     let idx = slider_idx(e, occ);
     // SAFETY: `slider_idx` maps any occupancy into `e.offset .. e.offset + (1 << bits) <= 107_648`.
-    unsafe { *t.slider_table.get_unchecked(idx) }
+    unsafe { *table.get_unchecked(idx) }
 }
 
 #[inline(always)]
 pub fn queen_attacks(sq: Square, occ: u64) -> u64 {
-    bishop_attacks(sq, occ) | rook_attacks(sq, occ)
+    let table = slider_table();
+    let idx = sq.index() & 63;
+    let b_idx = slider_idx(BISHOP_ENTRIES[idx], occ);
+    let r_idx = slider_idx(ROOK_ENTRIES[idx], occ);
+    // SAFETY: Both indices map strictly inside `0..SLIDER_TABLE_LEN`.
+    unsafe { *table.get_unchecked(b_idx) | *table.get_unchecked(r_idx) }
 }
 
 #[inline(always)]
@@ -342,11 +387,11 @@ pub fn pawn_attacks(color: Color, sq: Square) -> u64 {
 /// Squares strictly between `a` and `b` on a shared rank, file, or diagonal.
 #[inline(always)]
 pub fn between_bb(a: Square, b: Square) -> u64 {
-    tables().between[a.index() & 63][b.index() & 63]
+    BETWEEN_BB[a.index() & 63][b.index() & 63]
 }
 
 /// Full rank, file, or diagonal passing through `a` and `b` (including both endpoints).
 #[inline(always)]
 pub fn line_bb(a: Square, b: Square) -> u64 {
-    tables().line[a.index() & 63][b.index() & 63]
+    LINE_BB[a.index() & 63][b.index() & 63]
 }

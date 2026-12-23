@@ -14,9 +14,25 @@ EPD_FILE="${EPD_FILE:-}"
 BENCH_POSITIONS="${BENCH_POSITIONS:-16}"
 BENCH_NODES="${BENCH_NODES:-500000}"
 OUT_BIN="${OUT_BIN:-}"
+OUT_DATAGEN_BIN="${OUT_DATAGEN_BIN:-}"
+BUILD_DATAGEN="${BUILD_DATAGEN:-0}"
 CARGO_EXTRA_ARGS="${CARGO_EXTRA_ARGS:-}"
 
-PGO_LTO="${PGO_LTO:-thin}"
+PGO_INST_LTO="${PGO_INST_LTO:-thin}"
+PGO_LTO="${PGO_LTO:-fat}"
+
+if [[ -z "$NNUE_FILE" ]]; then
+    echo "[pgo] warning: NNUE_FILE is unset; FNNUE006 deep-head / VNNI paths will NOT be profiled hot." >&2
+    echo "[pgo] warning: pass NNUE_FILE=/path/to/net.fnnue (and optionally SMALL_NNUE_FILE=...) for full NNUE PGO coverage." >&2
+elif [[ ! -f "$NNUE_FILE" ]]; then
+    echo "error: NNUE_FILE not found: $NNUE_FILE" >&2
+    exit 1
+fi
+
+if [[ -n "$SMALL_NNUE_FILE" && ! -f "$SMALL_NNUE_FILE" ]]; then
+    echo "error: SMALL_NNUE_FILE not found: $SMALL_NNUE_FILE" >&2
+    exit 1
+fi
 
 find_llvm_profdata() {
     if command -v llvm-profdata >/dev/null 2>&1; then
@@ -47,12 +63,12 @@ PROF_MERGED="$PGO_DIR/merged.profdata"
 INST_TARGET_DIR="$PGO_DIR/target_inst"
 mkdir -p "$PROF_RAW_DIR"
 
-echo "[pgo] stage 1/4: building instrumented finn (target-cpu=$TARGET_CPU, lto=$PGO_LTO)"
+echo "[pgo] stage 1/4: building instrumented finn (target-cpu=$TARGET_CPU, lto=$PGO_INST_LTO)"
 (
     cd "$REPO_ROOT"
     # shellcheck disable=SC2086
     CARGO_TARGET_DIR="$INST_TARGET_DIR" \
-    CARGO_PROFILE_RELEASE_LTO="$PGO_LTO" \
+    CARGO_PROFILE_RELEASE_LTO="$PGO_INST_LTO" \
     RUSTFLAGS="-C target-cpu=$TARGET_CPU -C profile-generate=$PROF_RAW_DIR" \
         cargo build --release -p finn-uci --bin finn $CARGO_EXTRA_ARGS --quiet
 )
@@ -144,13 +160,19 @@ PY
 echo "[pgo] stage 3/4: merging profiles via $LLVM_PROFDATA"
 "$LLVM_PROFDATA" merge -o "$PROF_MERGED" "$PROF_RAW_DIR"
 
-echo "[pgo] stage 4/4: building PGO-optimized finn binary (lto=$PGO_LTO)"
+BIN_ARGS=(--bin finn)
+if [[ "$BUILD_DATAGEN" == "1" ]]; then
+    BIN_ARGS+=(--bin finn-datagen)
+    echo "[pgo] stage 4/4: building PGO-optimized finn + finn-datagen (target-cpu=$TARGET_CPU, lto=$PGO_LTO)"
+else
+    echo "[pgo] stage 4/4: building PGO-optimized finn (target-cpu=$TARGET_CPU, lto=$PGO_LTO)"
+fi
 (
     cd "$REPO_ROOT"
     # shellcheck disable=SC2086
     CARGO_PROFILE_RELEASE_LTO="$PGO_LTO" \
     RUSTFLAGS="-C target-cpu=$TARGET_CPU -C profile-use=$PROF_MERGED -C llvm-args=-pgo-warn-missing-function" \
-        cargo build --release -p finn-uci --bin finn $CARGO_EXTRA_ARGS --quiet
+        cargo build --release -p finn-uci "${BIN_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
 )
 
 FINAL_BIN="$REPO_ROOT/target/release/finn"
@@ -159,4 +181,14 @@ if [[ -n "$OUT_BIN" ]]; then
     echo "[pgo] wrote $OUT_BIN"
 else
     echo "[pgo] built $FINAL_BIN"
+fi
+
+if [[ "$BUILD_DATAGEN" == "1" ]]; then
+    FINAL_DATAGEN_BIN="$REPO_ROOT/target/release/finn-datagen"
+    if [[ -n "$OUT_DATAGEN_BIN" ]]; then
+        cp "$FINAL_DATAGEN_BIN" "$OUT_DATAGEN_BIN"
+        echo "[pgo] wrote $OUT_DATAGEN_BIN"
+    else
+        echo "[pgo] built $FINAL_DATAGEN_BIN"
+    fi
 fi
