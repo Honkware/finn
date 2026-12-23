@@ -502,28 +502,21 @@ __global__ void finn_cast_fp16_to_fp8_kernel(
         for (int i = tid; i < vec_n; i += stride) {
             const float4 raw = src4[i];
             const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-            uint8_t packed[8];
+            uint16_t packed[4];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const float2 f = __half22float2(h2[k]);
-                const float v0 = fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f);
-                const float v1 = fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f);
-                packed[2 * k] = static_cast<uint8_t>(
-                    __nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3)
+                const float2 v = make_float2(
+                    fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f)
                 );
-                packed[2 * k + 1] = static_cast<uint8_t>(
-                    __nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3)
+                packed[k] = static_cast<uint16_t>(
+                    __nv_cvt_float2_to_fp8x2(v, __NV_SATFINITE, __NV_E4M3)
                 );
             }
             uint2 out2;
-            out2.x = static_cast<uint32_t>(packed[0])
-                   | (static_cast<uint32_t>(packed[1]) << 8)
-                   | (static_cast<uint32_t>(packed[2]) << 16)
-                   | (static_cast<uint32_t>(packed[3]) << 24);
-            out2.y = static_cast<uint32_t>(packed[4])
-                   | (static_cast<uint32_t>(packed[5]) << 8)
-                   | (static_cast<uint32_t>(packed[6]) << 16)
-                   | (static_cast<uint32_t>(packed[7]) << 24);
+            out2.x = static_cast<uint32_t>(packed[0]) | (static_cast<uint32_t>(packed[1]) << 16);
+            out2.y = static_cast<uint32_t>(packed[2]) | (static_cast<uint32_t>(packed[3]) << 16);
             dst2[i] = out2;
         }
         const int tail_start = vec_n << 3;
@@ -567,28 +560,21 @@ __global__ void finn_cast_fp16_to_fp8_from_amax_kernel(
         for (int i = tid; i < vec_n; i += stride) {
             const float4 raw = src4[i];
             const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
-            uint8_t packed[8];
+            uint16_t packed[4];
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const float2 f = __half22float2(h2[k]);
-                const float v0 = fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f);
-                const float v1 = fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f);
-                packed[2 * k] = static_cast<uint8_t>(
-                    __nv_cvt_float_to_fp8(v0, __NV_SATFINITE, __NV_E4M3)
+                const float2 v = make_float2(
+                    fminf(fmaxf(f.x * inv_scale, -448.0f), 448.0f),
+                    fminf(fmaxf(f.y * inv_scale, -448.0f), 448.0f)
                 );
-                packed[2 * k + 1] = static_cast<uint8_t>(
-                    __nv_cvt_float_to_fp8(v1, __NV_SATFINITE, __NV_E4M3)
+                packed[k] = static_cast<uint16_t>(
+                    __nv_cvt_float2_to_fp8x2(v, __NV_SATFINITE, __NV_E4M3)
                 );
             }
             uint2 out2;
-            out2.x = static_cast<uint32_t>(packed[0])
-                   | (static_cast<uint32_t>(packed[1]) << 8)
-                   | (static_cast<uint32_t>(packed[2]) << 16)
-                   | (static_cast<uint32_t>(packed[3]) << 24);
-            out2.y = static_cast<uint32_t>(packed[4])
-                   | (static_cast<uint32_t>(packed[5]) << 8)
-                   | (static_cast<uint32_t>(packed[6]) << 16)
-                   | (static_cast<uint32_t>(packed[7]) << 24);
+            out2.x = static_cast<uint32_t>(packed[0]) | (static_cast<uint32_t>(packed[1]) << 16);
+            out2.y = static_cast<uint32_t>(packed[2]) | (static_cast<uint32_t>(packed[3]) << 16);
             dst2[i] = out2;
         }
         const int tail_start = vec_n << 3;
@@ -1413,9 +1399,10 @@ void run_transformer_block(
     const bool use_fp8_dn =
         !use_fp4_dn && fp8_plan && fp8_plan->ffn_dn.valid && layer.ffn_dn_w_fp8 && layer.ffn_dn_desc;
 
-    const bool fused_attn_amax = use_fp8_qkv && use_fp8_out && (arena.d_act_amax != nullptr);
+    const bool fused_attn_amax =
+        arena.use_fused_fp8 && use_fp8_qkv && use_fp8_out && (arena.d_act_amax != nullptr);
     const bool fused_ffn_amax =
-        fused_attn_amax && use_fp8_gu && use_fp8_dn;
+        arena.use_fused_fp8 && use_fp8_gu && use_fp8_dn && (arena.d_act_amax != nullptr);
     float* amax_attn0 = fused_attn_amax ? arena.d_act_amax : nullptr;
     float* amax_attn1 = fused_attn_amax ? (arena.d_act_amax + 1) : nullptr;
     float* amax_ffn0 = fused_ffn_amax ? arena.d_act_amax : nullptr;

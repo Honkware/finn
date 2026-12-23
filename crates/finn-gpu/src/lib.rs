@@ -21,7 +21,7 @@ pub const INPUT_PLANES: usize = 112;
 pub const BOARD_SQUARES: usize = 64;
 pub const PLANE_STRIDE: usize = INPUT_PLANES * BOARD_SQUARES;
 pub const POLICY_SIZE: usize = 1858;
-pub const GRAPH_BUCKETS: [usize; 10] = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512];
+pub const GRAPH_BUCKETS: [usize; 13] = [1, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512];
 
 const RING_CAPACITY: usize = 4096;
 const PIECE_VALUES: [f32; 6] = [1.0, 3.1, 3.3, 5.0, 9.2, 0.0];
@@ -570,18 +570,158 @@ mod tests {
 
     #[test]
     fn graph_bucket_selection_covers_edges() {
-        assert_eq!(EvalBackend::bucket_for(0), 16);
-        assert_eq!(EvalBackend::bucket_for(1), 16);
+        assert_eq!(GRAPH_BUCKETS.len(), 13);
+        assert_eq!(EvalBackend::bucket_for(0), 1);
+        assert_eq!(EvalBackend::bucket_for(1), 1);
+        assert_eq!(EvalBackend::bucket_for(2), 4);
+        assert_eq!(EvalBackend::bucket_for(4), 4);
+        assert_eq!(EvalBackend::bucket_for(5), 8);
+        assert_eq!(EvalBackend::bucket_for(8), 8);
+        assert_eq!(EvalBackend::bucket_for(9), 16);
         assert_eq!(EvalBackend::bucket_for(16), 16);
         assert_eq!(EvalBackend::bucket_for(17), 32);
         assert_eq!(EvalBackend::bucket_for(32), 32);
         assert_eq!(EvalBackend::bucket_for(33), 48);
         assert_eq!(EvalBackend::bucket_for(48), 48);
         assert_eq!(EvalBackend::bucket_for(49), 64);
+        assert_eq!(EvalBackend::bucket_for(64), 64);
         assert_eq!(EvalBackend::bucket_for(128), 128);
+        assert_eq!(EvalBackend::bucket_for(192), 192);
         assert_eq!(EvalBackend::bucket_for(255), 256);
+        assert_eq!(EvalBackend::bucket_for(384), 384);
         assert_eq!(EvalBackend::bucket_for(512), 512);
         assert_eq!(EvalBackend::bucket_for(768), 512);
+    }
+
+    #[test]
+    fn looped_mid60_dimensions_pass_weight_and_reference_validation() {
+        let spec = FinnModelSpec {
+            d_model: 640,
+            n_heads: 20,
+            d_ff: 1920,
+            n_prelude: 1,
+            n_loop_layers: 6,
+            k_tier1: 2,
+            k_tier2: 4,
+            n_coda: 1,
+            smolgen_hidden: 256,
+            smolgen_gen_sz: 256,
+            quant_mode: QuantMode::Fp8,
+            flags: 0,
+        };
+
+        // Verify CUDA kernel alignment and limit invariants for LoopedMid60.
+        assert_eq!(spec.d_model % spec.n_heads, 0);
+        assert_eq!(spec.d_model / spec.n_heads, 32);
+        assert_eq!(spec.d_model % 16, 0);
+        assert_eq!(spec.d_ff % 16, 0);
+        assert_eq!(spec.d_model % 64, 0);
+        assert_eq!(spec.d_ff % 64, 0);
+        assert!((spec.n_prelude as usize) <= FINN_MAX_PRELUDE);
+        assert!((spec.n_loop_layers as usize) <= FINN_MAX_LOOP);
+        assert!((spec.n_coda as usize) <= FINN_MAX_CODA);
+
+        // Header encode/parse roundtrip with representative LoopedMid60 tensor shapes.
+        let d = spec.d_model as usize;
+        let ln_gamma: Vec<u8> = (0..d)
+            .flat_map(|_| f32_to_f16(1.0).to_le_bytes())
+            .collect();
+        let step_embed: Vec<u8> = (0..(spec.k_tier2 as usize) * d)
+            .flat_map(|_| f32_to_f16(0.0).to_le_bytes())
+            .collect();
+        let inputs = [
+            TensorInput {
+                name: "loop_step_embed",
+                dtype: TensorDtype::F16,
+                shape: &[spec.k_tier2, spec.d_model],
+                data: &step_embed,
+            },
+            TensorInput {
+                name: "prelude.0.ln1_gamma",
+                dtype: TensorDtype::F16,
+                shape: &[spec.d_model],
+                data: &ln_gamma,
+            },
+            TensorInput {
+                name: "loop.5.ln2_gamma",
+                dtype: TensorDtype::F16,
+                shape: &[spec.d_model],
+                data: &ln_gamma,
+            },
+            TensorInput {
+                name: "coda.0.ln1_gamma",
+                dtype: TensorDtype::F16,
+                shape: &[spec.d_model],
+                data: &ln_gamma,
+            },
+        ];
+        let encoded = encode_finn_weights(&spec, &inputs).expect("encode LoopedMid60 archive");
+        let parsed = parse_finn_weights(encoded).expect("parse LoopedMid60 archive");
+        assert_eq!(parsed.spec, spec);
+
+        // Verify slab element count matches the exact CUDA bind_weight_views formula.
+        let ff = spec.d_ff as usize;
+        let h = spec.n_heads as usize;
+        let sh = spec.smolgen_hidden as usize;
+        let sg = spec.smolgen_gen_sz as usize;
+        let k_steps = spec.k_tier2.max(spec.k_tier1) as usize;
+        let total_layers = (spec.n_prelude + spec.n_loop_layers + spec.n_coda) as usize;
+        let shared = (INPUT_PLANES * d)
+            + (BOARD_SQUARES * d)
+            + (k_steps * d)
+            + (sg * BOARD_SQUARES * BOARD_SQUARES)
+            + d
+            + (5 * d)
+            + 5
+            + (64 * d)
+            + (64 * d)
+            + (3 * 64);
+        let per_layer = d
+            + (3 * d * d)
+            + (d * d)
+            + (d * reference::SMOLGEN_COMPRESS_DIM)
+            + (sh * BOARD_SQUARES * reference::SMOLGEN_COMPRESS_DIM)
+            + (h * sg * sh)
+            + d
+            + (ff * d)
+            + (ff * d)
+            + (d * ff);
+        assert_eq!(
+            compute_weight_slab_elems(&spec),
+            shared + total_layers * per_layer
+        );
+
+        // Verify Smolgen + MHA reference validation and execution at B=1 for LoopedMid60.
+        let params = reference::SmolgenMhaParams {
+            batch: 1,
+            d_model: d,
+            n_heads: h,
+            smolgen_hidden: sh,
+            smolgen_gen_sz: sg,
+        };
+        assert_eq!(params.validate().expect("LoopedMid60 smolgen params"), 32);
+
+        let token_elems = params.batch * BOARD_SQUARES * d;
+        let q = vec![0.1f32; token_elems];
+        let k = vec![0.1f32; token_elems];
+        let v = vec![1.0f32; token_elems];
+        let hidden = vec![0.05f32; token_elems];
+        let w_compress = vec![0.01f32; d * reference::SMOLGEN_COMPRESS_DIM];
+        let w_fc1 = vec![0.01f32; sh * BOARD_SQUARES * reference::SMOLGEN_COMPRESS_DIM];
+        let w_fc2 = vec![0.01f32; h * sg * sh];
+        let w_gen = vec![0.01f32; sg * BOARD_SQUARES * BOARD_SQUARES];
+        let weights = reference::SmolgenWeightsRef {
+            w_compress: &w_compress,
+            w_fc1: &w_fc1,
+            w_fc2: &w_fc2,
+            w_gen: &w_gen,
+        };
+        let out = reference::smolgen_mha_ref_f32(&params, &q, &k, &v, &hidden, &weights)
+            .expect("LoopedMid60 smolgen_mha_ref_f32");
+        assert_eq!(out.len(), token_elems);
+        for &val in &out {
+            assert!((val - 1.0f32).abs() < 1e-5, "unexpected attention output {val}");
+        }
     }
 
     #[test]

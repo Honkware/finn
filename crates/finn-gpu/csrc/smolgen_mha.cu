@@ -492,8 +492,14 @@ cublasStatus_t finn_launch_smolgen_bias(
     const __half beta_h = __float2half(0.0f);
     const void* alpha_ptr = use_fp16_acc ? static_cast<const void*>(&alpha_h) : static_cast<const void*>(&alpha);
     const void* beta_ptr = use_fp16_acc ? static_cast<const void*>(&beta_h) : static_cast<const void*>(&beta);
+#if (defined(CUDART_VERSION) && (CUDART_VERSION >= 11000)) || \
+    (defined(CUDA_VERSION) && (CUDA_VERSION >= 11000))
+    const cublasComputeType_t fp32_tc_compute = CUBLAS_COMPUTE_32F_FAST_16F;
+#else
+    const cublasComputeType_t fp32_tc_compute = CUBLAS_COMPUTE_32F;
+#endif
     const cublasComputeType_t gemm_compute =
-        use_fp16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F_FAST_16F;
+        use_fp16_acc ? CUBLAS_COMPUTE_16F : fp32_tc_compute;
     const int tokens = batch * kBoardSquares;
     const int comp_len = kBoardSquares * kSmolCompressDim;
     const int head_gen = n_heads * smolgen_gen_sz;
@@ -598,31 +604,6 @@ cublasStatus_t finn_launch_smolgen_bias(
 
     // 4. Row-major: out_bias[B*H, 4096] (FP16) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
     //    Col-major: C^T[4096, B*H] = B^T[4096, sg] @ A^T[sg, B*H]
-    if (use_fp16_acc) {
-        const __half alpha_h = __float2half(1.0f);
-        const __half beta_h = __float2half(0.0f);
-        return cublasGemmEx(
-            cublas,
-            CUBLAS_OP_N,
-            CUBLAS_OP_N,
-            pair_len,
-            batch * n_heads,
-            smolgen_gen_sz,
-            &alpha_h,
-            w_gen,
-            CUDA_R_16F,
-            pair_len,
-            d_smol_gen,
-            CUDA_R_16F,
-            smolgen_gen_sz,
-            &beta_h,
-            out_bias,
-            CUDA_R_16F,
-            pair_len,
-            CUBLAS_COMPUTE_16F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP
-        );
-    }
     return cublasGemmEx(
         cublas,
         CUBLAS_OP_N,
@@ -630,18 +611,18 @@ cublasStatus_t finn_launch_smolgen_bias(
         pair_len,
         batch * n_heads,
         smolgen_gen_sz,
-        &alpha,
+        alpha_ptr,
         w_gen,
         CUDA_R_16F,
         pair_len,
         d_smol_gen,
         CUDA_R_16F,
         smolgen_gen_sz,
-        &beta,
+        beta_ptr,
         out_bias,
         CUDA_R_16F,
         pair_len,
-        CUBLAS_COMPUTE_32F,
+        gemm_compute,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP
     );
 }

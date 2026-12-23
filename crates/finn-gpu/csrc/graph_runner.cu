@@ -8,8 +8,9 @@
 
 namespace {
 
-constexpr int kBuckets[FINN_NUM_BUCKETS] = {16, 32, 48, 64, 96, 128, 192, 256, 384, 512};
+constexpr int kBuckets[FINN_NUM_BUCKETS] = {1, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512};
 constexpr int kMaxBatch = 512;
+static_assert(kBuckets[FINN_NUM_BUCKETS - 1] == kMaxBatch, "largest bucket must match kMaxBatch");
 constexpr int kPlaneStride = FINN_INPUT_PLANES * FINN_BOARD_SQUARES;
 
 bool should_use_fp16_acc(int dev_id) {
@@ -47,7 +48,7 @@ bool should_use_fp8(int dev_id, const FinnCudaConfig& cfg) {
     if (const char* env = std::getenv("FINN_CUDA_FP8")) {
         return (std::atoi(env) != 0) && (cc >= 89);
     }
-    return cc >= 120;
+    return cc >= 89;
 #endif
 }
 
@@ -60,7 +61,15 @@ bool should_use_fp8_fast_accum(int dev_id) {
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess &&
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_id) == cudaSuccess) {
         const int cc = major * 10 + minor;
+        // Ada (89) and Hopper (90) need FAST_ACCUM for peak FP8 TC throughput; Blackwell (100+) does not.
         return cc < 100;
+    }
+    return true;
+}
+
+bool should_use_fused_fp8() {
+    if (const char* env = std::getenv("FINN_CUDA_FUSED_FP8")) {
+        return std::atoi(env) != 0;
     }
     return true;
 }
@@ -670,7 +679,9 @@ bool init_fp8_resources(const FinnCudaConfig& cfg, GpuContext& ctx, size_t ws_by
     const bool autotune = should_autotune_fp8();
     const float init_scale = 1.0f;
     if (cudaMemsetAsync(ctx.arena.d_act_amax, 0, 2 * sizeof(float), ctx.stream) != cudaSuccess ||
-        cudaMemcpy(ctx.arena.d_act_scale, &init_scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpyAsync(
+            ctx.arena.d_act_scale, &init_scale, sizeof(float), cudaMemcpyHostToDevice, ctx.stream
+        ) != cudaSuccess ||
         cudaMemsetAsync(ctx.arena.d_fp8_act, 0, max_tokens * max_in, ctx.stream) != cudaSuccess ||
         cudaMemsetAsync(ctx.arena.d_hidden, 0, max_tokens * d * sizeof(__half), ctx.stream) != cudaSuccess ||
         cudaMemsetAsync(ctx.arena.d_qkv, 0, max_tokens * 3 * d * sizeof(__half), ctx.stream) != cudaSuccess ||
@@ -1336,6 +1347,7 @@ int finn_cuda_init(
         ctx.device_id = dev_id;
         ctx.arena.ring_slots = ring_slots;
         ctx.arena.use_fp16_acc = should_use_fp16_acc(dev_id);
+        ctx.arena.use_fused_fp8 = should_use_fused_fp8();
 
         cudaError_t err = cudaSetDevice(dev_id);
         if (err == cudaSuccess) err = finn_init_policy_table();
@@ -1521,77 +1533,139 @@ int finn_cuda_eval_tier1(
 ) {
     if (!handle || gpu_id < 0 || gpu_id >= handle->num_gpus || batch_len < 0) return -1;
     if (batch_len == 0) return 0;
+    if (!planes || !out_evals || !out_policy) return -1;
 
     GpuContext& ctx = handle->gpus[gpu_id];
     cudaError_t err = cudaSetDevice(ctx.device_id);
     if (err != cudaSuccess) return static_cast<int>(err);
 
-    int offset = 0;
-    while (offset < batch_len) {
-        const int chunk = (batch_len - offset) < kMaxBatch ? (batch_len - offset) : kMaxBatch;
-        const int b_idx = bucket_index_for(chunk);
-        const int bucket = kBuckets[b_idx];
-        const int buf = ctx.stage_idx;
-        ctx.stage_idx ^= 1;
-
+    auto stage_tier1_chunk = [&](int off, int chunk, int bucket, int buf) {
         std::memcpy(
             ctx.h_planes[buf],
-            planes + static_cast<size_t>(offset) * kPlaneStride,
+            planes + static_cast<size_t>(off) * kPlaneStride,
             static_cast<size_t>(chunk) * kPlaneStride
         );
-        const uint32_t base_slot = ctx.slot_cursor.fetch_add(static_cast<uint32_t>(chunk));
-        for (int i = 0; i < bucket; ++i) {
-            ctx.h_slots[buf][i] =
-                i < chunk ? (base_slot + static_cast<uint32_t>(i)) : 0xffffffffu;
+        const uint32_t base_slot = ctx.slot_cursor.fetch_add(
+            static_cast<uint32_t>(chunk), std::memory_order_relaxed
+        );
+        for (int i = 0; i < chunk; ++i) {
+            ctx.h_slots[buf][i] = base_slot + static_cast<uint32_t>(i);
         }
+        for (int i = chunk; i < bucket; ++i) {
+            ctx.h_slots[buf][i] = 0xffffffffu;
+        }
+    };
 
+    int offset = 0;
+    int cur_chunk = batch_len < kMaxBatch ? batch_len : kMaxBatch;
+    int cur_b_idx = bucket_index_for(cur_chunk);
+    int cur_bucket = kBuckets[cur_b_idx];
+    int cur_buf = ctx.stage_idx;
+    ctx.stage_idx ^= 1;
+    stage_tier1_chunk(offset, cur_chunk, cur_bucket, cur_buf);
+
+    int prev_offset = 0;
+    int prev_chunk = 0;
+    int prev_buf = 0;
+    bool has_prev = false;
+
+    while (offset < batch_len) {
         err = cudaMemcpyAsync(
             ctx.arena.d_planes,
-            ctx.h_planes[buf],
-            static_cast<size_t>(chunk) * kPlaneStride,
+            ctx.h_planes[cur_buf],
+            static_cast<size_t>(cur_chunk) * kPlaneStride,
             cudaMemcpyHostToDevice,
             ctx.stream
         );
         if (err == cudaSuccess) {
             err = cudaMemcpyAsync(
                 ctx.arena.d_slots,
-                ctx.h_slots[buf],
-                static_cast<size_t>(bucket) * sizeof(uint32_t),
+                ctx.h_slots[cur_buf],
+                static_cast<size_t>(cur_bucket) * sizeof(uint32_t),
                 cudaMemcpyHostToDevice,
                 ctx.stream
             );
         }
         if (err == cudaSuccess) {
-            err = cudaGraphLaunch(ctx.tier1_graphs[b_idx], ctx.stream);
+            err = cudaGraphLaunch(ctx.tier1_graphs[cur_b_idx], ctx.stream);
         }
         if (err == cudaSuccess) {
             err = cudaMemcpyAsync(
-                ctx.h_evals[buf],
+                ctx.h_evals[cur_buf],
                 ctx.arena.d_evals,
-                static_cast<size_t>(chunk) * sizeof(FinnEvalOut),
+                static_cast<size_t>(cur_chunk) * sizeof(FinnEvalOut),
                 cudaMemcpyDeviceToHost,
                 ctx.stream
             );
         }
         if (err == cudaSuccess) {
             err = cudaMemcpyAsync(
-                ctx.h_policy[buf],
+                ctx.h_policy[cur_buf],
                 ctx.arena.d_policy,
-                static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float),
+                static_cast<size_t>(cur_chunk) * FINN_POLICY_SIZE * sizeof(float),
                 cudaMemcpyDeviceToHost,
                 ctx.stream
             );
         }
-        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx.stream);
         if (err != cudaSuccess) return static_cast<int>(err);
 
-        std::memcpy(out_evals + offset, ctx.h_evals[buf], static_cast<size_t>(chunk) * sizeof(FinnEvalOut));
+        // Unpack previous chunk and stage next chunk in the alternate pinned slot while GPU runs.
+        if (has_prev) {
+            std::memcpy(
+                out_evals + prev_offset,
+                ctx.h_evals[prev_buf],
+                static_cast<size_t>(prev_chunk) * sizeof(FinnEvalOut)
+            );
+            std::memcpy(
+                out_policy + static_cast<size_t>(prev_offset) * FINN_POLICY_SIZE,
+                ctx.h_policy[prev_buf],
+                static_cast<size_t>(prev_chunk) * FINN_POLICY_SIZE * sizeof(float)
+            );
+            has_prev = false;
+        }
+
+        const int next_offset = offset + cur_chunk;
+        int next_chunk = 0;
+        int next_b_idx = 0;
+        int next_bucket = 0;
+        int next_buf = 0;
+        if (next_offset < batch_len) {
+            next_chunk = (batch_len - next_offset) < kMaxBatch
+                ? (batch_len - next_offset)
+                : kMaxBatch;
+            next_b_idx = bucket_index_for(next_chunk);
+            next_bucket = kBuckets[next_b_idx];
+            next_buf = ctx.stage_idx;
+            ctx.stage_idx ^= 1;
+            stage_tier1_chunk(next_offset, next_chunk, next_bucket, next_buf);
+        }
+
+        err = cudaStreamSynchronize(ctx.stream);
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        prev_offset = offset;
+        prev_chunk = cur_chunk;
+        prev_buf = cur_buf;
+        has_prev = true;
+
+        offset = next_offset;
+        cur_chunk = next_chunk;
+        cur_b_idx = next_b_idx;
+        cur_bucket = next_bucket;
+        cur_buf = next_buf;
+    }
+
+    if (has_prev) {
         std::memcpy(
-            out_policy + static_cast<size_t>(offset) * FINN_POLICY_SIZE,
-            ctx.h_policy[buf],
-            static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float)
+            out_evals + prev_offset,
+            ctx.h_evals[prev_buf],
+            static_cast<size_t>(prev_chunk) * sizeof(FinnEvalOut)
         );
-        offset += chunk;
+        std::memcpy(
+            out_policy + static_cast<size_t>(prev_offset) * FINN_POLICY_SIZE,
+            ctx.h_policy[prev_buf],
+            static_cast<size_t>(prev_chunk) * FINN_POLICY_SIZE * sizeof(float)
+        );
     }
     return 0;
 }
@@ -1607,63 +1681,125 @@ int finn_cuda_eval_tier2(
 ) {
     if (!handle || gpu_id < 0 || gpu_id >= handle->num_gpus || batch_len < 0) return -1;
     if (batch_len == 0) return 0;
+    if (!hidden_slots || !out_evals || !out_policy) return -1;
     (void)planes;
 
     GpuContext& ctx = handle->gpus[gpu_id];
     cudaError_t err = cudaSetDevice(ctx.device_id);
     if (err != cudaSuccess) return static_cast<int>(err);
 
-    int offset = 0;
-    while (offset < batch_len) {
-        const int chunk = (batch_len - offset) < kMaxBatch ? (batch_len - offset) : kMaxBatch;
-        const int b_idx = bucket_index_for(chunk);
-        const int bucket = kBuckets[b_idx];
-        const int buf = ctx.stage_idx;
-        ctx.stage_idx ^= 1;
-
-        std::memcpy(ctx.h_slots[buf], hidden_slots + offset, static_cast<size_t>(chunk) * sizeof(uint32_t));
+    auto stage_tier2_chunk = [&](int off, int chunk, int bucket, int buf) {
+        std::memcpy(
+            ctx.h_slots[buf],
+            hidden_slots + off,
+            static_cast<size_t>(chunk) * sizeof(uint32_t)
+        );
+        const uint32_t pad_slot = hidden_slots[off];
         for (int i = chunk; i < bucket; ++i) {
-            ctx.h_slots[buf][i] = hidden_slots[offset];
+            ctx.h_slots[buf][i] = pad_slot;
         }
+    };
 
+    int offset = 0;
+    int cur_chunk = batch_len < kMaxBatch ? batch_len : kMaxBatch;
+    int cur_b_idx = bucket_index_for(cur_chunk);
+    int cur_bucket = kBuckets[cur_b_idx];
+    int cur_buf = ctx.stage_idx;
+    ctx.stage_idx ^= 1;
+    stage_tier2_chunk(offset, cur_chunk, cur_bucket, cur_buf);
+
+    int prev_offset = 0;
+    int prev_chunk = 0;
+    int prev_buf = 0;
+    bool has_prev = false;
+
+    while (offset < batch_len) {
         err = cudaMemcpyAsync(
             ctx.arena.d_slots,
-            ctx.h_slots[buf],
-            static_cast<size_t>(bucket) * sizeof(uint32_t),
+            ctx.h_slots[cur_buf],
+            static_cast<size_t>(cur_bucket) * sizeof(uint32_t),
             cudaMemcpyHostToDevice,
             ctx.stream
         );
         if (err == cudaSuccess) {
-            err = cudaGraphLaunch(ctx.tier2_graphs[b_idx], ctx.stream);
+            err = cudaGraphLaunch(ctx.tier2_graphs[cur_b_idx], ctx.stream);
         }
         if (err == cudaSuccess) {
             err = cudaMemcpyAsync(
-                ctx.h_evals[buf],
+                ctx.h_evals[cur_buf],
                 ctx.arena.d_evals,
-                static_cast<size_t>(chunk) * sizeof(FinnEvalOut),
+                static_cast<size_t>(cur_chunk) * sizeof(FinnEvalOut),
                 cudaMemcpyDeviceToHost,
                 ctx.stream
             );
         }
         if (err == cudaSuccess) {
             err = cudaMemcpyAsync(
-                ctx.h_policy[buf],
+                ctx.h_policy[cur_buf],
                 ctx.arena.d_policy,
-                static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float),
+                static_cast<size_t>(cur_chunk) * FINN_POLICY_SIZE * sizeof(float),
                 cudaMemcpyDeviceToHost,
                 ctx.stream
             );
         }
-        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx.stream);
         if (err != cudaSuccess) return static_cast<int>(err);
 
-        std::memcpy(out_evals + offset, ctx.h_evals[buf], static_cast<size_t>(chunk) * sizeof(FinnEvalOut));
+        if (has_prev) {
+            std::memcpy(
+                out_evals + prev_offset,
+                ctx.h_evals[prev_buf],
+                static_cast<size_t>(prev_chunk) * sizeof(FinnEvalOut)
+            );
+            std::memcpy(
+                out_policy + static_cast<size_t>(prev_offset) * FINN_POLICY_SIZE,
+                ctx.h_policy[prev_buf],
+                static_cast<size_t>(prev_chunk) * FINN_POLICY_SIZE * sizeof(float)
+            );
+            has_prev = false;
+        }
+
+        const int next_offset = offset + cur_chunk;
+        int next_chunk = 0;
+        int next_b_idx = 0;
+        int next_bucket = 0;
+        int next_buf = 0;
+        if (next_offset < batch_len) {
+            next_chunk = (batch_len - next_offset) < kMaxBatch
+                ? (batch_len - next_offset)
+                : kMaxBatch;
+            next_b_idx = bucket_index_for(next_chunk);
+            next_bucket = kBuckets[next_b_idx];
+            next_buf = ctx.stage_idx;
+            ctx.stage_idx ^= 1;
+            stage_tier2_chunk(next_offset, next_chunk, next_bucket, next_buf);
+        }
+
+        err = cudaStreamSynchronize(ctx.stream);
+        if (err != cudaSuccess) return static_cast<int>(err);
+
+        prev_offset = offset;
+        prev_chunk = cur_chunk;
+        prev_buf = cur_buf;
+        has_prev = true;
+
+        offset = next_offset;
+        cur_chunk = next_chunk;
+        cur_b_idx = next_b_idx;
+        cur_bucket = next_bucket;
+        cur_buf = next_buf;
+    }
+
+    if (has_prev) {
         std::memcpy(
-            out_policy + static_cast<size_t>(offset) * FINN_POLICY_SIZE,
-            ctx.h_policy[buf],
-            static_cast<size_t>(chunk) * FINN_POLICY_SIZE * sizeof(float)
+            out_evals + prev_offset,
+            ctx.h_evals[prev_buf],
+            static_cast<size_t>(prev_chunk) * sizeof(FinnEvalOut)
         );
-        offset += chunk;
+        std::memcpy(
+            out_policy + static_cast<size_t>(prev_offset) * FINN_POLICY_SIZE,
+            ctx.h_policy[prev_buf],
+            static_cast<size_t>(prev_chunk) * FINN_POLICY_SIZE * sizeof(float)
+        );
     }
     return 0;
 }

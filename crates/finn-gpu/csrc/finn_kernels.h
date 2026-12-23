@@ -8,7 +8,7 @@
 #define FINN_BOARD_SQUARES 64
 #define FINN_POLICY_SIZE 1858
 #define FINN_POLICY_DIM 64
-#define FINN_NUM_BUCKETS 10
+#define FINN_NUM_BUCKETS 13
 #define FINN_MAX_GPUS 8
 #define FINN_MAX_PRELUDE 4
 #define FINN_MAX_LOOP 24
@@ -280,6 +280,7 @@ struct FinnGpuArena {
     int fp4_mode;
     bool use_fp16_acc;
     bool use_fp8;
+    bool use_fused_fp8;
 };
 
 cudaError_t finn_init_policy_table();
