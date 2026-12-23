@@ -2010,7 +2010,7 @@ impl TacticalSearcher {
             let (p_from, p_ft, p_tt) = self.move_quiet_meta[ply];
             if p_from < 64 {
                 let eval_gain = -(static_eval_here + self.static_evals[ply - 1]);
-                let bonus = (eval_gain * 6).clamp(-1_200, 1_200);
+                let bonus = (eval_gain * 8 + 40).clamp(-1_600, 1_600);
                 let prev_side = (self.move_piece12[ply] / 6) as usize;
                 let prev_to = self.move_to[ply] as usize;
                 update_hist_i16(
@@ -2109,10 +2109,14 @@ impl TacticalSearcher {
         }
 
         // Null-move pruning when side to move has non-pawn material and stands pat above beta.
+        let tt_blocks_nmp = tt_hit.is_some_and(|e| {
+            e.bound == ProbeBound::Upper && score_from_tt(e.score, ply) < beta
+        });
         if allow_null
             && ply >= self.nmp_min_ply
             && !is_pv
             && !in_check
+            && !tt_blocks_nmp
             && excluded == Move::NONE
             && depth >= 2
             && corrected_eval >= beta
@@ -3069,7 +3073,8 @@ impl TacticalSearcher {
                             self.cutoff_cnt[ply] = self.cutoff_cnt[ply].saturating_add(1);
                         }
                         let hist_d = (depth as i32)
-                            + i32::from(!in_check && static_eval_here <= orig_alpha);
+                            + i32::from(!in_check && static_eval_here <= orig_alpha)
+                            + i32::from(score > beta + 80);
                         let bonus = (240 * hist_d - 140).clamp(64, 2_048);
                         let malus = (260 * hist_d - 140).clamp(64, 2_304);
                         if !is_tactical {
