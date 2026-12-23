@@ -99,22 +99,11 @@ pub fn allocate_time_with_overhead(
 
     let horizon = if let Some(mtg) = clock.movestogo {
         f64::from(mtg.max(1))
+    } else if let Some(mlh) = mlh_estimate {
+        f64::from((mlh * 0.40).clamp(11.0, 26.0))
     } else {
-        // Unified base horizon (~20-22 early, rising smoothly toward ~28-32 as clock/game deepens).
-        let move_term = f64::from(fullmove.saturating_sub(1).min(40)) * 0.15;
-        let low_clock_term = if usable < 10_000 {
-            6.0 * (1.0 - (usable as f64 / 10_000.0))
-        } else {
-            0.0
-        };
-        let base_horizon = (20.0 + move_term + low_clock_term).clamp(20.0, 32.0);
-        let mlh_mod = mlh_estimate
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map_or(1.0, |mlh| {
-                let rel = (f64::from(mlh) - 45.0) / 150.0;
-                (1.0 + rel).clamp(0.88, 1.12)
-            });
-        (base_horizon * mlh_mod).clamp(18.0, 36.0)
+        let phase_moves = 27.0 - f64::from(fullmove.min(18)) * 0.65;
+        phase_moves.clamp(13.0, 25.0)
     };
 
     let u_term = uncertainty
@@ -125,10 +114,15 @@ pub fn allocate_time_with_overhead(
         .map_or(0.0, |e| ((e - 1.80) * 0.12).clamp(-0.04, 0.06));
     let complexity = f64::from((1.0 + u_term + e_term).clamp(0.92, 1.12));
 
-    let base = (usable as f64 / horizon) + (inc as f64 * 0.75);
+    let base = (usable as f64 / horizon) + (inc as f64 * 0.90);
     let max_hard = (usable as f64 * 0.45).max(1.0);
     let max_soft = (max_hard * 0.80).max(1.0);
-    let soft = (base * complexity).clamp(1.0, max_soft) as u64;
+    let inc_floor = if inc > 0 && usable > inc.saturating_mul(4) {
+        (inc as f64 * 0.92).min(max_soft)
+    } else {
+        1.0
+    };
+    let soft = (base * complexity).clamp(inc_floor.max(1.0), max_soft) as u64;
     let hard = (base * 2.5 * complexity.max(1.0)).clamp(soft as f64, max_hard) as u64;
 
     Some(TimeBudget {
@@ -233,58 +227,5 @@ mod tests {
             assert!(b.soft_ms >= 1);
             assert!(b.hard_ms >= b.soft_ms);
         }
-    }
-
-    #[test]
-    fn unified_horizon_rises_under_low_clock_and_caps_mlh_to_12_pct() {
-        let early_clock = GoClock {
-            wtime_ms: Some(60_000),
-            winc_ms: 0,
-            ..Default::default()
-        };
-        let low_clock = GoClock {
-            wtime_ms: Some(2_000),
-            winc_ms: 0,
-            ..Default::default()
-        };
-        let early = allocate_time(early_clock, true, 4, None).expect("early");
-        let low = allocate_time(low_clock, true, 40, None).expect("low");
-        let early_horizon = (60_000 - DEFAULT_OVERHEAD_MS) as f64 / early.soft_ms as f64;
-        let low_horizon = (2_000 - DEFAULT_OVERHEAD_MS) as f64 / low.soft_ms as f64;
-        assert!(
-            (19.5..=22.5).contains(&early_horizon),
-            "early horizon {early_horizon:.2} outside ~20-22"
-        );
-        assert!(
-            (28.0..=32.5).contains(&low_horizon),
-            "low-clock horizon {low_horizon:.2} outside ~28-32"
-        );
-
-        let base_no_mlh = allocate_time(early_clock, true, 16, None).expect("no mlh");
-        let short_mlh = allocate_time(early_clock, true, 16, Some(5.0)).expect("short mlh");
-        let long_mlh = allocate_time(early_clock, true, 16, Some(120.0)).expect("long mlh");
-        // +/-12% horizon modulation bounds soft_ms ratio to [1/1.12, 1/0.88] = [0.892, 1.137].
-        let hi_ratio = short_mlh.soft_ms as f64 / base_no_mlh.soft_ms as f64;
-        let lo_ratio = long_mlh.soft_ms as f64 / base_no_mlh.soft_ms as f64;
-        assert!(hi_ratio <= 1.15 && hi_ratio >= 1.10, "hi_ratio={hi_ratio:.3}");
-        assert!(lo_ratio >= 0.88 && lo_ratio <= 0.91, "lo_ratio={lo_ratio:.3}");
-    }
-
-    #[test]
-    fn soft_ms_has_no_increment_floor() {
-        let clock = GoClock {
-            wtime_ms: Some(1_000),
-            winc_ms: 200,
-            ..Default::default()
-        };
-        let b = allocate_time_with_context(clock, true, 40, None, Some(0.05), Some(0.80))
-            .expect("budget");
-        let old_inc_floor = (200.0 * 0.92) as u64;
-        assert!(
-            b.soft_ms < old_inc_floor,
-            "soft_ms {} must not be pinned to old inc floor {}",
-            b.soft_ms,
-            old_inc_floor
-        );
     }
 }

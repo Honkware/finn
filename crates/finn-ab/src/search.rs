@@ -14,7 +14,7 @@ pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
 pub const TB_WIN_SCORE: i32 = 20_000;
 pub const MAX_PLY: usize = 96;
-const MAX_QS_PLY: u8 = 24;
+const MAX_QS_PLY: u8 = 12;
 const TACTICAL_SPIKE_CP: i32 = 150;
 const PAWN_CORR_SIZE: usize = 16_384;
 const PAWN_HIST_LEN: usize = 512 * 12 * 64;
@@ -181,72 +181,6 @@ fn material_units(pos: &Position) -> i32 {
     let r = pos.piece_bb[Piece::Rook.index()].count_ones() as i32;
     let q = pos.piece_bb[Piece::Queen.index()].count_ones() as i32;
     p + 3 * (n + b) + 5 * r + 9 * q
-}
-
-#[inline]
-fn non_pawn_material_units(pos: &Position) -> i32 {
-    let n = pos.piece_bb[Piece::Knight.index()].count_ones() as i32;
-    let b = pos.piece_bb[Piece::Bishop.index()].count_ones() as i32;
-    let r = pos.piece_bb[Piece::Rook.index()].count_ones() as i32;
-    let q = pos.piece_bb[Piece::Queen.index()].count_ones() as i32;
-    3 * (n + b) + 5 * r + 9 * q
-}
-
-const LIGHT_SQUARES: u64 = 0x55AA_55AA_55AA_55AA;
-
-/// Lightweight endgame draw-factor dampener for opposite-colored bishops (~0.65x),
-/// 0-pawn strong side with <400cp edge (~0.30x), and 1-pawn endgames (~0.85x).
-#[inline]
-fn endgame_draw_scale(pos: &Position, eval: i32) -> i32 {
-    if eval == 0 || eval.abs() >= MATE_THRESHOLD {
-        return eval;
-    }
-    let strong_side = if eval > 0 { pos.side } else { pos.side.flip() };
-    let strong_pawns =
-        (pos.color_bb[strong_side.index()] & pos.piece_bb[Piece::Pawn.index()]).count_ones();
-    let mat_u = material_units(pos);
-
-    let mut num = 100i32;
-    if strong_pawns == 0 && eval.abs() < 400 {
-        num = (num * 30) / 100;
-    } else if strong_pawns == 1 && mat_u <= 28 {
-        num = (num * 85) / 100;
-    }
-
-    let non_bishop = pos.piece_bb[Piece::Queen.index()]
-        | pos.piece_bb[Piece::Rook.index()]
-        | pos.piece_bb[Piece::Knight.index()];
-    if non_bishop == 0 {
-        let wb = pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::Bishop.index()];
-        let bb = pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Bishop.index()];
-        if wb.count_ones() == 1
-            && bb.count_ones() == 1
-            && (((wb & LIGHT_SQUARES) != 0) != ((bb & LIGHT_SQUARES) != 0))
-        {
-            num = (num * 65) / 100;
-        }
-    }
-
-    if num == 100 {
-        eval
-    } else {
-        (eval * num) / 100
-    }
-}
-
-/// Scales raw NNUE eval by material, endgame draw factors, and 50-move damping
-/// (flat until halfmove > 16). Excludes optimism so corrhist targets stay unbiased.
-#[inline]
-fn scale_static_eval(pos: &Position, raw_eval: i32) -> i32 {
-    let mat_u = material_units(pos);
-    let mat_scaled = (raw_eval * (224 + mat_u)) / 280;
-    let eg_scaled = endgame_draw_scale(pos, mat_scaled);
-    let hm_excess = (pos.halfmove as i32 - 16).clamp(0, 84);
-    if hm_excess == 0 {
-        eg_scaled
-    } else {
-        (eg_scaled * (168 - hm_excess)) / 168
-    }
 }
 
 const SEE_VALUES: [i32; 6] = [100, 320, 330, 500, 950, 20_000];
@@ -1305,7 +1239,7 @@ impl TacticalSearcher {
             self.root_best_move = Move::NONE;
 
             let clamped_avg = avg_score.clamp(-1500, 1500);
-            let init_window = 16 + (clamped_avg * clamped_avg) / 8_000;
+            let init_window = 16 + (clamped_avg * clamped_avg) / 13_000;
             let (mut alpha, mut beta) =
                 if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
                     (
@@ -1325,19 +1259,19 @@ impl TacticalSearcher {
                 }
                 if iter_score <= alpha {
                     beta = (alpha + beta) / 2;
-                    alpha = if window >= 400 || iter_score.abs() >= 2_000 {
+                    alpha = if window >= 800 {
                         -MATE_SCORE
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
-                    window = window.saturating_add(window / 2 + 4);
+                    window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
-                    beta = if window >= 400 || iter_score.abs() >= 2_000 {
+                    beta = if window >= 800 {
                         MATE_SCORE
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
-                    window = window.saturating_add(window / 2 + 4);
+                    window = window.saturating_add(window / 3 + 2);
                 } else {
                     break;
                 }
@@ -1364,7 +1298,7 @@ impl TacticalSearcher {
                 (avg_score + iter_score) / 2
             };
             let opt_a = avg_score.clamp(-1000, 1000);
-            let opt = (100 * opt_a) / (opt_a.abs() + 200);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
             let rs = board.side.index();
             self.optimism[rs] = opt;
             self.optimism[1 - rs] = -opt;
@@ -1510,14 +1444,12 @@ impl TacticalSearcher {
                 }
             }
             self.root_best_move = Move::NONE;
-            self.root_move_nodes.clear();
-            let iter_nodes_before = self.nodes;
             if let Some(ref f) = self.root_failing_low {
                 f.store(false, Ordering::Release);
             }
 
             let clamped_avg = avg_score.clamp(-1500, 1500);
-            let init_window = base_window + (clamped_avg * clamped_avg) / 8_000;
+            let init_window = base_window + (clamped_avg * clamped_avg) / 13_000;
             let (mut alpha, mut beta) =
                 if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
                     (
@@ -1542,24 +1474,24 @@ impl TacticalSearcher {
                         f.store(true, Ordering::Release);
                     }
                     beta = (alpha + beta) / 2;
-                    alpha = if window >= 400 || iter_score.abs() >= 2_000 {
+                    alpha = if window >= 800 {
                         -MATE_SCORE
                     } else {
                         (iter_score - window).max(-MATE_SCORE)
                     };
                     failed_high_cnt = 0;
-                    window = window.saturating_add(window / 2 + 4);
+                    window = window.saturating_add(window / 3 + 2);
                 } else if iter_score >= beta {
                     if let Some(ref f) = self.root_failing_low {
                         f.store(false, Ordering::Release);
                     }
-                    beta = if window >= 400 || iter_score.abs() >= 2_000 {
+                    beta = if window >= 800 {
                         MATE_SCORE
                     } else {
                         (iter_score + window).min(MATE_SCORE)
                     };
                     failed_high_cnt = failed_high_cnt.saturating_add(1).min(3);
-                    window = window.saturating_add(window / 2 + 4);
+                    window = window.saturating_add(window / 3 + 2);
                 } else {
                     if let Some(ref f) = self.root_failing_low {
                         f.store(false, Ordering::Release);
@@ -1581,7 +1513,7 @@ impl TacticalSearcher {
                 (avg_score + iter_score) / 2
             };
             let opt_a = avg_score.clamp(-1000, 1000);
-            let opt = (100 * opt_a) / (opt_a.abs() + 200);
+            let opt = (120 * opt_a) / (opt_a.abs() + 100);
             let rs = board.side.index();
             self.optimism[rs] = opt;
             self.optimism[1 - rs] = -opt;
@@ -1611,9 +1543,8 @@ impl TacticalSearcher {
                 mate_plies,
             };
             if let Some(sink) = &self.root_node_frac_sink {
-                let iter_nodes = self.nodes.saturating_sub(iter_nodes_before).max(1);
                 let frac_pm = ((self.get_root_move_nodes(best_move).saturating_mul(1000))
-                    / iter_nodes)
+                    / self.nodes.max(1))
                 .min(1000) as u16;
                 sink.store(frac_pm, Ordering::Relaxed);
             }
@@ -2014,20 +1945,17 @@ impl TacticalSearcher {
         } else {
             self.evaluate_ply(pos, ply)
         };
-        let base_static = if in_check {
+        let scaled_static = if in_check {
             EVAL_NONE
         } else {
-            scale_static_eval(pos, raw_static_eval)
-        };
-        let opt_term = if in_check {
-            0
-        } else {
-            let npm = non_pawn_material_units(pos);
-            (self.optimism[side_i] * npm.min(64)) / 128
+            let mat_u = material_units(pos);
+            let mat_scaled = (raw_static_eval * (224 + mat_u)) / 280
+                + (self.optimism[side_i] * (64 + mat_u)) / 256;
+            (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200
         };
         let mut corr_abs = 0i32;
-        let (base_corrected, mut corrected_eval) = if in_check {
-            (EVAL_NONE, EVAL_NONE)
+        let mut corrected_eval = if in_check {
+            EVAL_NONE
         } else {
             let prev_pc_here = self.move_piece12[ply];
             let cont_c = if prev_pc_here < 12 {
@@ -2050,11 +1978,10 @@ impl TacticalSearcher {
                 + cont_c
                 + cont_c2;
             corr_abs = corr.abs();
-            (
-                (base_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1),
-                (base_static + opt_term + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1),
-            )
+            (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
+        let static_eval_here = corrected_eval;
+        self.static_evals[ply] = static_eval_here;
 
         // Asynchronous GPU interior oracle: 2-way lock-free probe, 3-tier priority enqueue,
         // and restricted PV-corridor 1-ply speculative prefetch.
@@ -2114,25 +2041,16 @@ impl TacticalSearcher {
         };
 
         let side_sign = if pos.side == Color::White { 1 } else { -1 };
-        let mut eval_with_oracle_no_opt = base_corrected;
         if let Some(ref hit) = oracle_hit
             && self.oracle_cfg.val_clamp_cp > 0
             && corrected_eval != EVAL_NONE
             && corrected_eval.abs() < 900
             && (hit.v_cp as i32).abs() < 1200
         {
-            let mat_u = material_units(pos);
-            let eg_cap = self.oracle_cfg.val_eg_pct.min(10);
-            let base_w = if mat_u >= 34 {
+            let base_w = if material_units(pos) >= 30 {
                 self.oracle_cfg.val_mg_pct
-            } else if mat_u >= 24 {
-                self.oracle_cfg.val_eg_pct
-                    + ((self.oracle_cfg.val_mg_pct - self.oracle_cfg.val_eg_pct) * (mat_u - 24))
-                        / 10
-            } else if mat_u > 16 {
-                eg_cap + ((self.oracle_cfg.val_eg_pct - eg_cap) * (mat_u - 16)) / 8
             } else {
-                (eg_cap * mat_u) / 16
+                self.oracle_cfg.val_eg_pct
             };
             let sigma_scale = if hit.sigma <= 0.16 {
                 135
@@ -2141,34 +2059,20 @@ impl TacticalSearcher {
             } else {
                 (135.0 - ((hit.sigma - 0.16) / 0.29) * 90.0).round() as i32
             };
-            let max_w = if mat_u <= 16 {
-                ((10 * mat_u) / 16).min(eg_cap)
-            } else {
-                55
-            };
-            let w_pct = ((base_w * sigma_scale) / 100).clamp(0, max_w);
-            let clamp_cp = ((self.oracle_cfg.val_clamp_cp * mat_u.clamp(0, 48)) / 48)
-                .min(self.oracle_cfg.val_clamp_cp);
+            let w_pct = ((base_w * sigma_scale) / 100).clamp(0, 55);
+            let clamp_cp = self.oracle_cfg.val_clamp_cp;
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
-            corrected_eval =
-                (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
-            eval_with_oracle_no_opt =
-                (eval_with_oracle_no_opt + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
-            // Record white-relative strategic residual for quiet-move subtree propagation.
+            corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            // Record white-relative strategic residual so descendants inherit GPU positional foresight.
             self.oracle_bias_white[ply] = side_sign * gpu_res;
         } else if self.oracle_bias_white[ply] != 0
             && corrected_eval != EVAL_NONE
             && corrected_eval.abs() < 900
         {
-            let bias = side_sign * self.oracle_bias_white[ply];
-            corrected_eval = (corrected_eval + bias).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
-            eval_with_oracle_no_opt =
-                (eval_with_oracle_no_opt + bias).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            corrected_eval = (corrected_eval + side_sign * self.oracle_bias_white[ply])
+                .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
         }
-        // Store oracle-blended static eval (before TT override) so improving/hindsight/history align.
-        let static_eval_here = corrected_eval;
-        self.static_evals[ply] = static_eval_here;
 
         // Prior-move eval-delta quiet history update.
         if !in_check
@@ -2398,7 +2302,8 @@ impl TacticalSearcher {
                     self.move_quiet_meta[ply + 1] = (255, 0, 0);
                     self.last_reduction[ply + 1] = 0;
                     self.laterality[ply + 1] = 0;
-                    self.oracle_bias_white[ply + 1] = 0;
+                    self.oracle_bias_white[ply + 1] =
+                        (self.oracle_bias_white[ply] * self.oracle_cfg.prop_tac_num) / 8;
 
                     let mut pc_score = -self.qsearch(pos, ply + 1, 0, -pc_beta, -pc_beta + 1, stop);
                     if !self.aborted && pc_score >= pc_beta {
@@ -2856,7 +2761,7 @@ impl TacticalSearcher {
             {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
-                    let singular_margin = (depth as i32) * (if tt_pv { 2 } else { 3 }) / 2;
+                    let singular_margin = (depth as i32) * (if tt_pv { 3 } else { 4 }) / 2;
                     let singular_beta =
                         (tt_score - singular_margin).max(-MATE_THRESHOLD + 1);
                     let singular_depth = (depth - 1) / 2;
@@ -2931,7 +2836,7 @@ impl TacticalSearcher {
             if extension == 0
                 && gives_check
                 && depth > 1
-                && (is_pv || (tt_pv && depth <= 4))
+                && (is_pv || tt_pv || depth <= 5)
                 && ply < MAX_PLY - 4
                 && see_ge(pos, mv, 0)
             {
@@ -2980,25 +2885,11 @@ impl TacticalSearcher {
                 let tt_pv_fail_low = tt_pv
                     && !is_pv
                     && tt_hit.is_some_and(|e| score_from_tt(e.score, ply) <= alpha);
-                let eval_delta_lmr = if !is_pv
-                    && !cut_node
-                    && !in_check
-                    && moves_searched >= 2
-                    && corrected_eval != EVAL_NONE
-                    && alpha.abs() < MATE_THRESHOLD
-                {
-                    ((alpha - corrected_eval) / 250).clamp(0, 2) * 512
-                } else {
-                    0
-                };
-                let min_rem = if ply == 0 && new_depth >= 2 { 2 } else { 1 };
-                let max_r = (new_depth as i32).saturating_sub(min_rem);
-                let mut r_1024 = if !is_tactical {
+                let r_1024 = if !is_tactical {
                     base_r_1024
                         - if tt_pv { 1024 } else { 0 }
                         - if is_pv { 512 } else { 0 }
                         + if tt_pv_fail_low { 1024 } else { 0 }
-                        + eval_delta_lmr
                         + if !is_pv {
                             32 * self.laterality[ply] - 96
                         } else {
@@ -3053,16 +2944,9 @@ impl TacticalSearcher {
                 } else {
                     0
                 };
+                let min_rem = if ply == 0 && new_depth >= 2 { 2 } else { 1 };
+                let max_r = (new_depth as i32).saturating_sub(min_rem);
                 reduction = ((r_1024 + 512) >> 10).clamp(0, max_r) as u8;
-                // Stage-4 deferred SEE < 0 bad captures surviving SEE pruning get full base_r_1024 LMR.
-                if stage == 4
-                    && !mv.is_promotion()
-                    && new_depth.saturating_sub(reduction) > 8
-                {
-                    let victim_adj = 152 - (SEE_VALUES[victim_p6] * 96 / 100);
-                    r_1024 = r_1024 - ((base_r_1024 * 3) / 4) - victim_adj + base_r_1024;
-                    reduction = ((r_1024 + 512) >> 10).clamp(0, max_r) as u8;
-                }
             }
             let lmr_depth = new_depth.saturating_sub(reduction);
 
@@ -3144,10 +3028,15 @@ impl TacticalSearcher {
             };
             self.laterality[ply + 1] = child_lat;
             let cur_ob = self.oracle_bias_white[ply];
-            self.oracle_bias_white[ply + 1] = if cur_ob == 0 || is_tactical || gives_check || in_check {
+            self.oracle_bias_white[ply + 1] = if cur_ob == 0 {
                 0
             } else {
-                (cur_ob * self.oracle_cfg.prop_quiet_num) / 8
+                let num = if is_tactical {
+                    self.oracle_cfg.prop_tac_num
+                } else {
+                    self.oracle_cfg.prop_quiet_num
+                };
+                (cur_ob * num) / 8
             };
 
             let root_nodes_before = if ply == 0 { self.nodes } else { 0 };
@@ -3468,18 +3357,17 @@ impl TacticalSearcher {
         if excluded == Move::NONE {
             let best_is_tactical =
                 best_move != Move::NONE && (best_move.is_capture() || best_move.is_promotion());
-            let corr_target = eval_with_oracle_no_opt;
             let residual_aligns = match bound {
                 ProbeBound::Exact => true,
-                ProbeBound::Lower => best_score > corr_target,
-                ProbeBound::Upper => best_score < corr_target,
+                ProbeBound::Lower => best_score > static_eval_here,
+                ProbeBound::Upper => best_score < static_eval_here,
             };
             if !in_check
                 && !best_is_tactical
                 && best_score.abs() < MATE_THRESHOLD
                 && residual_aligns
             {
-                let residual = (best_score - corr_target).clamp(-1_024, 1_024);
+                let residual = (best_score - static_eval_here).clamp(-1_024, 1_024);
                 let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 4).clamp(-4_096, 4_096);
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
@@ -3611,9 +3499,10 @@ impl TacticalSearcher {
             let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
             let major_idx = major_corr_idx(pos, pos.side);
             let minor_idx = minor_corr_idx(pos, pos.side);
-            let scaled = scale_static_eval(pos, raw_stand_pat);
-            let npm = non_pawn_material_units(pos);
-            let opt_term = (self.optimism[side_i] * npm.min(64)) / 128;
+            let mat_u = material_units(pos);
+            let mat_scaled = (raw_stand_pat * (224 + mat_u)) / 280
+                + (self.optimism[side_i] * (64 + mat_u)) / 256;
+            let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
             let cont_c = if self.move_piece12[ply] < 12 {
                 (self.cont_corr[self.move_piece12[ply] as usize][self.move_to[ply] as usize] as i32)
                     / 384
@@ -3634,7 +3523,12 @@ impl TacticalSearcher {
                 + (self.minor_corr[side_i][minor_idx] as i32) / 384
                 + cont_c
                 + cont_c2;
-            stand_pat = (scaled + opt_term + full_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            stand_pat = (scaled + full_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            if self.oracle_bias_white[ply] != 0 && stand_pat.abs() < 900 {
+                let side_sign = if pos.side == Color::White { 1 } else { -1 };
+                stand_pat = (stand_pat + side_sign * self.oracle_bias_white[ply])
+                    .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            }
             if let Some(entry) = tt_hit {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
@@ -3736,7 +3630,7 @@ impl TacticalSearcher {
                     };
                     let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
                     let pc12 = side_i * 6 + mover.index();
-                    sc += (self.capture_hist[pc12][mv.to().index()][t_thr][victim_p6] as i32) / 4;
+                    sc += (self.capture_hist[pc12][mv.to().index()][t_thr][victim_p6] as i32) / 2;
                 } else if in_check && !mv.is_capture() && !mv.is_promotion() {
                     let f_thr = usize::from((opp_threats & mv.from().bit()) != 0);
                     let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
@@ -3787,7 +3681,8 @@ impl TacticalSearcher {
             self.tt.prefetch(pos.hash);
             self.mark_acc_move(ply + 1, mv, *pos);
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
-            self.oracle_bias_white[ply + 1] = 0;
+            self.oracle_bias_white[ply + 1] =
+                (self.oracle_bias_white[ply] * self.oracle_cfg.prop_tac_num) / 8;
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
                 ply + 1
             } else {
@@ -3834,7 +3729,7 @@ impl TacticalSearcher {
             }
 
             // Cap searched noisy moves on non-PV interior QS nodes without truncating PV captures or ply-0 checks.
-            if !is_pv && !in_check && qs_ply > 0 && best_score > -MATE_THRESHOLD && seen_moves >= 8 {
+            if !is_pv && !in_check && qs_ply > 0 && best_score > -MATE_THRESHOLD && seen_moves >= 3 {
                 break;
             }
         }
@@ -3888,7 +3783,7 @@ impl TacticalSearcher {
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
             let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][t_thr][victim_p6]
                 as i32;
-            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 4;
+            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2;
         }
     }
 
@@ -4048,7 +3943,7 @@ impl TacticalSearcher {
                 let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
                 let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][t_thr]
                     [victim_p6] as i32;
-                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 4
+                TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2
             } else if mv == k0 {
                 900_000
             } else if mv == k1 {
@@ -4244,10 +4139,10 @@ fn score_tactical_move(pos: &Position, mv: Move) -> i32 {
             .piece_on(mv.from())
             .map(|(_, p)| p)
             .unwrap_or(Piece::Pawn);
-        score += MVV_LVA_VICTIM[victim.index()] * 64 - MVV_LVA_VICTIM[attacker.index()];
+        score += MVV_LVA_VICTIM[victim.index()] * 16 - MVV_LVA_VICTIM[attacker.index()];
     }
     if let Some(promo) = mv.promotion_piece() {
-        score += MVV_LVA_VICTIM[promo.index()] * 48;
+        score += MVV_LVA_VICTIM[promo.index()] * 12;
     }
     score
 }
@@ -4618,33 +4513,32 @@ mod smp_tests {
         let oracle = Arc::new(InteriorOracle::new(1));
         oracle.store(pos.hash, 420, 0.12, 1.0, 2, &[]);
 
-        // With quiet propagation enabled, root oracle bias propagates to interior plies
-        // and updates static_evals[ply], without leaking into qsearch stand_pat.
+        // Without propagation (prop_quiet_num=0, prop_tac_num=0), root hit is washed out by NNUE leaves.
+        let tt_noprop = Arc::new(TranspositionTable::new(1));
+        let mut s_noprop = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_noprop));
+        s_noprop.set_oracle(Some(Arc::clone(&oracle)));
+        s_noprop.oracle_cfg.prop_quiet_num = 0;
+        s_noprop.oracle_cfg.prop_tac_num = 0;
+        let mut r_noprop = None;
+        s_noprop.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |p| r_noprop = Some(*p));
+        let r_noprop = r_noprop.expect("noprop probe");
+
+        // With Oracle-Delta Subtree Propagation (7/8 quiet, 5/8 tactical), NNUE leaves inherit the strategic bias.
         let tt_prop = Arc::new(TranspositionTable::new(1));
         let mut s_prop = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_prop));
         s_prop.set_oracle(Some(Arc::clone(&oracle)));
         let mut r_prop = None;
         s_prop.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |p| r_prop = Some(*p));
-        assert!(r_prop.is_some(), "expected completed prop probe");
+        let r_prop = r_prop.expect("prop probe");
 
+        assert!(
+            r_prop.score_cp >= r_noprop.score_cp + 40,
+            "expected subtree propagation to lift leaf evals: prop={} vs noprop={}",
+            r_prop.score_cp,
+            r_noprop.score_cp
+        );
         assert!(s_prop.oracle_bias_white[0] > 0);
         assert!(s_prop.oracle_bias_white[1] > 0);
-        assert!(s_prop.static_evals[0] > 0);
-
-        // Verify qsearch stand_pat does NOT add oracle_bias_white.
-        let tt_qs = Arc::new(TranspositionTable::new(1));
-        let mut s_qs = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_qs));
-        let mut qs_board = pos;
-        s_qs.acc_stack[0].refresh_cached(&qs_board, &s_qs.weights, &mut s_qs.finny);
-        s_qs.acc_valid[0] = true;
-        s_qs.oracle_bias_white[0] = 0;
-        let qs_clean = s_qs.qsearch(&mut qs_board, 0, 0, -MATE_SCORE, MATE_SCORE, &stop);
-        s_qs.oracle_bias_white[0] = 300;
-        let qs_biased = s_qs.qsearch(&mut qs_board, 0, 0, -MATE_SCORE, MATE_SCORE, &stop);
-        assert_eq!(
-            qs_biased, qs_clean,
-            "qsearch stand_pat must not leak oracle_bias_white"
-        );
 
         // PV-corridor speculative prefetch enqueues TT-move child when depth >= min_depth.
         let oracle_pf = Arc::new(InteriorOracle::new(1));
@@ -4702,62 +4596,6 @@ mod smp_tests {
         let probe = s.probe_tactical_adaptive(&pos, &[], 5, 0, 50_000, 0, 50_000, 170, true, true, &stop);
         assert!(probe.probe.best_move != Move::NONE);
         assert!(probe.probe.nodes > 50);
-    }
-
-    #[test]
-    fn capture_ordering_pxr_beats_pxp_despite_capture_hist() {
-        // White pawn on d4 can capture Black rook on e5 (PxR) or Black pawn on c5 (PxP).
-        let pos = Position::from_fen("4k3/8/8/2p1r3/3P4/8/8/K7 w - - 0 1").expect("valid fen");
-        let pxr = Move::from_uci(&pos, "d4e5").expect("d4e5");
-        let pxp = Move::from_uci(&pos, "d4c5").expect("d4c5");
-        let weights = Arc::new(NnueWeights::bootstrap());
-        let tt = Arc::new(TranspositionTable::new(1));
-        let mut s = TacticalSearcher::new(weights, tt);
-        // Saturate capture_hist maximally against PxR and maximally in favor of PxP.
-        for t in 0..2 {
-            s.capture_hist[Piece::Pawn.index()][pxr.to().index()][t][Piece::Rook.index()] =
-                -(HIST_MAX as i16);
-            s.capture_hist[Piece::Pawn.index()][pxp.to().index()][t][Piece::Pawn.index()] =
-                HIST_MAX as i16;
-        }
-        let moves = [pxp, pxr];
-        let mut scores = [0i32; 2];
-        s.score_noisy_moves(&pos, Color::White.index(), &moves, &mut scores);
-        assert!(
-            scores[1] > scores[0],
-            "PxR ({}) must strictly outrank PxP ({}) even at extreme capture_hist",
-            scores[1],
-            scores[0]
-        );
-    }
-
-    #[test]
-    fn endgame_draw_scaling_and_flat_halfmove() {
-        // Opposite-colored bishops with 2 pawns each (~0.65x).
-        let ocb = Position::from_fen("4k3/pp6/8/4b3/4B3/8/PP6/4K3 w - - 0 1").expect("ocb");
-        assert_eq!(endgame_draw_scale(&ocb, 200), 130);
-
-        // Strong side has 0 pawns and < 400cp edge (~0.30x); >= 400cp is not damped.
-        let zero_p = Position::from_fen("4k3/p7/8/8/8/8/4N3/4K3 w - - 0 1").expect("0p");
-        assert_eq!(endgame_draw_scale(&zero_p, 300), 90);
-        assert_eq!(endgame_draw_scale(&zero_p, 450), 450);
-
-        // Strong side has 1 pawn in rook endgame (~0.85x).
-        let one_p = Position::from_fen("4k3/r7/8/8/8/8/P3R3/4K3 w - - 0 1").expect("1p");
-        assert_eq!(endgame_draw_scale(&one_p, 200), 170);
-
-        // Halfmove damping stays completely flat through halfmove == 16 and damps after.
-        let hm0 = Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
-            .expect("hm0");
-        let hm16 = Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 16 9")
-            .expect("hm16");
-        let hm58 = Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 58 30")
-            .expect("hm58");
-        let e0 = scale_static_eval(&hm0, 200);
-        let e16 = scale_static_eval(&hm16, 200);
-        let e58 = scale_static_eval(&hm58, 200);
-        assert_eq!(e0, e16, "halfmove <= 16 must remain flat");
-        assert!(e58 < e16, "halfmove > 16 must damp eval ({e58} vs {e16})");
     }
 }
 
