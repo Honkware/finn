@@ -7,51 +7,56 @@
 | Engine Name | Finn (`id name Finn 0.1.0`) |
 | Author / Maintainer | Honkware (`id author Honkware`) |
 | Source Repository | https://github.com/Honkware/finn |
-| License | GPL-3.0-only (full source code and training scripts published in the repository) |
+| License | GPL-3.0-only (full engine source code and training scripts published in the repository) |
 | Protocol | UCI (Universal Chess Interface) |
-| Binary Build Command | `./scripts/update.sh --cuda /path/to/finn` (Rust 2024 + CUDA C++17 fatbin targeting `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, and PTX `compute_120`) |
+| Binary Build Command | `./scripts/update.sh --cuda --syzygy /path/to/finn` (Rust 2024 + CUDA C++17 fatbin targeting `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, and PTX `compute_120`) |
 
-## 2. Originality & TCEC Rules Compliance
-Finn is written from scratch as a clean-room six-crate Rust workspace (`finn-core`, `finn-ab`, `finn-gpu`, `finn-mcgs`, `finn-hybrid`, `finn-uci`) paired with custom CUDA C++17 kernels (`smolgen_mha.cu`, `looped_block.cu`, `graph_runner.cu`) and an original PyTorch training stack (`train/`).
+## 2. Originality, Clean-Room Provenance & TCEC Compliance
+Finn is written from scratch as a six-crate Rust workspace (`finn-core`, `finn-ab`, `finn-gpu`, `finn-mcgs`, `finn-hybrid`, `finn-uci`) paired with custom CUDA C++17 kernels (`smolgen_mha.cu`, `looped_block.cu`, `graph_runner.cu`) and a PyTorch training stack (`train/`).
 
-- **Engine Code (100% original):** Bitboard move generation, magic attacks, lazy fused-SIMD Threat-Input Pairwise SCReLU NNUE (`FNNUE001`..`004`), Lazy-SMP alpha-beta co-processor with helper depth diversity, flat-arena transposition-DAG MCGS, asymmetric hard-clamping hybrid coordinator, and 256B-aligned CUDA FP16 WMMA / cuBLAS graph runner are all implemented from scratch in this repository.
-- **Training Code (100% original):** `train/models/looped_smolgen.py`, `train/train_transformer.py` (MuonAdamW + WSD + progressive loop curriculum + Rho-1 hard mining + direct Tier-1/Tier-2 supervision + EMA + symmetric STM), `train/train_nnue.py` (`FNNUE004` `L1=1536` Pairwise SCReLU across 8 king buckets x 8 output buckets), `train/codistill_nnue.py` (Cross-Paradigm Transformer-to-NNUE co-distillation), `train/selfplay_gen.py`, and `train/co_train.py` are original implementations.
-- **Training Data Provenance:**
-  - Transformer weights: open Lc0 `test80` V6 training chunks (8-ply history, soft MCTS policies, WDL, MLH) combined with Finn-generated 8-ply self-play games (`FINN_SELFPLAY_LOG`) and Finn GPU-vs-AB Phase 4 tactical disagreement records (`FINN_DISAGREE_LOG`).
-  - Threat-NNUE weights (`FNNUE004`): open Lichess chess-position evaluations (35.57M quiet filtered positions, depth >= 20), Cross-Paradigm co-distillation from Finn's own `Frontier 119M` Transformer, and Finn Phase 4 disagreement positions.
-  - No Stockfish, Lc0, or third-party engine binaries or source files are bundled or copied.
+- **Engine Code (100% original):** Bitboard move generation, magic attack tables, incremental Threat-Input Pairwise SCReLU NNUE (`FNNUE001`..`FNNUE006`), Lazy-SMP iterative-deepening alpha-beta search with staggered helper depth diversity, asynchronous interior GPU oracle (`AbPrimary`), flat-arena transposition-DAG MCGS, and CUDA FP16/INT8 graph runner are implemented from scratch in this repository.
+- **Training Code (100% original):** Native Rust self-play generator (`finn-datagen`), `train/models/looped_smolgen.py`, `train/train_transformer.py` (Muon + AdamW, WSD-sqrt schedule, FP8 dynamic training with BF16 cooldown, progressive loop curriculum, EMA, symmetric STM), `train/train_nnue.py` (`FNNUE006` Pairwise SCReLU with 32 king buckets, threat features, PSQT bypass, factorizer, WDL scale calibration, checkpoint soup, and calibrated LwF polish), and `train/permute_fnnue_v5.py` are original implementations.
+- **Training Data Provenance (100% clean-room self-play, TCEC NNUE Guideline #3 compliant):**
+  - **Competition NNUE (`gen10_tcec_768_v6_final_perm.fnnue`, `FNNUE006 L1=768`, 42 MB):** Trained strictly from random initialization on 144,788,781 positions (557 bitpacked shards) generated exclusively by Finn's own `finn-datagen` self-play using Finn's prior clean-room `tcec_gen9_2048_perm.fnnue` (`7k-20k` node searches, TD-lambda 0.45, randomized neutral/asymmetric openings including 10% DFRC). Zero third-party engine evaluations, Stockfish labels, Lichess eval dumps, or external checkpoints were used in initialization, training, or distillation.
+  - **Competition GPU Transformer (`ld_tcec_v6_clean.finn`, `looped_deep` INT8, 31 MB):** Warm-started strictly from Finn's prior clean-room `tcec_ld_60m_v5.finn` (`finn-datagen` lineage) and trained for 155,000 additional steps across 73.1M policy/WDL/MLH positions (279 clean-room `sp_g9_*` shards) generated exclusively by Finn's `finn-datagen`.
+  - **Third-Party Code:** Only Fathom (optional C Syzygy tablebase probing library, compiled when `--features syzygy` is enabled). No Stockfish, Lc0, or other chess engine source files, binaries, or weights are bundled or copied.
+- **AI Assistance Disclosure (Q5):** Coding agents / LLMs were used as interactive engineering assistants during implementation, refactoring, debugging, and training-pipeline scripting under direct author design, review, and empirical SPRT/test verification. All architecture decisions, training runs, and release checks were directed and validated by the author.
 
 ## 3. Architecture Summary
-- **GPU Backbone (`finn-gpu`):** Looped Smolgen Transformer (`FINNWT01` format, 64-byte aligned FP16/INT8 tensors, 256-byte TMA-aligned device slab) with fused Gate+Up GEMM, FP16 Smolgen bias, single-pass `float4` RMSNorm, bank-conflict-free WMMA MHA, and Tier-1 (`k=2`) / Tier-2 (`k=4`) state handoff evaluated through bucketed CUDA Graphs (`B in {32, 64, 128, 256, 512}`).
-  - Medium profile: ~26M parameters (`d_model=384`, 12 heads, `d_ff=1024`, 1 prelude + 4x{2,4} looped + 1 coda).
-  - Frontier profile: ~119M parameters (`d_model=768`, 24 heads, `d_ff=2048`, 2 prelude + 8x{2,4} looped + 2 coda).
-- **Tree Search (`finn-mcgs`):** Lock-free flat-arena Transposition-DAG MCGS with path-local GHI repetition/50-move guards, MLH tie-breaking, and asymmetric CPU-to-GPU hard clamping.
-- **CPU Co-Processor (`finn-ab`):** Always-on Lazy-SMP iterative-deepening alpha-beta search (up to depth 96 with staggered helper depth diversity) with lazy fused-SIMD `FNNUE004` (`L1=1536` Pairwise SCReLU, AVX2/AVX-512), TT static-eval reuse, RFP, razoring, NMP, IIR, LMP, capture-history LMR, singular extensions, countermoves, pawn/non-pawn/continuation corrhist, SEE, QS, and interior Syzygy WDL probing.
-- **Endgame Tablebases:** Fathom Syzygy WDL interior + instant root DTZ move probing (with 3-fold repetition guard) compiled via `--features syzygy` and configured via `SyzygyPath`.
+- **Primary Hybrid Mode (`SearchMode=AbPrimary`):** Always-on Lazy-SMP alpha-beta search (`finn-ab`) paired with an asynchronous lock-free GPU interior oracle (`finn-gpu` + `finn-ab/src/oracle.rs`). Root and shallow PV-corridor positions are evaluated in coalesced GPU batches via `LD_TCEC_v6_Clean`, blending strategic value residuals (`55%` middlegame / `40%` endgame, clamped to `+/-360cp`, `min_depth=3`, `prefetch_max_ply=6`) and policy priors into alpha-beta move ordering and LMR while alpha-beta owns full tactical verification.
+- **Pure CPU Mode (`SearchMode=AbOnly`):** Lazy-SMP alpha-beta search with incremental AVX-512 VNNI / AVX2 `FNNUE006` (`L1=768` Pairwise SCReLU across 32 king buckets, 8 output buckets, direct PSQT bypass, and piece-threat inputs; `76.8%` zero-chunk sparsity after neuron permutation), TT static-eval reuse, RFP, razoring, NMP with TT-upper guard, ProbCut, IIR, LMP, quiet/threat/capture history, singular extensions, multi-table correction history (pawn, non-pawn, major, minor, continuation), SEE, QS, and interior Syzygy WDL + root DTZ probing.
+- **GPU Backbone (`finn-gpu`):** Weight-tied Looped Smolgen Transformer (`FINNWT01` format, 64-byte aligned INT8/FP16 tensors) evaluated through bucketed CUDA Graphs (`B in {32, 64, 128, 256, 512}`).
 
-## 4. Target TCEC Hardware & Recommended Options
-Tested on Linux x86_64 with NVIDIA CUDA 12.4-12.8; targets TCEC Season 30/31 hybrid CPU+GPU rules on the TCEC GPU server (`2x AMD EPYC 9175F` 32c/64t, `8x NVIDIA RTX 5090` `sm_120`, 256 GiB RAM budget, 3-7 piece Syzygy).
+## 4. Target TCEC Hardware & Recommended UCI Options
+Tested on Linux x86_64 with NVIDIA CUDA 12.9 (`sm_89` L40S and `sm_120` RTX 5090); targets TCEC CPU and Hybrid GPU leagues.
 
-Recommended TCEC UCI configuration:
+Recommended TCEC Hybrid GPU UCI configuration (`SearchMode=AbPrimary`):
+- `SearchMode`: `AbPrimary` (use `AbOnly` for CPU-only divisions)
 - `GPUs`: `0,1,2,3,4,5,6,7` (or assigned GPU indices)
-- `GpuThreads`: `16` (2 host feeders per GPU)
-- `Threads`: `48` (remaining CPU cores for Lazy-SMP root/leaf AB)
-- `Hash`: `32768` (32 GiB AB transposition table)
-- `ArenaMB`: `65536` (64 GiB MCGS graph arena)
+- `Threads`: `48` (or assigned CPU thread count)
+- `Hash`: `32768` (or assigned memory budget in MiB)
 - `MaxBatchSize`: `256` (use `64` for single-GPU blitz)
-- `PolicyTemp`: `100`
-- `CPuct`: `175`
-- `Tier2UncTau`: `42`
-- `Tier2EntTau`: `280`
 - `SyzygyPath`: `/path/to/syzygy`
-- `WeightsFile`: `/path/to/finn_weights.finn`
-- `NnueFile`: `/path/to/finn_nnue.fnnue`
+- `WeightsFile`: `/path/to/ld_tcec_v6_clean.finn`
+- `NnueFile`: `/path/to/gen10_tcec_768_v6_final_perm.fnnue`
 - `Ponder`: `false` (or per TCEC league setting)
 - `OwnBook`: `false`
 
-## 5. Verified Measurements (NVIDIA RTX PRO 6000 Blackwell `sm_120`)
-- Raw CUDA Graph throughput (`cuda_bench`, `e05f1bf`, FP32-acc aligned TMA, `1.000000` cosine parity vs CPU FP32 reference, `max_abs_err=5.982e-5`):
-  - **Frontier 119M** (20/36 eff. layers): `8.04 / 8.85 kn/s` (`B=32`), `10.31 / 11.42 kn/s` (`B=64`), `11.49 / 12.76 kn/s` (`B=128`), `11.48 / 12.78 kn/s` (`B=512`).
-  - **Medium 26M** (10/18 eff. layers): `37.11 / 41.72 kn/s` (`B=32`), `47.49 / 53.48 kn/s` (`B=64`), `56.38 / 65.48 kn/s` (`B=128`), `63.82 / 72.01 kn/s` (`B=256`).
-- Threat-NNUE (`FNNUE004 L1=1536`, 35.57M quiet depth-20+ positions, `val_mse=0.005454`) + Lazy/Fused-SIMD + 3-4-5 Syzygy: `+149.8 +/- 84.8 Elo` (`22.5/32 @ 5+0.1`) over `FNNUE004` 11.6M v1 (~`+200 Elo` over `FNNUE003-512`).
-- Test suite: 57/57 Rust release tests (standard + `--features finn-core/syzygy`) + 26/26 Python tests passing, zero `clippy -D warnings` diagnostics.
+## 5. Verified Gen 10 Measurements
+All competition weights below are 100% clean-room (`sp_g9_*` self-play only), benchmarked with `fastchess` at `10+0.1` (`Hash=64`, `Threads=1`, 3-4-5 Syzygy adjudication, 0 forfeits / 0 illegal moves across 1,280 total gauntlet games on 44-core Intel Xeon Platinum 8558 Emerald Rapids + 4x NVIDIA L40S 48GB):
+
+- **Clean-room 3-way NNUE Playoff (`144.8M` shards, `48g 10+0.1`, `AbOnly`):**
+  - `Gen10_TCEC_768_V6_Final` vs `Gen10_TCEC_1024_V6_Final`: **`28.5/48 (+65.9 Elo, W13/D31/L4)`**
+  - `Gen10_TCEC_768_V6_Final` vs `Gen10_TCEC_1280_V6_Final`: **`29.0/48 (+73.5 Elo, W16/D26/L6)`**
+- **640-Game Top-10 Boss Gauntlet (`Gen10_TCEC_768_V6_Final` + `ld_tcec_v6_clean.finn`, `64g/boss` each for `AbOnly` and `AbPrimary`, BayesElo anchored `SF19_Full = 3800`):**
+  - **`Finn_AbPrimary` (1x L40S):** **`3494 (+30/-31)`** (`54.0/320`, `34%` draws, `+142 Elo` over `AbOnly`, `99%` LOS)
+    - vs `SF19_Full`: `7.0/64 (-364.3 Elo, W0/D14/L50)`
+    - vs `Reckless`: `8.5/64 (-325.9 Elo, W0/D17/L47)`
+    - vs `PlentyChess`: `13.0/64 (-237.5 Elo, W0/D26/L38)`
+    - vs `Viridithas`: `13.0/64 (-237.5 Elo, W0/D26/L38)`
+    - vs `Stormphrax 8.0`: `12.5/64 (-246.0 Elo, W0/D25/L39)`
+  - **`Finn_AbOnly` (1 CPU thread):** **`3352 (+39/-43)`** (`25.0/320`, including `7.5/64` with `W1/D13/L50` vs `Viridithas` and `8.0/64` vs `Stormphrax 8.0`)
+- **Multi-Thread & Multi-GPU Stability (`Threads=44`, `Hash=8192`, `4x L40S`, 5s search):**
+  - `AbOnly`: `390 kn/s` (`1T`) -> `18.55 Mn/s` (`44T`, `47.6x` scaling, depth `31`, exit `0`)
+  - `AbPrimary`: `421 kn/s` (`1T + 1x L40S`) -> `13.69 Mn/s` (`44T + 4x L40S`, `32.5x` scaling, depth `29`, exit `0`)
+- **Compute Credit:** Gen 10 self-play, training, and benchmarking were powered by a CloudRift AI Grant (https://cloudrift.ai/), including RTX 5090 kernel benchmarks using CloudRift Emmy (https://github.com/cloudrift-ai/emmy).
