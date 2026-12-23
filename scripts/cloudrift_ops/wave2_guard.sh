@@ -105,7 +105,7 @@ safe_terminate() {
     if [[ -n "${CLOUDRIFT_TERMINATE_CMD:-}" ]]; then
         "${CLOUDRIFT_TERMINATE_CMD}" "${uuid}"
     elif command -v rift >/dev/null 2>&1; then
-        rift vm terminate "${uuid}" --yes
+        rift instance terminate "${uuid}"
     elif [[ -n "${CLOUDRIFT_API_KEY:-}" ]]; then
         local api_base="${CLOUDRIFT_API_BASE:-https://api.cloudrift.ai}"
         local resp_code
