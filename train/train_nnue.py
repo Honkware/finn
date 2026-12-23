@@ -93,7 +93,10 @@ PSQT_SCALE_V6 = 64
 FLAG_SURPRISE = 1
 FLAG_DISAGREE = 2
 FLAG_REANALYZE = 4
+FLAG_DEEP = 8
 FLAG_NO_OUTCOME = 16
+
+_FT_BIAS_INIT = 0.20
 
 QA = 255
 QB = 64
@@ -533,8 +536,11 @@ class NnueTrainConfig:
     min_lr_ratio: float = 0.02
     group_l1: float = 0.0
     hot_split_every: int = 0
-    hot_split_dormant_thresh: float = 0.001
-    hot_split_max_frac: float = 0.05
+    hot_split_dormant_thresh: float = 0.01
+    hot_split_max_frac: float = 0.20
+    leaky_ste_warmup_frac: float = 0.20
+    leaky_ste_alpha: float = 0.05
+    deep_weight_mult: float = 1.35
     lwf_teacher_path: Path | None = None
     lwf_alpha: float = 0.0
     lwf_wdl_scale: float = 0.0
@@ -725,10 +731,38 @@ class ThreatNnue(nn.Module):
         return float(self.forward_padded(s_t, n_t).item())
 
 
-def _ste_round_clamp(x: Tensor, scale: float, q_min: float, q_max: float) -> Tensor:
+def _ste_round_clamp(
+    x: Tensor,
+    scale: float,
+    q_min: float,
+    q_max: float,
+    *,
+    leaky_alpha: Tensor | float | None = None,
+    leaky_floor: float = -0.5,
+) -> Tensor:
     x_c = torch.clamp(x, q_min / scale, q_max / scale)
     q = torch.clamp(torch.round(x_c * scale), q_min, q_max) / scale
+    if leaky_alpha is not None:
+        x_grad = x_c + leaky_alpha * torch.clamp(x, leaky_floor, 0.0)
+        return x_grad + (q - x_grad).detach()
     return x_c + (q - x_c).detach()
+
+
+def _leaky_ste_alpha_at_step(
+    step: int,
+    total_steps: int,
+    *,
+    warmup_frac: float,
+    max_alpha: float,
+) -> float:
+    alpha0 = float(max_alpha)
+    w_frac = float(warmup_frac)
+    if alpha0 <= 0.0 or w_frac <= 0.0 or total_steps <= 0:
+        return 0.0
+    frac = float(step) / float(total_steps)
+    if frac >= w_frac:
+        return 0.0
+    return alpha0 * (1.0 - frac / w_frac)
 
 
 class DeepThreatNnue(nn.Module):
@@ -832,7 +866,7 @@ class DeepThreatNnue(nn.Module):
             self.psqt_virtual_kz = None
             self.psqt_virtual_threat = None
 
-        self.ft_bias = nn.Parameter(torch.zeros(l1_size))
+        self.ft_bias = nn.Parameter(torch.full((l1_size,), _FT_BIAS_INIT))
         self.fc0_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, l1_size, L2_SIZE_V5))
         self.fc0_bias = nn.Parameter(torch.zeros(OUTPUT_BUCKETS, L2_SIZE_V5))
         self.fc1_weight = nn.Parameter(torch.empty(OUTPUT_BUCKETS, L3_SIZE_V5, 30))
@@ -887,7 +921,21 @@ class DeepThreatNnue(nn.Module):
         nn.init.normal_(self.fc0_weight, mean=0.0, std=0.05)
         nn.init.normal_(self.fc1_weight, mean=0.0, std=0.05)
         nn.init.normal_(self.fc2_weight, mean=0.0, std=0.05)
+        self.register_buffer("_leaky_ste_alpha_t", torch.zeros(()), persistent=False)
+        self._leaky_ste_alpha_val: float = 0.0
+        self._leaky_ste_active: bool = False
         self._register_load_state_dict_pre_hook(self._legacy_load_hook)
+
+    @property
+    def leaky_ste_alpha(self) -> float:
+        return self._leaky_ste_alpha_val
+
+    @leaky_ste_alpha.setter
+    def leaky_ste_alpha(self, value: float) -> None:
+        val = max(0.0, float(value))
+        self._leaky_ste_alpha_val = val
+        self._leaky_ste_active = val > 0.0
+        self._leaky_ste_alpha_t.fill_(val)
 
     def _legacy_load_hook(
         self,
@@ -1137,8 +1185,9 @@ class DeepThreatNnue(nn.Module):
         row_idx = torch.arange(batch, device=acc_stm.device)
         half = self.l1_size // 2
         # Keep FT accumulation, pairwise SCReLU, and bias quantization in FP32 for exact int16/int32 parity.
-        s_c = _ste_round_clamp(acc_stm.float(), float(QA), 0.0, float(QA))
-        n_c = _ste_round_clamp(acc_ntm.float(), float(QA), 0.0, float(QA))
+        leaky_a = self._leaky_ste_alpha_t if (self.training and self._leaky_ste_active) else None
+        s_c = _ste_round_clamp(acc_stm.float(), float(QA), 0.0, float(QA), leaky_alpha=leaky_a)
+        n_c = _ste_round_clamp(acc_ntm.float(), float(QA), 0.0, float(QA), leaky_alpha=leaky_a)
         raw_ft_out = torch.cat(
             (s_c[..., :half] * s_c[..., half:], n_c[..., :half] * n_c[..., half:]),
             dim=-1,
@@ -1732,12 +1781,12 @@ def adversarial_hot_split(
     fire_rate: Tensor,
     surprise_energy: Tensor,
     *,
-    dormant_thresh: float = 0.001,
-    max_frac: float = 0.05,
-    noise_std: float = 1e-5,
+    dormant_thresh: float = 0.01,
+    max_frac: float = 0.20,
+    noise_std: float = 0.004,
     seed: int | None = None,
 ) -> int:
-    """Recycle dormant pairwise neurons by function-preservingly splitting top-surprise active pairs."""
+    """Recycle dormant pairwise neurons via 50% Continual-Backprop re-init and 50% hot-parent split."""
     half = model.l1_size // 2
     nf = model.num_features
     device = model.ft.weight.device
@@ -1748,27 +1797,37 @@ def adversarial_hot_split(
     if dormant_idx.numel() == 0:
         return 0
     active_idx = torch.nonzero(fr >= float(dormant_thresh), as_tuple=False).squeeze(1)
-    if active_idx.numel() == 0:
-        return 0
 
     cap = max(1, int(half * float(max_frac)))
-    k = min(int(dormant_idx.numel()), int(active_idx.numel()), cap)
+    k = min(int(dormant_idx.numel()), cap)
     if k <= 0:
         return 0
 
-    # Rank active pairs by surprise-weighted energy (fall back to fc0 energy if no surprise flags seen).
-    active_scores = se[active_idx]
-    if float(active_scores.abs().max().item()) <= 1e-12:
-        fc0_e = (
-            model.fc0_weight[:, :half, :].square().sum(dim=(0, 2))
-            + model.fc0_weight[:, half:, :].square().sum(dim=(0, 2))
-        )
-        active_scores = fc0_e[active_idx]
-    top_rel = torch.argsort(active_scores, descending=True)[:k]
-    parents = active_idx[top_rel].tolist()
-    # Pick lowest-firing dormant neurons first.
+    # Pick lowest-firing dormant neurons first; deadest 50% get fresh re-init, rest clone hot parents.
     dorm_order = torch.argsort(fr[dormant_idx], descending=False)[:k]
     children = dormant_idx[dorm_order].tolist()
+    if active_idx.numel() == 0:
+        n_clone = 0
+        n_reinit = k
+    else:
+        n_reinit = k // 2
+        n_clone = min(k - n_reinit, int(active_idx.numel()))
+        n_reinit = k - n_clone
+    reinit_children = children[:n_reinit]
+    clone_children = children[n_reinit:]
+
+    parents: list[int] = []
+    if n_clone > 0:
+        # Rank active pairs by surprise-weighted energy (fall back to fc0 energy if no surprise flags seen).
+        active_scores = se[active_idx]
+        if float(active_scores.abs().max().item()) <= 1e-12:
+            fc0_e = (
+                model.fc0_weight[:, :half, :].square().sum(dim=(0, 2))
+                + model.fc0_weight[:, half:, :].square().sum(dim=(0, 2))
+            )
+            active_scores = fc0_e[active_idx]
+        top_rel = torch.argsort(active_scores, descending=True)[:n_clone]
+        parents = active_idx[top_rel].tolist()
 
     gen = torch.Generator(device=device)
     if seed is not None:
@@ -1776,12 +1835,44 @@ def adversarial_hot_split(
 
     virt_tables = (model.ft_virtual_ps, model.ft_virtual_kz, model.ft_virtual_threat)
     reset_cols: list[int] = []
-    for p_j, d_j in zip(parents, children, strict=True):
+
+    # Deadest 50%: Continual-Backprop fresh re-init with zero outgoing fc0 (exact function-preserving).
+    for d_j in reinit_children:
+        d_b = d_j + half
+        reset_cols.extend((d_j, d_b))
+        model.fc0_weight[:, d_j, :].zero_()
+        model.fc0_weight[:, d_b, :].zero_()
+        model.ft_bias[d_j] = _FT_BIAS_INIT
+        model.ft_bias[d_b] = _FT_BIAS_INIT
+        if model.use_factorizer:
+            model.ft.weight[:nf, d_j].zero_()
+            model.ft.weight[:nf, d_b].zero_()
+            vps_dtype = model.ft_virtual_ps.weight.dtype
+            model.ft_virtual_ps.weight[:HALF_PS_FEATURES, d_j].copy_(
+                torch.randn((HALF_PS_FEATURES,), generator=gen, device=device, dtype=vps_dtype) * 0.03
+            )
+            model.ft_virtual_ps.weight[:HALF_PS_FEATURES, d_b].copy_(
+                torch.randn((HALF_PS_FEATURES,), generator=gen, device=device, dtype=vps_dtype) * 0.03
+            )
+            model.ft_virtual_kz.weight[:-1, d_j].zero_()
+            model.ft_virtual_kz.weight[:-1, d_b].zero_()
+            model.ft_virtual_threat.weight[:-1, d_j].zero_()
+            model.ft_virtual_threat.weight[:-1, d_b].zero_()
+        else:
+            ft_dtype = model.ft.weight.dtype
+            model.ft.weight[:nf, d_j].copy_(
+                torch.randn((nf,), generator=gen, device=device, dtype=ft_dtype) * 0.03
+            )
+            model.ft.weight[:nf, d_b].copy_(
+                torch.randn((nf,), generator=gen, device=device, dtype=ft_dtype) * 0.03
+            )
+
+    # Remaining 50%: clone hot parent + symmetry-breaking perturbation + quantized fc0 split.
+    for p_j, d_j in zip(parents, clone_children, strict=True):
         p_b = p_j + half
         d_b = d_j + half
         reset_cols.extend((p_j, d_j, p_b, d_b))
 
-        # Copy FT + virtual factorizer weights & biases from hot parent -> dormant child.
         model.ft.weight[:nf, d_j].copy_(model.ft.weight[:nf, p_j])
         model.ft.weight[:nf, d_b].copy_(model.ft.weight[:nf, p_b])
         if model.use_factorizer:
@@ -1798,7 +1889,6 @@ def adversarial_hot_split(
             model.ft.weight[:nf, d_j].add_(n1)
             model.ft.weight[:nf, d_b].add_(n2)
 
-        # Function-preserving quantized split of fc0 columns (STM & NTM perspectives).
         stm_p, stm_d = _split_quantized_tensor(model.fc0_weight[:, p_j, :], 2, float(Q_L_V5))
         ntm_p, ntm_d = _split_quantized_tensor(model.fc0_weight[:, p_b, :], 2, float(Q_L_V5))
         model.fc0_weight[:, p_j, :].copy_(stm_p)
@@ -1806,7 +1896,7 @@ def adversarial_hot_split(
         model.fc0_weight[:, p_b, :].copy_(ntm_p)
         model.fc0_weight[:, d_b, :].copy_(ntm_d)
 
-    # Reset Adam first/second moments for touched neuron columns/rows so split neurons adapt cleanly.
+    # Reset Adam first/second moments for touched neuron columns/rows so recycled neurons adapt cleanly.
     if optimizer is not None and reset_cols:
         col_t = torch.tensor(reset_cols, dtype=torch.long, device=device)
         col_params = [model.ft.weight, model.ft_bias]
@@ -2796,10 +2886,10 @@ def fit_empirical_wdl_scale(
     loss: str = "mse",
     seed: int = 42,
 ) -> float:
-    """Fit logistic WDL scale K in [120, 900] minimizing Brier MSE or logistic NLL vs 0.5*(res + 1)."""
+    """Fit logistic WDL scale K in [70, 900] minimizing Brier MSE or logistic NLL vs 0.5*(res + 1)."""
     if loss not in ("mse", "nll"):
         raise ValueError(f"unsupported WDL calibration loss {loss!r}; choose 'mse' or 'nll'")
-    lo_bound, hi_bound = 120.0, 900.0
+    lo_bound, hi_bound = 70.0, 900.0
     fallback = float(np.clip(float(init_scale), lo_bound, hi_bound))
     cp_arr = np.asarray(cp).ravel()
     res_arr = np.asarray(res).ravel()
@@ -3201,27 +3291,19 @@ def train_nnue_npy_dir(
         factorizer_weight_decay=config.factorizer_weight_decay,
         dense_weight_decay=config.dense_weight_decay,
     )
-    ft_grad_hook_handle = None
-    if (
+    # Pre-step grad scaling cancels inside AdamW m/(sqrt(v)+eps); scale post-step deltas only when mult != 1.0.
+    ft_b_mult = float(config.ft_bucket_lr_mult)
+    ft_t_mult = float(config.threat_lr_mult)
+    ft_slice_lr_active = (
         isinstance(net, DeepThreatNnue)
-        and (
-            abs(float(config.ft_bucket_lr_mult) - 1.0) > 1e-6
-            or abs(float(config.threat_lr_mult) - 1.0) > 1e-6
-        )
-    ):
-        ps_lim = int(net.ps_limit)
-        nf_lim = int(net.num_features)
-        b_mult = float(config.ft_bucket_lr_mult)
-        t_mult = float(config.threat_lr_mult)
-
-        def _scale_ft_grad(grad: Tensor) -> Tensor:
-            if abs(b_mult - 1.0) > 1e-6:
-                grad[:ps_lim].mul_(b_mult)
-            if abs(t_mult - 1.0) > 1e-6:
-                grad[ps_lim:nf_lim].mul_(t_mult)
-            return grad
-
-        ft_grad_hook_handle = net.ft.weight.register_hook(_scale_ft_grad)
+        and (abs(ft_b_mult - 1.0) > 1e-6 or abs(ft_t_mult - 1.0) > 1e-6)
+    )
+    ft_prev_buf: Tensor | None = (
+        torch.empty_like(net.ft.weight) if ft_slice_lr_active else None
+    )
+    ft_ps_lim = int(net.ps_limit)
+    ft_nf_lim = int(net.num_features)
+    deep_weight_mult = float(config.deep_weight_mult)
 
     half = net.l1_size // 2
     cooldown_start_epoch = (
@@ -3686,7 +3768,8 @@ def train_nnue_npy_dir(
             f"sched={config.lr_schedule}, blend={config.wdl_blend_start:.2f}->{config.wdl_blend_end:.2f}, "
             f"wdl_scale={data_wdl_scale:.1f}->{student_wdl_scale:.1f}, "
             f"loss_pow={config.loss_power:.2f}, qp_asym={config.qp_asymmetry:.2f}, "
-            f"ft_wd={config.ft_weight_decay:.4g}, ft_b_lr={config.ft_bucket_lr_mult:.2f}, th_lr={config.threat_lr_mult:.2f}",
+            f"ft_wd={config.ft_weight_decay:.4g}, ft_b_lr={config.ft_bucket_lr_mult:.2f}, th_lr={config.threat_lr_mult:.2f}, "
+            f"deep_w={deep_weight_mult:.2f}, leaky_ste={config.leaky_ste_alpha:.3g}@{config.leaky_ste_warmup_frac:.2f}",
             flush=True,
         )
 
@@ -3930,6 +4013,15 @@ def train_nnue_npy_dir(
             wb = _decode_weight_milli(wb_raw)
             if bucket_weights_t is not None and bb is not None:
                 wb = wb * bucket_weights_t[bb]
+            if abs(deep_weight_mult - 1.0) > 1e-6:
+                wb = wb * torch.where((fb & FLAG_DEEP) != 0, deep_weight_mult, 1.0)
+
+            net.leaky_ste_alpha = _leaky_ste_alpha_at_step(
+                global_step,
+                total_steps,
+                warmup_frac=config.leaky_ste_warmup_frac,
+                max_alpha=config.leaky_ste_alpha,
+            )
 
             optimizer.zero_grad(set_to_none=True)
             if need_act:
@@ -3975,7 +4067,17 @@ def train_nnue_npy_dir(
                     surprise_energy.add_(torch.mv(act_n.t(), sw_vec))
 
             loss.backward()
+            if ft_prev_buf is not None:
+                ft_prev_buf.copy_(net.ft.weight.detach())
             optimizer.step()
+            if ft_prev_buf is not None:
+                with torch.no_grad():
+                    if abs(ft_b_mult - 1.0) > 1e-6:
+                        net.ft.weight[:ft_ps_lim].lerp_(ft_prev_buf[:ft_ps_lim], 1.0 - ft_b_mult)
+                    if abs(ft_t_mult - 1.0) > 1e-6:
+                        net.ft.weight[ft_ps_lim:ft_nf_lim].lerp_(
+                            ft_prev_buf[ft_ps_lim:ft_nf_lim], 1.0 - ft_t_mult
+                        )
             scheduler.step()
 
             is_chunk_end = stop == n_ch or (max_batches is not None and ch_batches + 1 >= max_batches)
@@ -4269,8 +4371,8 @@ def train_nnue_npy_dir(
                 dist.broadcast(p.data, src=0)
             dist.barrier()
     finally:
-        if ft_grad_hook_handle is not None:
-            ft_grad_hook_handle.remove()
+        net.leaky_ste_alpha = 0.0
+        ft_prev_buf = None
         if prefetch_pool is not None:
             prefetch_pool.shutdown(wait=True)
         if io_pool is not None:
@@ -4424,6 +4526,13 @@ def _train_nnue_streaming_shards(
                     nb = n_t[sel].to(device, dtype=torch.int32, non_blocking=True)
                     tb = t_t[sel].to(device, non_blocking=True)
                     wb = w_t[sel].to(device, non_blocking=True) if w_t is not None else None
+                if isinstance(net, DeepThreatNnue):
+                    net.leaky_ste_alpha = _leaky_ste_alpha_at_step(
+                        global_step,
+                        total_steps,
+                        warmup_frac=config.leaky_ste_warmup_frac,
+                        max_alpha=config.leaky_ste_alpha,
+                    )
                 optimizer.zero_grad(set_to_none=True)
                 if need_act:
                     eval_cp, ft_out = forward_fn(sb, nb, use_bf16=use_bf16)
@@ -4516,6 +4625,8 @@ def _train_nnue_streaming_shards(
         net.load_state_dict(best_state)
     elif ema_bundle is not None:
         net.load_state_dict(ema_bundle[0])
+    if isinstance(net, DeepThreatNnue):
+        net.leaky_ste_alpha = 0.0
     net.to(device)
     net.clamp_quant_ranges()
 
@@ -4726,6 +4837,13 @@ def train_nnue_packed_npz(
                 n_b = ntm_all_t[row_idx].to(device, dtype=torch.int32, non_blocking=True)
                 t_b = targ_all_t[row_idx].to(device, non_blocking=True)
                 batch_w = wt_all_t[row_idx].to(device, non_blocking=True) if wt_all_t is not None else None
+            if isinstance(net, DeepThreatNnue):
+                net.leaky_ste_alpha = _leaky_ste_alpha_at_step(
+                    global_step,
+                    total_steps,
+                    warmup_frac=config.leaky_ste_warmup_frac,
+                    max_alpha=config.leaky_ste_alpha,
+                )
             optimizer.zero_grad(set_to_none=True)
             if need_act:
                 eval_cp, ft_out = forward_fn(s_b, n_b, use_bf16=use_bf16)
@@ -4819,6 +4937,8 @@ def train_nnue_packed_npz(
         net.load_state_dict(best_state)
     elif ema_bundle is not None:
         net.load_state_dict(ema_bundle[0])
+    if isinstance(net, DeepThreatNnue):
+        net.leaky_ste_alpha = 0.0
     net.to(device)
     net.clamp_quant_ranges()
 
@@ -4986,6 +5106,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Run surprise-directed dormant-neuron resurrection every N epochs (0=disabled)",
     )
     parser.add_argument(
+        "--leaky-ste-warmup-frac",
+        type=float,
+        default=0.20,
+        help="Fraction of total steps with annealed leaky-STE FT gradient warmup (0=disabled, default=0.20)",
+    )
+    parser.add_argument(
+        "--leaky-ste-alpha",
+        type=float,
+        default=0.05,
+        help="Initial leaky-STE negative slope in [-0.5, 0.0] during FT warmup (default=0.05)",
+    )
+    parser.add_argument(
+        "--deep-weight-mult",
+        type=float,
+        default=1.35,
+        help="Sample loss weight multiplier for FLAG_DEEP (bit 8) positions (1.0=disabled, default=1.35)",
+    )
+    parser.add_argument(
         "--lwf-teacher",
         type=Path,
         default=None,
@@ -5037,13 +5175,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--ft-bucket-lr-mult",
         type=float,
         default=1.0,
-        help="Gradient LR multiplier for king-bucket piece-square FT rows (default=1.0; recommended 0.25)",
+        help="Effective post-step LR multiplier for king-bucket piece-square FT rows (default=1.0)",
     )
     parser.add_argument(
         "--threat-lr-mult",
         type=float,
         default=1.0,
-        help="Gradient LR multiplier for threat FT rows (default=1.0; recommended 0.5)",
+        help="Effective post-step LR multiplier for threat FT rows (default=1.0)",
     )
     parser.add_argument(
         "--qp-asymmetry",
@@ -5127,6 +5265,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_lr_ratio=args.min_lr_ratio,
         group_l1=args.group_l1,
         hot_split_every=args.hot_split_every,
+        leaky_ste_warmup_frac=args.leaky_ste_warmup_frac,
+        leaky_ste_alpha=args.leaky_ste_alpha,
+        deep_weight_mult=args.deep_weight_mult,
         lwf_teacher_path=args.lwf_teacher,
         lwf_alpha=args.lwf_alpha,
         lwf_wdl_scale=args.lwf_wdl_scale,

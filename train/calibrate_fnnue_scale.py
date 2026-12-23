@@ -65,7 +65,7 @@ def rescale_fnnue_v5(
     *,
     verify_fens: Sequence[str] = _DEFAULT_VERIFY_FENS,
 ) -> dict[str, object]:
-    """Linearly rescale FNNUE005 output weights (fc2 + fc0 skip channel) and rewrite CRC32."""
+    """Linearly rescale FNNUE005/FNNUE006 output weights (fc2, fc0 skip channel, and PSQT) and rewrite CRC32."""
     scale_f = float(scale)
     if not math.isfinite(scale_f) or scale_f <= 0.0:
         raise ValueError(f"scale must be a finite positive float, got {scale!r}")
@@ -96,10 +96,20 @@ def rescale_fnnue_v5(
             stacklevel=2,
         )
 
+    psqt_orig = state.get("psqt_weights")
+    psqt_new: np.ndarray | None = None
+    if isinstance(psqt_orig, np.ndarray):
+        psqt_raw = np.rint(psqt_orig.astype(np.float64) * scale_f)
+        psqt_new = np.clip(psqt_raw, _I32_MIN, _I32_MAX).astype("<i4")
+
     new_state: dict[str, object] = {
+        "magic": state["magic"],
+        "num_feats": state["num_feats"],
+        "king_buckets": state["king_buckets"],
         "l1": state["l1"],
         "ft_biases": state["ft_biases"],
         "ft_weights": state["ft_weights"],
+        "psqt_weights": psqt_new,
         "fc0_weights": fc0_weights,
         "bucket_tails": new_tails,
     }
