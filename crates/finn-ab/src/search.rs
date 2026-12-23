@@ -2016,7 +2016,7 @@ impl TacticalSearcher {
                 depth = depth.saturating_add(1);
             } else if depth >= 3
                 && ((self.last_reduction[ply] >= 2 && eval_sum > 170)
-                    || (self.last_reduction[ply] <= 1 && eval_sum > 260))
+                    || (self.last_reduction[ply] == 1 && eval_sum > 260))
             {
                 depth = depth.saturating_sub(1);
             }
@@ -2664,6 +2664,8 @@ impl TacticalSearcher {
                     let singular_beta =
                         (tt_score - singular_margin).max(-MATE_THRESHOLD + 1);
                     let singular_depth = (depth - 1) / 2;
+                    let saved_killers = self.killers[ply];
+                    let saved_cutoffs = self.cutoff_cnt[ply + 1];
                     self.excluded_moves[ply] = mv;
                     let se_score = self.pvs(
                         pos,
@@ -2676,6 +2678,8 @@ impl TacticalSearcher {
                         stop,
                     );
                     self.excluded_moves[ply] = Move::NONE;
+                    self.killers[ply] = saved_killers;
+                    self.cutoff_cnt[ply + 1] = saved_cutoffs;
                     if self.aborted {
                         return 0;
                     }
@@ -2855,15 +2859,14 @@ impl TacticalSearcher {
                         {
                             continue;
                         }
+                        let fp_base_eval = corrected_eval
+                            + self.params.fp_base
+                            + self.params.fp_d * (lmr_depth as i32);
                         if lmr_depth <= 7
                             && alpha.abs() < MATE_THRESHOLD
-                            && corrected_eval
-                                + self.params.fp_base
-                                + self.params.fp_d * (lmr_depth as i32)
-                                + (hist_score / 512).clamp(-128, 128)
-                                <= alpha
+                            && fp_base_eval + (hist_score / 512).clamp(-128, 128) <= alpha
                         {
-                            if stage >= 3 {
+                            if stage >= 3 && hist_score >= 0 && fp_base_eval <= alpha {
                                 skip_quiets = true;
                             }
                             continue;
@@ -2969,46 +2972,48 @@ impl TacticalSearcher {
                     let research_depth = (new_depth as i32 + i32::from(deeper)
                         - i32::from(shallower))
                     .clamp(1, 120) as u8;
-                    score = -self.pvs(
-                        pos,
-                        ply + 1,
-                        research_depth,
-                        -alpha - 1,
-                        -alpha,
-                        true,
-                        !cut_node,
-                        stop,
-                    );
-                    if !self.aborted && !is_tactical && (score >= beta || score <= alpha) {
-                        let rd = research_depth as i32;
-                        let mag = (180 * rd - 100).clamp(64, 1_536);
-                        let delta = if score >= beta { mag } else { -mag };
-                        if prev_pc12 < 12 {
-                            let idx = cont_hist_idx(
-                                prev_pc12 as usize,
-                                prev_to,
-                                cur_p6,
-                                mv.to().index(),
-                            );
-                            update_hist_i16(&mut self.cont_hist[idx], delta);
-                        }
-                        if prev2_pc12 < 12 {
-                            let idx = cont_hist_idx(
-                                prev2_pc12 as usize,
-                                prev2_to,
-                                cur_p6,
-                                mv.to().index(),
-                            );
-                            update_hist_i16(&mut self.cont_hist2[idx], delta);
-                        }
-                        if prev4_pc12 < 12 {
-                            let idx = cont_hist_idx(
-                                prev4_pc12 as usize,
-                                prev4_to,
-                                cur_p6,
-                                mv.to().index(),
-                            );
-                            update_hist_i16(&mut self.cont_hist4[idx], delta);
+                    if research_depth > lmr_depth {
+                        score = -self.pvs(
+                            pos,
+                            ply + 1,
+                            research_depth,
+                            -alpha - 1,
+                            -alpha,
+                            true,
+                            !cut_node,
+                            stop,
+                        );
+                        if !self.aborted && !is_tactical && (score >= beta || score <= alpha) {
+                            let rd = research_depth as i32;
+                            let mag = (180 * rd - 100).clamp(64, 1_536);
+                            let delta = if score >= beta { mag } else { -mag };
+                            if prev_pc12 < 12 {
+                                let idx = cont_hist_idx(
+                                    prev_pc12 as usize,
+                                    prev_to,
+                                    cur_p6,
+                                    mv.to().index(),
+                                );
+                                update_hist_i16(&mut self.cont_hist[idx], delta);
+                            }
+                            if prev2_pc12 < 12 {
+                                let idx = cont_hist_idx(
+                                    prev2_pc12 as usize,
+                                    prev2_to,
+                                    cur_p6,
+                                    mv.to().index(),
+                                );
+                                update_hist_i16(&mut self.cont_hist2[idx], delta);
+                            }
+                            if prev4_pc12 < 12 {
+                                let idx = cont_hist_idx(
+                                    prev4_pc12 as usize,
+                                    prev4_to,
+                                    cur_p6,
+                                    mv.to().index(),
+                                );
+                                update_hist_i16(&mut self.cont_hist4[idx], delta);
+                            }
                         }
                     }
                 }
