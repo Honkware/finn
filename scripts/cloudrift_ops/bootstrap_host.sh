@@ -66,18 +66,13 @@ from pathlib import Path
 bench = Path(sys.argv[1])
 cpuinfo = Path("/proc/cpuinfo").read_text(errors="ignore")
 has_vnni512 = "avx512_vnni" in cpuinfo
-has_avx512 = "avx512f" in cpuinfo
 if has_vnni512:
     prefer = ["vnni512", "avx512", "avx2", "v3", "linux"]
-elif has_avx512:
-    prefer = ["avx512", "avx2", "v3", "linux"]
 else:
     prefer = ["avx2", "v3", "linux"]
 bad = ("win", ".exe", "mac", "darwin", "arm", "aarch64", "src", "source", ".nnue", ".bin", ".txt", ".sha")
 if not has_vnni512:
-    bad = (*bad, "vnni512", "vnni")
-if not has_avx512:
-    bad = (*bad, "avx512")
+    bad = (*bad, "avx512", "vnni512", "vnni")
 
 for repo, out_name in (
     ("codedeliveryservice/Reckless", "reckless"),
