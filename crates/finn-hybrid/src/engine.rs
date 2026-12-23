@@ -1495,13 +1495,15 @@ impl HybridEngine {
             let max_nonmate_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
             valid.retain(|(_, t)| t.depth >= max_nonmate_d.saturating_sub(2));
             let min_score = valid.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
+            let min_d = valid.iter().map(|(_, t)| t.depth).min().unwrap_or(0);
 
-            // Weighted votes across deep completed threads with capped score_delta and 1.5x tid=0 weight.
+            // Weighted votes across deep completed threads with non-linear depth scaling and 2x tid=0 weight.
             let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
             for &(tid, t) in &valid {
                 let score_delta = (t.score_cp - min_score).clamp(0, 60) as i64;
-                let base_w = (score_delta + 14) * (t.depth as i64).max(1);
-                let w = if tid == 0 { base_w * 3 / 2 } else { base_w };
+                let depth_shift = t.depth.saturating_sub(min_d).min(3);
+                let base_w = (score_delta + 14) * (1i64 << depth_shift) * (t.depth as i64).max(1);
+                let w = if tid == 0 { base_w * 2 } else { base_w };
                 if let Some(entry) = votes.iter_mut().find(|(m, _, _)| *m == t.best_move) {
                     entry.1 = entry.1.saturating_add(w);
                     if t.depth > entry.2.depth || (t.depth == entry.2.depth && tid == 0) {
@@ -1653,6 +1655,11 @@ impl HybridEngine {
 
         let root_pos_copy = *root_pos;
         let gpu_t1_evals = Arc::new(AtomicU64::new(0));
+        let gpu_t2_evals = Arc::new(AtomicU64::new(0));
+        let oracle_tier2_enabled = match std::env::var("FINN_ORACLE_TIER2") {
+            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+            Err(_) => true,
+        };
         let num_oracle_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let threads_per_gpu = threads.div_ceil(num_oracle_gpus);
         let thread_batch_floor = if threads_per_gpu >= 8 {
@@ -1674,6 +1681,7 @@ impl HybridEngine {
                 let nnue_ref = Arc::clone(&self.nnue);
                 let stop_flag = Arc::clone(&local_stop);
                 let t1_counter = Arc::clone(&gpu_t1_evals);
+                let t2_counter = Arc::clone(&gpu_t2_evals);
                 let root_hist_owned: Vec<Position> = root_history.to_vec();
                 let root_moves_owned: Vec<Move> = root_moves.to_vec();
                 let policy_temp = self.config.policy_temp;
@@ -1682,44 +1690,24 @@ impl HybridEngine {
                 let max_batch = feeder_max_batch;
 
                 oracle_feeder_handles.push(thread::spawn(move || {
+                    const MAX_INLINE_T2: usize = 8;
                     let mut planes_buf = vec![0u8; max_batch * PLANE_STRIDE];
                     let mut evals_buf = vec![EvalOut::default(); max_batch];
                     let mut policy_buf = vec![0.0f32; max_batch * POLICY_SIZE];
+                    let mut t2_indices = [0usize; MAX_INLINE_T2];
+                    let mut t2_slots = [0u32; MAX_INLINE_T2];
+                    let mut t2_evals: Vec<EvalOut> = Vec::new();
+                    let mut t2_policy: Vec<f32> = Vec::new();
+                    let need_t2_planes = backend.tier2_needs_planes();
+                    let mut t2_planes: Vec<u8> = Vec::new();
                     let mut priors_buf = Vec::with_capacity(64);
                     let mut batch: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
                     let mut extra: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
                     let mut moves = MoveList::new();
 
-                    // 1. Warm root and top uncached children individually, ordered by tt_move + NNUE.
-                    if gpu_id == 0 && !stop_flag.load(Ordering::Acquire) {
-                        let tt_move = tt_ref
-                            .probe(root_pos_copy.hash)
-                            .map_or(Move::NONE, |e| e.best_move);
-                        let mut root_acc = finn_ab::Accumulator::default();
-                        root_acc.refresh(&root_pos_copy, &nnue_ref);
-                        let mut scored_children: Vec<(i32, Position)> =
-                            Vec::with_capacity(root_moves_owned.len());
-                        for &mv in &root_moves_owned {
-                            let mut child = root_pos_copy;
-                            child.make_move(mv);
-                            let sc = if mv == tt_move {
-                                i32::MAX
-                            } else {
-                                let mut child_acc = root_acc;
-                                child_acc.update_for_move(&root_pos_copy, mv, &child, &nnue_ref);
-                                -nnue_ref.evaluate_bucket(
-                                    &child_acc,
-                                    child.side,
-                                    child.occupancy().count_ones(),
-                                )
-                            };
-                            scored_children.push((sc, child));
-                        }
-                        scored_children.sort_by(|a, b| b.0.cmp(&a.0));
-
+                    // 1. Warm root (and top uncached children while search is active) ordered by tt_move + NNUE.
+                    if gpu_id == 0 {
                         let mut warm_positions: Vec<(Position, bool)> = Vec::with_capacity(16);
-                        let mut child_hist: Vec<Position> =
-                            Vec::with_capacity(root_hist_owned.len() + 1);
                         if oracle.probe(root_pos_copy.hash).is_none() {
                             let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf[..PLANE_STRIDE])
                                 .try_into()
@@ -1728,23 +1716,52 @@ impl HybridEngine {
                             warm_positions.push((root_pos_copy, true));
                         }
 
-                        for &(_, child) in &scored_children {
-                            if warm_positions.len() >= 16 {
-                                break;
+                        if !stop_flag.load(Ordering::Acquire) {
+                            let tt_move = tt_ref
+                                .probe(root_pos_copy.hash)
+                                .map_or(Move::NONE, |e| e.best_move);
+                            let mut root_acc = finn_ab::Accumulator::default();
+                            root_acc.refresh(&root_pos_copy, &nnue_ref);
+                            let mut scored_children: Vec<(i32, Position)> =
+                                Vec::with_capacity(root_moves_owned.len());
+                            for &mv in &root_moves_owned {
+                                let mut child = root_pos_copy;
+                                child.make_move(mv);
+                                let sc = if mv == tt_move {
+                                    i32::MAX
+                                } else {
+                                    let mut child_acc = root_acc;
+                                    child_acc.update_for_move(&root_pos_copy, mv, &child, &nnue_ref);
+                                    -nnue_ref.evaluate_bucket(
+                                        &child_acc,
+                                        child.side,
+                                        child.occupancy().count_ones(),
+                                    )
+                                };
+                                scored_children.push((sc, child));
                             }
-                            if oracle.probe(child.hash).is_some() {
-                                continue;
+                            scored_children.sort_by(|a, b| b.0.cmp(&a.0));
+
+                            let mut child_hist: Vec<Position> =
+                                Vec::with_capacity(root_hist_owned.len() + 1);
+                            for &(_, child) in &scored_children {
+                                if warm_positions.len() >= 16 {
+                                    break;
+                                }
+                                if oracle.probe(child.hash).is_some() {
+                                    continue;
+                                }
+                                let slot_i = warm_positions.len();
+                                child_hist.clear();
+                                child_hist.extend_from_slice(&root_hist_owned);
+                                child_hist.push(child);
+                                let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
+                                    [slot_i * PLANE_STRIDE..(slot_i + 1) * PLANE_STRIDE])
+                                    .try_into()
+                                    .expect("plane stride");
+                                encode_position_planes(&child_hist, dst);
+                                warm_positions.push((child, false));
                             }
-                            let slot_i = warm_positions.len();
-                            child_hist.clear();
-                            child_hist.extend_from_slice(&root_hist_owned);
-                            child_hist.push(child);
-                            let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf
-                                [slot_i * PLANE_STRIDE..(slot_i + 1) * PLANE_STRIDE])
-                                .try_into()
-                                .expect("plane stride");
-                            encode_position_planes(&child_hist, dst);
-                            warm_positions.push((child, false));
                         }
                         let b_len = warm_positions.len();
                         if b_len > 0
@@ -1759,6 +1776,71 @@ impl HybridEngine {
                                 .is_ok()
                         {
                             t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
+                            if oracle_tier2_enabled && !stop_flag.load(Ordering::Acquire) {
+                                // Warmup batch contains root and top depth-15 children.
+                                let mut k = 0usize;
+                                for i in 0..b_len {
+                                    let e = evals_buf[i];
+                                    if (e.uncertainty >= 0.30 || e.policy_entropy >= 2.40)
+                                        && (e.wdl[0] - e.wdl[2]).abs() < 0.85
+                                    {
+                                        t2_indices[k] = i;
+                                        t2_slots[k] = e.hidden_slot;
+                                        k += 1;
+                                        if k >= MAX_INLINE_T2 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if k > 0 {
+                                    if t2_evals.is_empty() {
+                                        t2_evals.resize(MAX_INLINE_T2, EvalOut::default());
+                                        t2_policy.resize(MAX_INLINE_T2 * POLICY_SIZE, 0.0);
+                                        if need_t2_planes {
+                                            t2_planes.resize(MAX_INLINE_T2 * PLANE_STRIDE, 0);
+                                        }
+                                    }
+                                    if need_t2_planes {
+                                        for (j, &idx) in t2_indices[..k].iter().enumerate() {
+                                            t2_planes[j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE]
+                                                .copy_from_slice(
+                                                    &planes_buf[idx * PLANE_STRIDE
+                                                        ..(idx + 1) * PLANE_STRIDE],
+                                                );
+                                        }
+                                    }
+                                    // CUDA reads hidden states from VRAM ring; pass existing slice to satisfy batch validation.
+                                    let planes_arg = if need_t2_planes {
+                                        &t2_planes[..k * PLANE_STRIDE]
+                                    } else {
+                                        &planes_buf[..k * PLANE_STRIDE]
+                                    };
+                                    if backend
+                                        .eval_tier2_refine(
+                                            gpu_id,
+                                            &t2_slots[..k],
+                                            planes_arg,
+                                            k,
+                                            &mut t2_evals[..k],
+                                            &mut t2_policy[..k * POLICY_SIZE],
+                                        )
+                                        .is_ok()
+                                    {
+                                        t2_counter.fetch_add(k as u64, Ordering::Relaxed);
+                                        for j in 0..k {
+                                            let idx = t2_indices[j];
+                                            let mut refined = t2_evals[j];
+                                            refined.tier = 2;
+                                            evals_buf[idx] = refined;
+                                            policy_buf[idx * POLICY_SIZE..(idx + 1) * POLICY_SIZE]
+                                                .copy_from_slice(
+                                                    &t2_policy
+                                                        [j * POLICY_SIZE..(j + 1) * POLICY_SIZE],
+                                                );
+                                        }
+                                    }
+                                }
+                            }
                             for (i, &(pos, is_root)) in warm_positions.iter().enumerate() {
                                 let e = evals_buf[i];
                                 let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
@@ -1790,6 +1872,8 @@ impl HybridEngine {
 
                     // 2. Continuous interior batch loop draining GPU-owned SPSC priority rings.
                     while !stop_flag.load(Ordering::Acquire) {
+                        let had_high_prio =
+                            oracle.has_high_prio(num_threads, gpu_id, num_oracle_gpus);
                         oracle.drain_batch_sharded_with_depth(
                             num_threads,
                             gpu_id,
@@ -1802,7 +1886,11 @@ impl HybridEngine {
                             thread::sleep(Duration::from_micros(50));
                             continue;
                         }
-                        if batch.len() < 16 && !stop_flag.load(Ordering::Acquire) {
+                        if batch.len() < 16
+                            && !had_high_prio
+                            && !oracle.has_high_prio(num_threads, gpu_id, num_oracle_gpus)
+                            && !stop_flag.load(Ordering::Acquire)
+                        {
                             thread::sleep(Duration::from_micros(50));
                             let rem = max_batch - batch.len();
                             if rem > 0 {
@@ -1847,6 +1935,70 @@ impl HybridEngine {
                             break;
                         }
                         t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
+                        if oracle_tier2_enabled {
+                            let mut k = 0usize;
+                            for (i, (pos, depth)) in batch.iter().enumerate() {
+                                let is_root = pos.hash == root_pos_copy.hash;
+                                let e = evals_buf[i];
+                                if (is_root || *depth >= 7)
+                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= 2.40)
+                                    && (e.wdl[0] - e.wdl[2]).abs() < 0.85
+                                {
+                                    t2_indices[k] = i;
+                                    t2_slots[k] = e.hidden_slot;
+                                    k += 1;
+                                    if k >= MAX_INLINE_T2 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if k > 0 {
+                                if t2_evals.is_empty() {
+                                    t2_evals.resize(MAX_INLINE_T2, EvalOut::default());
+                                    t2_policy.resize(MAX_INLINE_T2 * POLICY_SIZE, 0.0);
+                                    if need_t2_planes {
+                                        t2_planes.resize(MAX_INLINE_T2 * PLANE_STRIDE, 0);
+                                    }
+                                }
+                                if need_t2_planes {
+                                    for (j, &idx) in t2_indices[..k].iter().enumerate() {
+                                        t2_planes[j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE]
+                                            .copy_from_slice(
+                                                &planes_buf
+                                                    [idx * PLANE_STRIDE..(idx + 1) * PLANE_STRIDE],
+                                            );
+                                    }
+                                }
+                                let planes_arg = if need_t2_planes {
+                                    &t2_planes[..k * PLANE_STRIDE]
+                                } else {
+                                    &planes_buf[..k * PLANE_STRIDE]
+                                };
+                                if backend
+                                    .eval_tier2_refine(
+                                        gpu_id,
+                                        &t2_slots[..k],
+                                        planes_arg,
+                                        k,
+                                        &mut t2_evals[..k],
+                                        &mut t2_policy[..k * POLICY_SIZE],
+                                    )
+                                    .is_ok()
+                                {
+                                    t2_counter.fetch_add(k as u64, Ordering::Relaxed);
+                                    for j in 0..k {
+                                        let idx = t2_indices[j];
+                                        let mut refined = t2_evals[j];
+                                        refined.tier = 2;
+                                        evals_buf[idx] = refined;
+                                        policy_buf[idx * POLICY_SIZE..(idx + 1) * POLICY_SIZE]
+                                            .copy_from_slice(
+                                                &t2_policy[j * POLICY_SIZE..(j + 1) * POLICY_SIZE],
+                                            );
+                                    }
+                                }
+                            }
+                        }
                         for (i, (pos, depth)) in batch.iter().enumerate() {
                             let e = evals_buf[i];
                             let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
@@ -2105,6 +2257,7 @@ impl HybridEngine {
             }
         }
         tier1_evals = tier1_evals.saturating_add(gpu_t1_evals.load(Ordering::Relaxed));
+        tier2_evals = tier2_evals.saturating_add(gpu_t2_evals.load(Ordering::Relaxed));
         if use_gpu
             && !root_gpu_valid
             && let Some(cached) = self.cache.probe(root_pos.hash)
@@ -2119,18 +2272,19 @@ impl HybridEngine {
         }
         let (mut final_snap, candidates) = select_voted_best(&snap_buf, root_moves[0]);
 
-        // Contested-root Tier-2 tie-breaker: disabled at depth >= 16, requiring near-equal
-        // depth (>= final_snap.depth - 1) and tight <= 12cp gap.
+        // Contested-root Tier-2 tie-breaker: active below depth 24 (<=12cp gap below depth 16,
+        // <=10cp gap for depths 16..24) with near-equal depth (>= final_snap.depth - 1).
         let elapsed_after_ab = start.elapsed().as_millis() as u64;
         let within_hard_budget = limits
             .max_time_ms
             .is_none_or(|h| h >= 80 || elapsed_after_ab.saturating_add(10) < h);
         if use_gpu
             && !final_snap.is_mate
-            && final_snap.depth < 16
+            && final_snap.depth < 24
             && within_hard_budget
             && candidates.len() >= 2
         {
+            let max_gap = if final_snap.depth < 16 { 12 } else { 10 };
             let mut contested: Vec<ThreadBest> = Vec::with_capacity(4);
             for cand in candidates {
                 if cand.is_mate || cand.best_move == Move::NONE {
@@ -2142,7 +2296,7 @@ impl HybridEngine {
                 if !root_pos.is_legal_move(cand.best_move) {
                     continue;
                 }
-                if (final_snap.score_cp - cand.score_cp).abs() <= 12
+                if (final_snap.score_cp - cand.score_cp).abs() <= max_gap
                     && !contested.iter().any(|c| c.best_move == cand.best_move)
                 {
                     contested.push(cand);

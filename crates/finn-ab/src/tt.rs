@@ -34,6 +34,7 @@ pub struct TtEntry {
     pub bound: ProbeBound,
     pub static_eval: i16,
     pub was_pv: bool,
+    pub had_oracle: bool,
 }
 
 const CLUSTER_SLOTS: usize = 6;
@@ -198,10 +199,11 @@ impl TranspositionTable {
                 return Some(TtEntry {
                     best_move: Move((data & 0xFFFF) as u16),
                     score: ((data >> 16) & 0xFFFF) as u16 as i16,
-                    depth: ((data >> 32) & 0xFF) as u8,
+                    depth: ((data >> 32) & 0x7F) as u8,
                     bound,
                     static_eval: ((data >> 48) & 0xFFFF) as u16 as i16,
                     was_pv: ((data >> 47) & 1) != 0,
+                    had_oracle: ((data >> 39) & 1) != 0,
                 });
             }
         }
@@ -220,9 +222,28 @@ impl TranspositionTable {
         static_eval: i32,
         was_pv: bool,
     ) {
+        self.store_with_oracle(hash, best_move, score, depth, bound, static_eval, was_pv, false);
+    }
+
+    /// Stores a TT entry with a 1-bit `had_oracle` tag packed into bit 39 of `TtCluster::data`
+    /// (`depth` uses bits `32..=38` since `MAX_PLY = 96 < 128`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn store_with_oracle(
+        &self,
+        hash: u64,
+        best_move: Move,
+        score: i32,
+        depth: u8,
+        bound: ProbeBound,
+        static_eval: i32,
+        was_pv: bool,
+        had_oracle: bool,
+    ) {
         let cluster = &self.clusters[self.cluster_idx(hash)];
         let tag = tt_tag16(hash);
         let age = self.generation.load(Ordering::Relaxed) & 0x1F;
+        let depth = depth.min(127);
 
         let mut target_idx = 0usize;
         let mut first_empty: Option<usize> = None;
@@ -239,7 +260,8 @@ impl TranspositionTable {
             }
             let old_key_xor = cluster.keys[i].load(Ordering::Relaxed);
             let same_key = (old_key_xor ^ fold_data16(old_data)) == tag;
-            let old_depth = ((old_data >> 32) & 0xFF) as u8;
+            let old_depth = ((old_data >> 32) & 0x7F) as u8;
+            let old_had_oracle = ((old_data >> 39) & 1) != 0;
             let old_age = ((old_data >> 42) & 0x1F) as u8;
             let old_bound = ((old_data >> 40) & 0x03) as u8;
             let old_was_pv = ((old_data >> 47) & 1) != 0;
@@ -254,6 +276,7 @@ impl TranspositionTable {
                         || (old_depth as i32) <= (depth as i32) + 4 * (age_dist as i32) - 4
                 } else {
                     bound == ProbeBound::Exact
+                        || (had_oracle && !old_had_oracle)
                         || (depth as i32 + 4 + 2 * i32::from(was_pv)
                             > old_depth as i32 + 2 * i32::from(old_was_pv) - 4 * (age_dist as i32))
                 };
@@ -298,9 +321,10 @@ impl TranspositionTable {
         let data = (mv_to_store.0 as u64)
             | ((packed_score as u64) << 16)
             | ((depth as u64) << 32)
+            | (u64::from(had_oracle) << 39)
             | ((bound as u64) << 40)
             | ((age as u64) << 42)
-            | ((u64::from(was_pv)) << 47)
+            | (u64::from(was_pv) << 47)
             | ((packed_eval as u64) << 48);
 
         cluster.data[target_idx].store(data, Ordering::Relaxed);
@@ -347,10 +371,48 @@ mod tests {
         assert_eq!(entry.score, 120);
         assert_eq!(entry.bound, ProbeBound::Upper);
         assert_eq!(entry.best_move, Move(777));
+        assert!(!entry.had_oracle);
         // Existing non-empty move must not be overwritten on a subsequent non-replace store.
         tt.store(h, Move(888), 80, 2, ProbeBound::Lower, 45, false);
         let entry2 = tt.probe(h).expect("entry present");
         assert_eq!(entry2.best_move, Move(777));
+    }
+
+    #[test]
+    fn tt_had_oracle_bit39_roundtrip_all_depths() {
+        let tt = TranspositionTable::new(1);
+        for d in 0u8..=96 {
+            for &had_oracle in &[false, true] {
+                let h = 0x9E37_79B9_7F4A_7C15u64
+                    .wrapping_mul((d as u64 + 1) * 2 + u64::from(had_oracle));
+                let bound = match d % 3 {
+                    0 => ProbeBound::Exact,
+                    1 => ProbeBound::Lower,
+                    _ => ProbeBound::Upper,
+                };
+                let was_pv = (d & 1) == 0;
+                let score = -400 + (d as i32) * 7;
+                let eval = -200 + (d as i32) * 3;
+                tt.store_with_oracle(h, Move(10 + d as u16), score, d, bound, eval, was_pv, had_oracle);
+                let e = tt.probe(h).expect("entry present");
+                assert_eq!(e.depth, d, "depth corrupted for d={d} had_oracle={had_oracle}");
+                assert_eq!(e.had_oracle, had_oracle);
+                assert_eq!(e.bound, bound);
+                assert_eq!(e.was_pv, was_pv);
+                assert_eq!(e.score, score as i16);
+                assert_eq!(e.static_eval, eval as i16);
+                assert_eq!(e.best_move, Move(10 + d as u16));
+            }
+        }
+        // Oracle-informed entry refreshes a deeper stale pure-NNUE entry in place.
+        let h_stale = 0x5555_AAAA_1111_2222u64;
+        tt.store(h_stale, Move(50), 10, 14, ProbeBound::Lower, 10, false);
+        assert!(!tt.probe(h_stale).expect("stale entry").had_oracle);
+        tt.store_with_oracle(h_stale, Move(51), 110, 6, ProbeBound::Lower, 10, false, true);
+        let refreshed = tt.probe(h_stale).expect("refreshed entry");
+        assert!(refreshed.had_oracle);
+        assert_eq!(refreshed.depth, 6);
+        assert_eq!(refreshed.score, 110);
     }
 
     #[test]

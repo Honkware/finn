@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, Ordering};
 
@@ -7,7 +8,7 @@ use finn_core::{
 };
 
 use crate::nnue::{Accumulator, FinnyTable, NnueWeights};
-use crate::oracle::{InteriorOracle, OracleConfig};
+use crate::oracle::{InteriorOracle, OracleConfig, OracleHit};
 use crate::tt::{ProbeBound, TT_EVAL_NONE, TranspositionTable, score_from_tt, score_to_tt};
 
 pub const MATE_SCORE: i32 = 30_000;
@@ -227,6 +228,7 @@ pub struct TacticalSearcher {
     shared_hist: Arc<SharedHistory>,
     oracle: Option<Arc<InteriorOracle>>,
     oracle_cfg: OracleConfig,
+    oracle_corrhist_fix: bool,
     tb: Option<Arc<SyzygyTablebase>>,
     finny: Box<FinnyTable>,
     acc_stack: Vec<Accumulator>,
@@ -286,6 +288,10 @@ pub struct TacticalSearcher {
 impl TacticalSearcher {
     pub fn new(weights: Arc<NnueWeights>, tt: Arc<TranspositionTable>) -> Self {
         let params = SearchParams::from_env();
+        let oracle_corrhist_fix = match std::env::var("FINN_ORACLE_CORRHIST_FIX") {
+            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+            Err(_) => true,
+        };
         let threat_hist: Box<ThreatHistTable> =
             vec![[[[[0i16; 2]; 2]; 64]; 64]; 2]
                 .into_boxed_slice()
@@ -331,6 +337,7 @@ impl TacticalSearcher {
             shared_hist: Arc::new(SharedHistory::new()),
             oracle: None,
             oracle_cfg: OracleConfig::from_env(),
+            oracle_corrhist_fix,
             tb: None,
             finny: Box::new(FinnyTable::new()),
             acc_stack: vec![Accumulator::default(); MAX_PLY + 4],
@@ -435,6 +442,15 @@ impl TacticalSearcher {
             self.oracle_cfg.min_depth
         } else {
             oracle.effective_min_depth()
+        }
+    }
+
+    #[inline]
+    fn oracle_min_depth_floor(&self, oracle: &InteriorOracle) -> u8 {
+        if self.oracle_cfg.min_depth != oracle.config().min_depth {
+            self.oracle_cfg.min_depth
+        } else {
+            oracle.min_depth_floor()
         }
     }
 
@@ -1854,6 +1870,7 @@ impl TacticalSearcher {
         let orig_alpha = alpha;
         let mut tt_move = Move::NONE;
         let mut tt_hit = None;
+        let mut skip_stale_tt = false;
         if excluded == Move::NONE
             && let Some(entry) = self.tt.probe(pos.hash)
         {
@@ -1867,22 +1884,40 @@ impl TacticalSearcher {
                     ProbeBound::Upper => tt_score <= alpha,
                 };
                 if cutoff {
-                    if entry.was_pv
-                        && ply <= 6
-                        && !in_check
+                    if !in_check
+                        && !entry.had_oracle
+                        && depth >= self.oracle_cfg.min_depth
+                        && ply <= 10
+                        && tt_score.abs() < 1200
                         && let Some(ref oracle) = self.oracle
                     {
-                        let eff_min = self.effective_oracle_min_depth(oracle);
-                        if depth >= eff_min.saturating_add(2) && oracle.probe(pos.hash).is_none() {
-                            oracle.try_enqueue_prio(
-                                self.smp_thread_idx,
-                                InteriorOracle::PRIO_HIGH,
-                                depth,
-                                pos,
-                            );
+                        match oracle.probe(pos.hash) {
+                            Some(hit) => {
+                                if (hit.v_cp as i32 - tt_score).abs() >= 60 {
+                                    skip_stale_tt = true;
+                                }
+                            }
+                            None => {
+                                let eff_min = self.effective_oracle_min_depth(oracle);
+                                if entry.was_pv || depth >= eff_min.saturating_add(1) {
+                                    let prio = if entry.was_pv {
+                                        InteriorOracle::PRIO_HIGH
+                                    } else {
+                                        InteriorOracle::PRIO_MID
+                                    };
+                                    oracle.try_enqueue_prio(
+                                        self.smp_thread_idx,
+                                        prio,
+                                        depth,
+                                        pos,
+                                    );
+                                }
+                            }
                         }
                     }
-                    return tt_score;
+                    if !skip_stale_tt {
+                        return tt_score;
+                    }
                 }
             }
         }
@@ -1930,12 +1965,18 @@ impl TacticalSearcher {
         }
         let side_i = pos.side.index();
         let opp_threats = pos.threats[pos.side.flip().index()];
-        let has_queens = usize::from(pos.piece_bb[Piece::Queen.index()] != 0);
-        let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
-        let np_w_idx = non_pawn_corr_idx(pos, Color::White);
-        let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
-        let major_idx = major_corr_idx(pos, pos.side);
-        let minor_idx = minor_corr_idx(pos, pos.side);
+        let (has_queens, pawn_idx, np_w_idx, np_b_idx, major_idx, minor_idx) = if in_check {
+            (0, 0, 0, 0, 0, 0)
+        } else {
+            (
+                usize::from(pos.piece_bb[Piece::Queen.index()] != 0),
+                (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1),
+                non_pawn_corr_idx(pos, Color::White),
+                non_pawn_corr_idx(pos, Color::Black),
+                major_corr_idx(pos, pos.side),
+                minor_corr_idx(pos, pos.side),
+            )
+        };
         let raw_static_eval = if in_check {
             EVAL_NONE
         } else if let Some(entry) = tt_hit
@@ -1983,52 +2024,71 @@ impl TacticalSearcher {
         let static_eval_here = corrected_eval;
         self.static_evals[ply] = static_eval_here;
 
-        // Asynchronous GPU interior oracle: 2-way lock-free probe, 3-tier priority enqueue,
-        // and restricted PV-corridor 1-ply speculative prefetch.
+        // Asynchronous GPU interior oracle: decoupled lock-free probe (never gated on backpressure),
+        // floor-protected PRIO_HIGH enqueue, and 2-3 ply PV-corridor speculative prefetch.
         let oracle_hit = if !in_check
             && excluded == Move::NONE
             && let Some(ref oracle) = self.oracle
         {
-            let eff_min_depth = self.effective_oracle_min_depth(oracle);
-            if ply == 0 || (depth >= eff_min_depth && ply <= self.oracle_cfg.max_probe_ply) {
+            if ply == 0 || (depth >= self.oracle_cfg.min_depth && ply <= self.oracle_cfg.max_probe_ply)
+            {
+                let eff_min_depth = self.effective_oracle_min_depth(oracle);
+                let floor_min_depth = self.oracle_min_depth_floor(oracle);
                 if self.oracle_cfg.prefetch_max_ply > 0
-                    && (is_pv || tt_pv)
+                    && (is_pv || (tt_pv && ply <= 4))
                     && ply <= self.oracle_cfg.prefetch_max_ply.min(6)
                     && depth >= eff_min_depth
                     && tt_move != Move::NONE
-                    && pos.is_legal_move(tt_move)
                 {
-                    let mut pv_child = *pos;
-                    pv_child.make_move(tt_move);
-                    if oracle.probe(pv_child.hash).is_none() {
-                        let prio = if is_pv {
-                            InteriorOracle::PRIO_HIGH
-                        } else {
-                            InteriorOracle::PRIO_MID
-                        };
-                        oracle.try_enqueue_prio(
-                            self.smp_thread_idx,
-                            prio,
-                            depth.saturating_sub(1),
-                            &pv_child,
-                        );
+                    let mut walk_pos = *pos;
+                    let mut next_mv = tt_move;
+                    for step in 1..=3usize {
+                        if ply + step > 8
+                            || next_mv == Move::NONE
+                            || !walk_pos.is_legal_move(next_mv)
+                        {
+                            break;
+                        }
+                        walk_pos.make_move(next_mv);
+                        if oracle.probe(walk_pos.hash).is_none() {
+                            oracle.try_enqueue_prio(
+                                self.smp_thread_idx,
+                                InteriorOracle::PRIO_HIGH,
+                                depth.saturating_sub(step as u8),
+                                &walk_pos,
+                            );
+                            break;
+                        }
+                        if step < 3 {
+                            next_mv = self
+                                .tt
+                                .probe(walk_pos.hash)
+                                .map_or(Move::NONE, |e| e.best_move);
+                        }
                     }
                 }
                 match oracle.probe(pos.hash) {
                     Some(hit) => Some(hit),
                     None => {
-                        if ply > 0
-                            && depth >= eff_min_depth
-                            && ply <= self.oracle_cfg.max_enqueue_ply
-                        {
-                            let prio = if is_pv || (tt_pv && ply <= 6) {
-                                InteriorOracle::PRIO_HIGH
-                            } else if tt_pv || depth >= eff_min_depth.saturating_add(2) {
-                                InteriorOracle::PRIO_MID
-                            } else {
-                                InteriorOracle::PRIO_LOW
-                            };
-                            oracle.try_enqueue_prio(self.smp_thread_idx, prio, depth, pos);
+                        if ply > 0 && ply <= self.oracle_cfg.max_enqueue_ply {
+                            let is_high = is_pv || (tt_pv && ply <= 6);
+                            if is_high {
+                                if depth >= floor_min_depth {
+                                    oracle.try_enqueue_prio(
+                                        self.smp_thread_idx,
+                                        InteriorOracle::PRIO_HIGH,
+                                        depth,
+                                        pos,
+                                    );
+                                }
+                            } else if depth >= eff_min_depth {
+                                let prio = if tt_pv || depth >= eff_min_depth.saturating_add(2) {
+                                    InteriorOracle::PRIO_MID
+                                } else {
+                                    InteriorOracle::PRIO_LOW
+                                };
+                                oracle.try_enqueue_prio(self.smp_thread_idx, prio, depth, pos);
+                            }
                         }
                         None
                     }
@@ -2041,6 +2101,7 @@ impl TacticalSearcher {
         };
 
         let side_sign = if pos.side == Color::White { 1 } else { -1 };
+        let mut oracle_delta_here = 0i32;
         if let Some(ref hit) = oracle_hit
             && self.oracle_cfg.val_clamp_cp > 0
             && corrected_eval != EVAL_NONE
@@ -2052,27 +2113,28 @@ impl TacticalSearcher {
             } else {
                 self.oracle_cfg.val_eg_pct
             };
-            let sigma_scale = if hit.sigma <= 0.16 {
-                135
-            } else if hit.sigma >= 0.45 {
-                45
-            } else {
-                (135.0 - ((hit.sigma - 0.16) / 0.29) * 90.0).round() as i32
-            };
-            let w_pct = ((base_w * sigma_scale) / 100).clamp(0, 55);
-            let clamp_cp = self.oracle_cfg.val_clamp_cp;
+            let (w_pct, clamp_cp) = oracle_blend_weight_and_clamp(
+                base_w,
+                self.oracle_cfg.val_clamp_cp,
+                hit.sigma,
+                hit.tier,
+            );
             let gpu_res =
                 (((hit.v_cp as i32) - corrected_eval) * w_pct / 100).clamp(-clamp_cp, clamp_cp);
             corrected_eval = (corrected_eval + gpu_res).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            oracle_delta_here = gpu_res;
             // Record white-relative strategic residual so descendants inherit GPU positional foresight.
             self.oracle_bias_white[ply] = side_sign * gpu_res;
         } else if self.oracle_bias_white[ply] != 0
             && corrected_eval != EVAL_NONE
             && corrected_eval.abs() < 900
         {
-            corrected_eval = (corrected_eval + side_sign * self.oracle_bias_white[ply])
+            let bias_here = side_sign * self.oracle_bias_white[ply];
+            corrected_eval = (corrected_eval + bias_here)
                 .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+            oracle_delta_here = bias_here;
         }
+        let had_oracle = oracle_hit.is_some() || self.oracle_bias_white[ply].abs() >= 15;
 
         // Prior-move eval-delta quiet history update.
         if !in_check
@@ -2120,6 +2182,7 @@ impl TacticalSearcher {
         }
 
         if !in_check
+            && !skip_stale_tt
             && let Some(entry) = tt_hit
         {
             let tt_score = score_from_tt(entry.score, ply);
@@ -2274,7 +2337,7 @@ impl TacticalSearcher {
                 let mut pc_moves = MoveList::new();
                 pos.generate_noisy_moves(&mut pc_moves);
                 let pc_len = pc_moves.len();
-                let mut pc_scores = [0i32; 256];
+                let mut pc_scores = [MaybeUninit::<i32>::uninit(); 256];
                 if pc_len > 0 {
                     self.score_noisy_moves(
                         pos,
@@ -2283,8 +2346,12 @@ impl TacticalSearcher {
                         &mut pc_scores[..pc_len],
                     );
                 }
+                // SAFETY: `score_noisy_moves` writes every slot in `0..pc_len` when `pc_len > 0`.
+                let pc_scores = unsafe {
+                    std::slice::from_raw_parts_mut(pc_scores.as_mut_ptr().cast::<i32>(), pc_len)
+                };
                 for i in 0..pc_len {
-                    pick_best_move(pc_moves.as_mut_slice(), &mut pc_scores[..pc_len], i);
+                    pick_best_move(pc_moves.as_mut_slice(), pc_scores, i);
                     let mv = pc_moves.as_slice()[i];
                     if !mv.is_capture() && !mv.is_promotion() {
                         continue;
@@ -2323,7 +2390,7 @@ impl TacticalSearcher {
                         return 0;
                     }
                     if pc_score >= pc_beta {
-                        self.tt.store(
+                        self.tt.store_with_oracle(
                             pos.hash,
                             mv,
                             score_to_tt(pc_score, ply),
@@ -2331,6 +2398,7 @@ impl TacticalSearcher {
                             ProbeBound::Lower,
                             raw_static_eval,
                             tt_pv,
+                            had_oracle,
                         );
                         return pc_score;
                     }
@@ -2354,9 +2422,9 @@ impl TacticalSearcher {
         let mut best_score = -MATE_SCORE - 1;
         let mut best_move = Move::NONE;
         let mut moves_searched = 0usize;
-        let mut quiets_tried = [(Move::NONE, 0u8, 0u8, 0u8); 64];
+        let mut quiets_tried = [MaybeUninit::<(Move, u8, u8, u8)>::uninit(); 64];
         let mut quiets_count = 0usize;
-        let mut captures_tried = [(0u8, 0u8, 0u8, 0u8); 32];
+        let mut captures_tried = [MaybeUninit::<(u8, u8, u8, u8)>::uninit(); 32];
         let mut captures_count = 0usize;
         let prev_pc12 = self.move_piece12[ply];
         let prev_to = self.move_to[ply] as usize;
@@ -2397,12 +2465,17 @@ impl TacticalSearcher {
         } else {
             Move::NONE
         };
-        let use_staged = !(ply == 0 && !self.root_priors.is_empty());
+        let live_root_hit = if ply == 0 && self.root_priors.is_empty() {
+            oracle_hit.filter(|h| h.count > 0)
+        } else {
+            None
+        };
+        let use_staged = !(ply == 0 && (!self.root_priors.is_empty() || live_root_hit.is_some()));
 
         let mut list = MoveList::new();
-        let mut scores = [0i32; 256];
-        let mut bad_caps = [Move::NONE; 64];
-        let mut bad_cap_scores = [0i32; 64];
+        let mut scores = [MaybeUninit::<i32>::uninit(); 256];
+        let mut bad_caps = [MaybeUninit::<Move>::uninit(); 64];
+        let mut bad_cap_scores = [MaybeUninit::<i32>::uninit(); 64];
         let mut bad_caps_len = 0usize;
         let mut tried_tt = Move::NONE;
         let mut tried_special = [Move::NONE; 3];
@@ -2447,7 +2520,14 @@ impl TacticalSearcher {
                         }
                         had_legal_move = true;
                         let n = list.len();
-                        self.score_moves(pos, ply, list.as_slice(), Move::NONE, &mut scores[..n]);
+                        self.score_moves(
+                            pos,
+                            ply,
+                            list.as_slice(),
+                            Move::NONE,
+                            live_root_hit,
+                            &mut scores[..n],
+                        );
                         n
                     }
                 }
@@ -2521,7 +2601,7 @@ impl TacticalSearcher {
                                 &mut scores[..kept],
                             );
                         } else {
-                            scores[0] = 0;
+                            scores[0].write(0);
                         }
                         kept
                     } else {
@@ -2545,8 +2625,12 @@ impl TacticalSearcher {
                         if let Some(ref hit) = oracle_hit
                             && self.oracle_cfg.policy_order_scale > 0.0
                         {
+                            // SAFETY: `score_quiet_moves` just initialized `scores[..n]`.
+                            let scores_init = unsafe {
+                                std::slice::from_raw_parts_mut(scores.as_mut_ptr().cast::<i32>(), n)
+                            };
                             let scale = self.oracle_cfg.policy_order_scale;
-                            for (mv, sc) in list.as_slice()[..n].iter().zip(scores[..n].iter_mut())
+                            for (mv, sc) in list.as_slice()[..n].iter().zip(scores_init.iter_mut())
                             {
                                 let p = hit.move_prior(*mv, pos.side);
                                 if p > 0.01 {
@@ -2563,8 +2647,11 @@ impl TacticalSearcher {
                     }
                     list.clear();
                     for i in 0..bad_caps_len {
-                        list.push(bad_caps[i]);
-                        scores[i] = bad_cap_scores[i];
+                        // SAFETY: `0..bad_caps_len` were written together in stage 1.
+                        unsafe {
+                            list.push(bad_caps[i].assume_init());
+                            scores[i].write(bad_cap_scores[i].assume_init());
+                        }
                     }
                     bad_caps_len
                 }
@@ -2581,32 +2668,40 @@ impl TacticalSearcher {
                         m
                     }
                     1 if use_staged => {
-                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        // SAFETY: stage 1 initialized `scores[..len]`.
+                        let scores_init = unsafe {
+                            std::slice::from_raw_parts_mut(scores.as_mut_ptr().cast::<i32>(), len)
+                        };
+                        pick_best_move(list.as_mut_slice(), scores_init, move_idx);
                         let candidate = list.as_slice()[move_idx];
-                        let cand_score = scores[move_idx];
+                        let cand_score = scores_init[move_idx];
                         move_idx += 1;
                         if candidate == excluded || candidate == tried_tt {
                             continue;
                         }
                         if bad_caps_len < bad_caps.len() && !see_ge(pos, candidate, 0) {
-                            bad_caps[bad_caps_len] = candidate;
-                            bad_cap_scores[bad_caps_len] =
-                                BAD_CAPTURE_BASE + (cand_score - TACTICAL_UNCHECKED_BASE);
+                            bad_caps[bad_caps_len].write(candidate);
+                            bad_cap_scores[bad_caps_len]
+                                .write(BAD_CAPTURE_BASE + (cand_score - TACTICAL_UNCHECKED_BASE));
                             bad_caps_len += 1;
                             continue;
                         }
                         candidate
                     }
                     1 => {
-                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        // SAFETY: stage 1 (`!use_staged`) initialized `scores[..len]`.
+                        let scores_init = unsafe {
+                            std::slice::from_raw_parts_mut(scores.as_mut_ptr().cast::<i32>(), len)
+                        };
+                        pick_best_move(list.as_mut_slice(), scores_init, move_idx);
                         let candidate = list.as_slice()[move_idx];
                         if candidate != excluded
                             && candidate != tried_tt
-                            && scores[move_idx] >= TACTICAL_UNCHECKED_THRESHOLD
+                            && scores_init[move_idx] >= TACTICAL_UNCHECKED_THRESHOLD
                             && !see_ge(pos, candidate, 0)
                         {
-                            scores[move_idx] =
-                                BAD_CAPTURE_BASE + (scores[move_idx] - TACTICAL_UNCHECKED_BASE);
+                            scores_init[move_idx] =
+                                BAD_CAPTURE_BASE + (scores_init[move_idx] - TACTICAL_UNCHECKED_BASE);
                             continue;
                         }
                         move_idx += 1;
@@ -2636,13 +2731,20 @@ impl TacticalSearcher {
                             }
                             candidate
                         } else {
+                            // SAFETY: stage 3 initialized `scores[..len]`.
+                            let scores_init = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    scores.as_mut_ptr().cast::<i32>(),
+                                    len,
+                                )
+                            };
                             pick_best_move(
                                 &mut list.as_mut_slice()[..len],
-                                &mut scores[..len],
+                                scores_init,
                                 move_idx,
                             );
                             let candidate = list.as_slice()[move_idx];
-                            let sc = scores[move_idx];
+                            let sc = scores_init[move_idx];
                             move_idx += 1;
                             if candidate == excluded
                                 || candidate == tried_tt
@@ -2657,7 +2759,11 @@ impl TacticalSearcher {
                         }
                     }
                     _ => {
-                        pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+                        // SAFETY: stage 4 initialized `scores[..len]`.
+                        let scores_init = unsafe {
+                            std::slice::from_raw_parts_mut(scores.as_mut_ptr().cast::<i32>(), len)
+                        };
+                        pick_best_move(list.as_mut_slice(), scores_init, move_idx);
                         let candidate = list.as_slice()[move_idx];
                         move_idx += 1;
                         candidate
@@ -2681,7 +2787,16 @@ impl TacticalSearcher {
                 Piece::Pawn.index()
             };
             let oracle_move_prior = oracle_hit.map(|h| h.move_prior(mv, pos.side));
-            let prior_protected = (ply == 0 && self.root_prior(mv) >= HIGH_PRIOR_THRESHOLD)
+            let root_p = if ply == 0 {
+                if !self.root_priors.is_empty() {
+                    self.root_prior(mv)
+                } else {
+                    live_root_hit.map_or(0.0, |h| h.move_prior(mv, pos.side))
+                }
+            } else {
+                0.0
+            };
+            let prior_protected = root_p >= HIGH_PRIOR_THRESHOLD
                 || oracle_move_prior.is_some_and(|p| p >= 0.25);
             let f_thr = usize::from((opp_threats & mv.from().bit()) != 0);
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
@@ -3213,9 +3328,14 @@ impl TacticalSearcher {
                                 update_hist_i16(&mut self.cont_hist6[idx6], bonus);
                             }
 
-                            for (q_idx, &(qmv, qp6, qft, qtt)) in
-                                quiets_tried[..quiets_count].iter().enumerate()
-                            {
+                            // SAFETY: `0..quiets_count` were written before incrementing `quiets_count`.
+                            let quiets_slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    quiets_tried.as_ptr().cast::<(Move, u8, u8, u8)>(),
+                                    quiets_count,
+                                )
+                            };
+                            for (q_idx, &(qmv, qp6, qft, qtt)) in quiets_slice.iter().enumerate() {
                                 let d_malus = (malus * QUIET_MALUS_DECAY[q_idx]) >> 10;
                                 update_hist_i16(
                                     &mut self.threat_hist[side_i][qmv.from().index()]
@@ -3278,7 +3398,14 @@ impl TacticalSearcher {
                             );
                         }
 
-                        for &(cpc, cto, catt, cvic) in &captures_tried[..captures_count] {
+                        // SAFETY: `0..captures_count` were written before incrementing `captures_count`.
+                        let captures_slice = unsafe {
+                            std::slice::from_raw_parts(
+                                captures_tried.as_ptr().cast::<(u8, u8, u8, u8)>(),
+                                captures_count,
+                            )
+                        };
+                        for &(cpc, cto, catt, cvic) in captures_slice {
                             update_hist_i16(
                                 &mut self.capture_hist[cpc as usize][cto as usize][catt as usize]
                                     [cvic as usize],
@@ -3292,16 +3419,16 @@ impl TacticalSearcher {
 
             if !is_tactical {
                 if quiets_count < quiets_tried.len() {
-                    quiets_tried[quiets_count] = (mv, cur_p6 as u8, f_thr as u8, t_thr as u8);
+                    quiets_tried[quiets_count].write((mv, cur_p6 as u8, f_thr as u8, t_thr as u8));
                     quiets_count += 1;
                 }
             } else if captures_count < captures_tried.len() {
-                captures_tried[captures_count] = (
+                captures_tried[captures_count].write((
                     cur_pc12 as u8,
                     mv.to().index() as u8,
                     t_thr as u8,
                     victim_p6 as u8,
-                );
+                ));
                 captures_count += 1;
             }
             }
@@ -3357,17 +3484,22 @@ impl TacticalSearcher {
         if excluded == Move::NONE {
             let best_is_tactical =
                 best_move != Move::NONE && (best_move.is_capture() || best_move.is_promotion());
+            let corr_ref = if self.oracle_corrhist_fix && oracle_delta_here != 0 {
+                (static_eval_here + oracle_delta_here).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+            } else {
+                static_eval_here
+            };
             let residual_aligns = match bound {
                 ProbeBound::Exact => true,
-                ProbeBound::Lower => best_score > static_eval_here,
-                ProbeBound::Upper => best_score < static_eval_here,
+                ProbeBound::Lower => best_score > corr_ref,
+                ProbeBound::Upper => best_score < corr_ref,
             };
             if !in_check
                 && !best_is_tactical
                 && best_score.abs() < MATE_THRESHOLD
                 && residual_aligns
             {
-                let residual = (best_score - static_eval_here).clamp(-1_024, 1_024);
+                let residual = (best_score - corr_ref).clamp(-1_024, 1_024);
                 let corr_bonus = (residual * ((depth as i32) + 1).min(16) * 4).clamp(-4_096, 4_096);
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
@@ -3391,7 +3523,7 @@ impl TacticalSearcher {
             }
 
             let eval_to_store = if in_check { EVAL_NONE } else { raw_static_eval };
-            self.tt.store(
+            self.tt.store_with_oracle(
                 pos.hash,
                 best_move,
                 score_to_tt(best_score, ply),
@@ -3399,6 +3531,7 @@ impl TacticalSearcher {
                 bound,
                 eval_to_store,
                 tt_pv,
+                had_oracle,
             );
         }
 
@@ -3611,11 +3744,11 @@ impl TacticalSearcher {
         }
 
         let len = list.len();
-        let mut scores = [0i32; 256];
+        let mut scores = [MaybeUninit::<i32>::uninit(); 256];
         let side_i = pos.side.index();
         let opp_threats = pos.threats[1 - side_i];
         for (i, &mv) in list.as_slice().iter().enumerate() {
-            scores[i] = if mv == tt_move {
+            let sc = if mv == tt_move {
                 2_000_000
             } else {
                 let mut sc = score_tactical_move(pos, mv);
@@ -3639,13 +3772,18 @@ impl TacticalSearcher {
                 }
                 sc
             };
+            scores[i].write(sc);
         }
+        // SAFETY: The loop above wrote every slot in `0..len`.
+        let scores = unsafe {
+            std::slice::from_raw_parts_mut(scores.as_mut_ptr().cast::<i32>(), len)
+        };
 
         let mut best_score = stand_pat;
         let mut best_move = Move::NONE;
         let mut seen_moves = 0u8;
         for move_idx in 0..len {
-            pick_best_move(list.as_mut_slice(), &mut scores[..len], move_idx);
+            pick_best_move(list.as_mut_slice(), scores, move_idx);
             let mv = list.as_slice()[move_idx];
 
             if !in_check {
@@ -3762,7 +3900,7 @@ impl TacticalSearcher {
         pos: &Position,
         side_i: usize,
         moves: &[Move],
-        out_scores: &mut [i32],
+        out_scores: &mut [MaybeUninit<i32>],
     ) {
         let opp_threats = pos.threats[pos.side.flip().index()];
         for (i, &mv) in moves.iter().enumerate() {
@@ -3783,7 +3921,7 @@ impl TacticalSearcher {
             let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
             let cap_h = self.capture_hist[side_i * 6 + mover_p6][mv.to().index()][t_thr][victim_p6]
                 as i32;
-            out_scores[i] = TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2;
+            out_scores[i].write(TACTICAL_UNCHECKED_BASE + mvv + cap_h / 2);
         }
     }
 
@@ -3803,9 +3941,33 @@ impl TacticalSearcher {
         prev6_pc12: u8,
         prev6_to: usize,
         moves: &[Move],
-        out_scores: &mut [i32],
+        out_scores: &mut [MaybeUninit<i32>],
     ) {
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
+        let ch1 = if prev_pc12 < 12 {
+            let base = (prev_pc12 as usize * 64 + prev_to) * 384;
+            Some(&self.cont_hist[base..base + 384])
+        } else {
+            None
+        };
+        let ch2 = if prev2_pc12 < 12 {
+            let base = (prev2_pc12 as usize * 64 + prev2_to) * 384;
+            Some(&self.cont_hist2[base..base + 384])
+        } else {
+            None
+        };
+        let ch4 = if prev4_pc12 < 12 {
+            let base = (prev4_pc12 as usize * 64 + prev4_to) * 384;
+            Some(&self.cont_hist4[base..base + 384])
+        } else {
+            None
+        };
+        let ch6 = if prev6_pc12 < 12 {
+            let base = (prev6_pc12 as usize * 64 + prev6_to) * 384;
+            Some(&self.cont_hist6[base..base + 384])
+        } else {
+            None
+        };
         for (i, &mv) in moves.iter().enumerate() {
             let ft = usize::from((opp_threats & mv.from().bit()) != 0);
             let tt = usize::from((opp_threats & mv.to().bit()) != 0);
@@ -3819,51 +3981,19 @@ impl TacticalSearcher {
                 .piece_on(mv.from())
                 .map(|(_, p)| p.index())
                 .unwrap_or(Piece::Pawn.index());
+            let to_idx = mv.to().index();
             let pawn_h = self
                 .shared_hist
-                .load_pawn_hist(pawn_h_base + (side_i * 6 + cur_p6) * 64 + mv.to().index());
-            let cont_h = if prev_pc12 < 12 {
-                self.cont_hist[cont_hist_idx(
-                    prev_pc12 as usize,
-                    prev_to,
-                    cur_p6,
-                    mv.to().index(),
-                )] as i32
-            } else {
-                0
-            };
-            let cont_h2 = if prev2_pc12 < 12 {
-                self.cont_hist2[cont_hist_idx(
-                    prev2_pc12 as usize,
-                    prev2_to,
-                    cur_p6,
-                    mv.to().index(),
-                )] as i32
-            } else {
-                0
-            };
-            let cont_h4 = if prev4_pc12 < 12 {
-                self.cont_hist4[cont_hist_idx(
-                    prev4_pc12 as usize,
-                    prev4_to,
-                    cur_p6,
-                    mv.to().index(),
-                )] as i32
-            } else {
-                0
-            };
-            let cont_h6 = if prev6_pc12 < 12 {
-                self.cont_hist6[cont_hist_idx(
-                    prev6_pc12 as usize,
-                    prev6_to,
-                    cur_p6,
-                    mv.to().index(),
-                )] as i32
-            } else {
-                0
-            };
-            out_scores[i] = (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 / 2 + cont_h6 / 2)
-                .clamp(-400_000, 400_000);
+                .load_pawn_hist(pawn_h_base + (side_i * 6 + cur_p6) * 64 + to_idx);
+            let cur_idx = cur_p6 * 64 + to_idx;
+            let cont_h = ch1.map_or(0, |s| s[cur_idx] as i32);
+            let cont_h2 = ch2.map_or(0, |s| s[cur_idx] as i32);
+            let cont_h4 = ch4.map_or(0, |s| s[cur_idx] as i32);
+            let cont_h6 = ch6.map_or(0, |s| s[cur_idx] as i32);
+            out_scores[i].write(
+                (main_h + low_h + pawn_h + cont_h + cont_h2 + cont_h4 / 2 + cont_h6 / 2)
+                    .clamp(-400_000, 400_000),
+            );
         }
     }
 
@@ -3873,7 +4003,8 @@ impl TacticalSearcher {
         ply: usize,
         moves: &[Move],
         tt_move: Move,
-        out_scores: &mut [i32],
+        live_root_hit: Option<OracleHit>,
+        out_scores: &mut [MaybeUninit<i32>],
     ) {
         let side_i = pos.side.index();
         let opp_threats = pos.threats[pos.side.flip().index()];
@@ -3916,12 +4047,13 @@ impl TacticalSearcher {
         } else {
             Move::NONE
         };
-        let use_root_priors = ply == 0 && !self.root_priors.is_empty();
+        let has_static_root_priors = ply == 0 && !self.root_priors.is_empty();
+        let use_root_priors = has_static_root_priors || (ply == 0 && live_root_hit.is_some());
         let pawn_h_base = ((pos.pawn_hash as usize) & 511) * 768;
 
         for (i, &mv) in moves.iter().enumerate() {
             if mv == tt_move {
-                out_scores[i] = TT_MOVE_SCORE;
+                out_scores[i].write(TT_MOVE_SCORE);
                 continue;
             }
 
@@ -4012,15 +4144,41 @@ impl TacticalSearcher {
             };
 
             if use_root_priors {
-                let p = self.root_prior(mv);
+                let p = if has_static_root_priors {
+                    self.root_prior(mv)
+                } else if let Some(ref hit) = live_root_hit {
+                    let raw = hit.move_prior(mv, pos.side);
+                    if raw > 0.004 { raw } else { 0.0 }
+                } else {
+                    0.0
+                };
                 if p > 0.0 {
                     score = score.saturating_add((p.clamp(0.0, 1.0) * 300_000.0) as i32);
                 }
             }
 
-            out_scores[i] = score;
+            out_scores[i].write(score);
         }
     }
+}
+
+#[inline]
+fn oracle_blend_weight_and_clamp(
+    base_w: i32,
+    val_clamp_cp: i32,
+    sigma: f32,
+    tier: u8,
+) -> (i32, i32) {
+    let sigma_scale = (140.0 - ((sigma.clamp(0.08, 0.45) - 0.08) / 0.37) * 95.0).round() as i32;
+    let tier_boost = if tier >= 2 { 118 } else { 100 };
+    let max_w = if tier >= 2 { 82 } else { 74 };
+    let w_pct = ((base_w * sigma_scale * tier_boost) / 10_000).clamp(0, max_w);
+    let clamp_cp = if tier >= 2 {
+        (val_clamp_cp * 5) / 4
+    } else {
+        val_clamp_cp
+    };
+    (w_pct, clamp_cp)
 }
 
 // Inverse-square ordering-index decay (1024-scaled) for failed quiet history malus.
@@ -4596,6 +4754,126 @@ mod smp_tests {
         let probe = s.probe_tactical_adaptive(&pos, &[], 5, 0, 50_000, 0, 50_000, 170, true, true, &stop);
         assert!(probe.probe.best_move != Move::NONE);
         assert!(probe.probe.nodes > 50);
+    }
+
+    #[test]
+    fn oracle_unclamped_confidence_blend_and_tier2_boost() {
+        // High-confidence Tier-1 must break above the old dead 55% clamp (reaches 74% cap).
+        let (w_t1_hi, c_t1) = oracle_blend_weight_and_clamp(55, 360, 0.08, 1);
+        assert_eq!(w_t1_hi, 74);
+        assert_eq!(c_t1, 360);
+
+        // High-confidence Tier-2 gets 1.18x boost (reaches 82% cap) and 5/4 clamp.
+        let (w_t2_hi, c_t2) = oracle_blend_weight_and_clamp(55, 360, 0.08, 2);
+        assert_eq!(w_t2_hi, 82);
+        assert_eq!(c_t2, 450);
+
+        // Mid-confidence Tier-2 exceeds Tier-1 at identical sigma.
+        let (w_t1_mid, _) = oracle_blend_weight_and_clamp(55, 360, 0.25, 1);
+        let (w_t2_mid, _) = oracle_blend_weight_and_clamp(55, 360, 0.25, 2);
+        assert!(w_t2_mid > w_t1_mid, "t2={w_t2_mid} should exceed t1={w_t1_mid}");
+
+        // Low-confidence floor at sigma >= 0.45 scales to 45%.
+        let (w_t1_lo, _) = oracle_blend_weight_and_clamp(55, 360, 0.60, 1);
+        assert_eq!(w_t1_lo, (55 * 45) / 100);
+    }
+
+    #[test]
+    fn oracle_delta_corrhist_hygiene_and_abonly_parity() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let pos = Position::startpos();
+        let stop = AtomicBool::new(false);
+        let side_i = pos.side.index();
+        let has_queens = usize::from(pos.piece_bb[Piece::Queen.index()] != 0);
+        let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+
+        // 1. AbOnly must be 100% bit-identical regardless of oracle_corrhist_fix.
+        let sh_a = Arc::new(SharedHistory::new());
+        let tt_a = Arc::new(TranspositionTable::new(1));
+        let mut s_a = TacticalSearcher::new(Arc::clone(&weights), tt_a)
+            .with_shared_history(Arc::clone(&sh_a));
+        s_a.oracle_corrhist_fix = false;
+        let r_a = s_a.probe_tactical(&pos, 4, 200_000, &stop);
+
+        let sh_b = Arc::new(SharedHistory::new());
+        let tt_b = Arc::new(TranspositionTable::new(1));
+        let mut s_b = TacticalSearcher::new(Arc::clone(&weights), tt_b)
+            .with_shared_history(Arc::clone(&sh_b));
+        s_b.oracle_corrhist_fix = true;
+        let r_b = s_b.probe_tactical(&pos, 4, 200_000, &stop);
+
+        assert_eq!(r_a.best_move, r_b.best_move);
+        assert_eq!(r_a.score_cp, r_b.score_cp);
+        assert_eq!(r_a.nodes, r_b.nodes);
+        assert_eq!(
+            sh_a.load_pawn_corr(side_i, has_queens, pawn_idx),
+            sh_b.load_pawn_corr(side_i, has_queens, pawn_idx)
+        );
+
+        // 2. With a strong oracle hit, corrhist hygiene subtracts oracle_delta_here from residual.
+        let oracle = Arc::new(InteriorOracle::new(1));
+        oracle.store(pos.hash, 400, 0.10, 1.0, 2, &[]);
+
+        let sh_unfixed = Arc::new(SharedHistory::new());
+        let tt_unfixed = Arc::new(TranspositionTable::new(1));
+        let mut s_unfixed = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_unfixed))
+            .with_shared_history(Arc::clone(&sh_unfixed));
+        s_unfixed.set_oracle(Some(Arc::clone(&oracle)));
+        s_unfixed.oracle_corrhist_fix = false;
+        s_unfixed.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |_| {});
+        let corr_unfixed = sh_unfixed.load_pawn_corr(side_i, has_queens, pawn_idx);
+
+        let sh_fixed = Arc::new(SharedHistory::new());
+        let tt_fixed = Arc::new(TranspositionTable::new(1));
+        let mut s_fixed = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt_fixed))
+            .with_shared_history(Arc::clone(&sh_fixed));
+        s_fixed.set_oracle(Some(Arc::clone(&oracle)));
+        s_fixed.oracle_corrhist_fix = true;
+        s_fixed.iterative_deepen_root(&pos, &[], 1, 3, &stop, &[], |_| {});
+        let corr_fixed = sh_fixed.load_pawn_corr(side_i, has_queens, pawn_idx);
+
+        assert!(
+            corr_fixed.abs() < corr_unfixed.abs(),
+            "oracle corrhist fix should reduce spurious corrhist drift: fixed={corr_fixed} unfixed={corr_unfixed}"
+        );
+        assert!(
+            tt_fixed.probe(pos.hash).is_some_and(|e| e.had_oracle),
+            "root TT entry searched with oracle hit must record had_oracle=true"
+        );
+    }
+
+    #[test]
+    fn pv_corridor_prefetch_walks_to_first_uncached_tt_descendant() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let pos = Position::startpos();
+        let stop = AtomicBool::new(false);
+        let oracle = Arc::new(InteriorOracle::new(1));
+        let tt = Arc::new(TranspositionTable::new(1));
+
+        let mv1 = Move::from_uci(&pos, "e2e4").expect("e2e4");
+        let mut child1 = pos;
+        child1.make_move(mv1);
+        let mv2 = Move::from_uci(&child1, "e7e5").expect("e7e5");
+        let mut child2 = child1;
+        child2.make_move(mv2);
+
+        // Cache child1 in oracle and populate TT chain pos -> child1 -> child2.
+        oracle.store(child1.hash, 10, 0.2, 1.5, 1, &[]);
+        tt.store(pos.hash, mv1, 15, 8, ProbeBound::Exact, 15, true);
+        tt.store(child1.hash, mv2, -15, 7, ProbeBound::Exact, -15, true);
+
+        let mut s = TacticalSearcher::new(weights, tt);
+        s.set_oracle(Some(Arc::clone(&oracle)));
+        s.oracle_cfg.min_depth = 2;
+        s.oracle_cfg.prefetch_max_ply = 4;
+        s.iterative_deepen_root(&pos, &[], 2, 2, &stop, &[], |_| {});
+
+        let mut drained = Vec::new();
+        oracle.drain_batch(1, &mut drained, 64);
+        assert!(
+            drained.iter().any(|p| p.hash == child2.hash),
+            "expected PV-corridor walk to skip cached child1 and prefetch uncached child2"
+        );
     }
 }
 

@@ -89,7 +89,7 @@ impl OracleConfig {
                         }
                         "val_mg_pct" => {
                             if let Ok(x) = v.parse::<i32>() {
-                                cfg.val_mg_pct = x.clamp(0, 60);
+                                cfg.val_mg_pct = x.clamp(0, 75);
                             }
                         }
                         "val_eg_pct" => {
@@ -99,7 +99,7 @@ impl OracleConfig {
                         }
                         "val_clamp_cp" => {
                             if let Ok(x) = v.parse::<i32>() {
-                                cfg.val_clamp_cp = x.clamp(0, 400);
+                                cfg.val_clamp_cp = x.clamp(0, 550);
                             }
                         }
                         "policy_lmr_scale" => {
@@ -446,6 +446,26 @@ impl InteriorOracle {
         self.effective_min_depth.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub fn min_depth_floor(&self) -> u8 {
+        self.min_depth_floor.load(Ordering::Relaxed)
+    }
+
+    /// Returns true if any `Q_HIGH` ring owned by `gpu_id` has pending work.
+    #[inline]
+    pub fn has_high_prio(&self, num_threads: usize, gpu_id: usize, num_gpus: usize) -> bool {
+        let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
+        let ng = num_gpus.max(1);
+        let mut tid = gpu_id;
+        while tid < nt {
+            if self.rings[tid].tiers[Self::PRIO_HIGH as usize].len() > 0 {
+                return true;
+            }
+            tid += ng;
+        }
+        false
+    }
+
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -586,7 +606,7 @@ impl InteriorOracle {
         self.inflight[word].fetch_and(!bit, Ordering::Relaxed);
     }
 
-    /// Updates closed-loop `effective_min_depth` from per-GPU queue occupancy EMA.
+    /// Updates closed-loop `effective_min_depth` from per-GPU `Q_HIGH + Q_MID` queue occupancy EMA.
     pub fn update_backpressure(&self, num_threads: usize, gpu_id: usize, num_gpus: usize) -> u8 {
         let nt = num_threads.clamp(1, MAX_ORACLE_THREADS);
         let ng = num_gpus.max(1);
@@ -598,12 +618,12 @@ impl InteriorOracle {
         let mut tid = gpu_id;
         while tid < nt {
             owned += 1;
-            for ring in &self.rings[tid].tiers {
+            for ring in &self.rings[tid].tiers[..2] {
                 queued += ring.len();
             }
             tid += ng;
         }
-        let cap = (owned * NUM_PRIO_TIERS * RING_CAP).max(1);
+        let cap = (owned * 2 * RING_CAP).max(1);
         let occ_pm = ((queued * 1000) / cap).min(1000) as u32;
         let prev_ema = self.occupancy_ema_pm.load(Ordering::Relaxed);
         let next_ema = (prev_ema * 3 + occ_pm) / 4;
@@ -1089,5 +1109,59 @@ mod tests {
         oracle.bump_generation();
         oracle.store_with_depth(h_shallow, 333, 0.25, 1.5, 1, 4, &[]);
         assert_eq!(oracle.probe(h_shallow).map(|h| h.v_cp), Some(333));
+    }
+
+    #[test]
+    fn oracle_backpressure_ignores_qlow_and_has_high_prio() {
+        let oracle = InteriorOracle::new(1).with_threads(4, 2);
+        let init_d = oracle.effective_min_depth();
+        assert_eq!(oracle.min_depth_floor(), 3);
+        assert!(!oracle.has_high_prio(4, 0, 2));
+        assert!(!oracle.has_high_prio(4, 1, 2));
+
+        // Fill Q_LOW completely on GPU 0's threads (tid 0 and tid 2).
+        for tid in [0usize, 2usize] {
+            for i in 0..RING_CAP {
+                let mut p = Position::startpos();
+                p.hash = (1u64 << 12) | ((tid as u64) << 8) | (i as u64);
+                assert!(oracle.try_enqueue_prio(tid, InteriorOracle::PRIO_LOW, 5, &p));
+            }
+        }
+        // Q_LOW noise must not trigger backpressure or report high-prio work.
+        for _ in 0..16 {
+            oracle.update_backpressure(4, 0, 2);
+        }
+        assert!(
+            oracle.effective_min_depth() <= init_d,
+            "Q_LOW saturation must not raise effective_min_depth: got {} > {init_d}",
+            oracle.effective_min_depth()
+        );
+        assert!(!oracle.has_high_prio(4, 0, 2));
+
+        // Enqueue a single Q_HIGH item on tid=1 (owned by GPU 1) and verify sharded has_high_prio.
+        let mut p_hi = Position::startpos();
+        p_hi.hash = (3u64 << 12) | 1;
+        assert!(oracle.try_enqueue_prio(1, InteriorOracle::PRIO_HIGH, 9, &p_hi));
+        assert!(!oracle.has_high_prio(4, 0, 2));
+        assert!(oracle.has_high_prio(4, 1, 2));
+
+        // Saturate Q_HIGH + Q_MID on GPU 0's threads; backpressure must raise effective_min_depth.
+        for tid in [0usize, 2usize] {
+            for prio in [InteriorOracle::PRIO_HIGH, InteriorOracle::PRIO_MID] {
+                for i in 0..RING_CAP {
+                    let mut p = Position::startpos();
+                    p.hash = (2u64 << 12) | ((tid as u64) << 8) | ((prio as u64) << 6) | (i as u64);
+                    assert!(oracle.try_enqueue_prio(tid, prio, 8, &p));
+                }
+            }
+        }
+        assert!(oracle.has_high_prio(4, 0, 2));
+        for _ in 0..16 {
+            oracle.update_backpressure(4, 0, 2);
+        }
+        assert!(
+            oracle.effective_min_depth() > init_d,
+            "Q_HIGH+Q_MID saturation must raise effective_min_depth above {init_d}"
+        );
     }
 }
