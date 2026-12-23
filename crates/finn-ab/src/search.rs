@@ -1999,6 +1999,28 @@ impl TacticalSearcher {
                 .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
         }
 
+        // Prior-move eval-delta quiet history update.
+        if !in_check
+            && excluded == Move::NONE
+            && ply >= 1
+            && self.static_evals[ply - 1] != EVAL_NONE
+            && static_eval_here != EVAL_NONE
+            && self.move_piece12[ply] < 12
+        {
+            let (p_from, p_ft, p_tt) = self.move_quiet_meta[ply];
+            if p_from < 64 {
+                let eval_gain = -(static_eval_here + self.static_evals[ply - 1]);
+                let bonus = (eval_gain * 6).clamp(-1_200, 1_200);
+                let prev_side = (self.move_piece12[ply] / 6) as usize;
+                let prev_to = self.move_to[ply] as usize;
+                update_hist_i16(
+                    &mut self.threat_hist[prev_side][p_from as usize][prev_to][p_ft as usize]
+                        [p_tt as usize],
+                    bonus,
+                );
+            }
+        }
+
         // Alexandria bae80795 Hindsight Extension & SF19/Reckless Hindsight Reduction.
         if !is_pv
             && !in_check
