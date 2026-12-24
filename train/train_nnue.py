@@ -3141,7 +3141,11 @@ def _alloc_nnue_stage_slot(
     )
     use_pin = bool(pin_memory and device.type == "cpu")
     if need_alloc:
+        s_cur = None
+        b_cur = None
         slot.clear()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         try:
             slot["s"] = torch.empty((cap_rows, max_cols), dtype=torch.int16, device=device, pin_memory=use_pin)
             slot["n"] = torch.empty((cap_rows, max_cols), dtype=torch.int16, device=device, pin_memory=use_pin)
@@ -3738,13 +3742,13 @@ def train_nnue_npy_dir(
         held_rows = sum(int(h.shape[0]) for h in val_holdout_by_shard.values())
         n_train = max(0, rank_total_n - held_rows)
         batch_sz = min(config.batch_size, max(1, n_train))
-        # Super-chunk budget: fill ~70% of VRAM budget per persistent GPU staging slot.
+        # Super-chunk budget: cap at 45% of VRAM budget so wide L1=1024/1536 + AdamW + factorizer never OOM.
         if max_resident_bytes is not None:
             chunk_byte_budget = max(bytes_per_sample * batch_sz, int(max_resident_bytes))
         else:
             chunk_byte_budget = max(
                 bytes_per_sample * max(batch_sz, 524_288),
-                int(vram_budget * 0.70) if device.type == "cuda" else 2_000_000_000,
+                int(vram_budget * 0.45) if device.type == "cuda" else 2_000_000_000,
             )
         max_chunk_rows = max(batch_sz, chunk_byte_budget // bytes_per_sample)
         steps_per_epoch = max(1, (n_train + batch_sz - 1) // batch_sz)
