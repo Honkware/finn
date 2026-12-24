@@ -8,6 +8,10 @@ import math
 import os
 import queue
 import random
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 import threading
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -2215,6 +2219,11 @@ def train_stage1(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if resource is not None and hasattr(resource, "RLIMIT_NOFILE"):
+        soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_fd = min(65536, hard_fd) if hard_fd > 0 else 65536
+        if soft_fd < target_fd:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_fd, hard_fd))
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
     parser.add_argument(
         "--config",
