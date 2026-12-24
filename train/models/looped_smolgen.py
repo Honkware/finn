@@ -97,6 +97,11 @@ class LoopedSmolgenConfig:
         )
 
     @classmethod
+    def looped_mid60(cls) -> LoopedSmolgenConfig:
+        """Alias for mid60 (~58.7M unique parameters, d=640, h=20, ff=1920)."""
+        return cls.mid60()
+
+    @classmethod
     def looped_deep(cls) -> LoopedSmolgenConfig:
         """~31M unique parameters: high-recurrence L2-resident preset (18 layers Tier-1, 26 Tier-2)."""
         return cls(

@@ -482,3 +482,89 @@ def test_rescore_stm_idx_decoder_and_gated_blend_parity() -> None:
     assert gate.tolist() == [True, False, False, False]
     assert int(mixed[0].item()) != 50
     assert mixed[1:].tolist() == [50, 50, 2400]
+
+
+def test_looped_mid60_export_rust_roundtrip_and_mlh_scale(tmp_path: Path) -> None:
+    from train.models.looped_smolgen import load_finn_weights
+    from train.train_transformer import _config_from_name
+
+    cfg = _config_from_name("looped_mid60")
+    assert cfg == LoopedSmolgenConfig.mid60() == LoopedSmolgenConfig.looped_mid60()
+    assert (cfg.d_model, cfg.n_heads, cfg.d_ff) == (640, 20, 1920)
+    assert (cfg.n_prelude, cfg.n_loop_layers, cfg.k_tier1, cfg.k_tier2, cfg.n_coda) == (1, 6, 2, 4, 1)
+
+    torch.manual_seed(31)
+    model = LoopedSmolgenNet(cfg, mlh_norm_scale=64.0).eval()
+    unique_params = sum(p.numel() for p in set(model.parameters()))
+    assert 58_000_000 <= unique_params <= 59_500_000
+
+    with torch.no_grad():
+        model.value_head.bias[4].fill_(0.45)
+
+    out_finn = tmp_path / "mid60_int8.finn"
+    summary = export_finn_weights(model, out_finn, quant_mode="int8", mlh_norm_scale=64.0)
+    assert out_finn.is_file()
+    assert summary["bytes"] == out_finn.stat().st_size
+
+    proc = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "-p",
+            "finn-gpu",
+            "--example",
+            "verify_weights",
+            "--",
+            str(out_finn),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"verify_weights failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "d_model=640" in proc.stdout
+    assert "n_heads=20" in proc.stdout
+    assert "d_ff=1920" in proc.stdout
+    assert "k_tier1=2" in proc.stdout
+    assert "k_tier2=4" in proc.stdout
+    assert "quant=Int8" in proc.stdout
+
+    reloaded = LoopedSmolgenNet(cfg, mlh_norm_scale=64.0).eval()
+    info = load_finn_weights(reloaded, out_finn, mlh_norm_scale=64.0)
+    assert info["dequantized_tensors"] > 0
+    assert math.isclose(float(reloaded.value_head.bias[4].item()), 0.45, abs_tol=2e-3)
+
+
+def test_torchao_fp8_filter_skips_board_level_smolgen_and_unwrap_preserves_qat() -> None:
+    from train.models.looped_smolgen import QatLinear
+    from train.train_transformer import _should_use_torchao_fp8, _unwrap_fp8_linear_inplace
+
+    with torch.device("meta"):
+        mid60 = LoopedSmolgenNet(LoopedSmolgenConfig.mid60())
+
+    selected = [
+        fqn for fqn, mod in mid60.named_modules() if _should_use_torchao_fp8(mod, fqn)
+    ]
+    assert len(selected) == 8 * 4  # 8 blocks x (qkv, out_proj, w_gate_up, w_down)
+    assert all("smolgen" not in fqn for fqn in selected)
+    assert all("input_proj" not in fqn and "value_head" not in fqn and "policy_head" not in fqn for fqn in selected)
+
+    class _FakeFp8Linear(torch.nn.Linear):
+        pass
+
+    class _Container(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.keep_qat = QatLinear(16, 16, bias=False)
+            self.wrap_fp8 = _FakeFp8Linear(16, 16, bias=False)
+
+    box = _Container()
+    w_before = box.wrap_fp8.weight
+    replaced = _unwrap_fp8_linear_inplace(box)
+    assert replaced == 1
+    assert isinstance(box.keep_qat, QatLinear)
+    assert type(box.wrap_fp8) is torch.nn.Linear
+    assert box.wrap_fp8.weight is w_before
+

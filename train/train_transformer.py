@@ -24,6 +24,7 @@ from train.models.looped_smolgen import (
     LoopedSmolgenNet,
     ModelOutput,
     POLICY_SIZE,
+    QatLinear,
     export_finn_weights,
     load_finn_weights,
 )
@@ -965,11 +966,31 @@ def _load_window_state(
     return ds, perm
 
 
+_TORCHAO_FP8_SKIP = ("input_proj", "value_head", "policy_head", "smolgen_")
+
+
+def _should_use_torchao_fp8(mod: torch.nn.Module, fqn: str) -> bool:
+    """Select token-level trunk Linear layers safe for torchao dynamic FP8 (_scaled_mm M % 16 == 0)."""
+    if not isinstance(mod, torch.nn.Linear):
+        return False
+    if any(tok in fqn for tok in _TORCHAO_FP8_SKIP):
+        return False
+    return (
+        min(mod.in_features, mod.out_features) >= 128
+        and mod.in_features % 16 == 0
+        and mod.out_features % 16 == 0
+    )
+
+
 def _unwrap_fp8_linear_inplace(root: torch.nn.Module) -> int:
     """Replace wrapped FP8 Linear layers back with plain nn.Linear keeping identical Parameter objects."""
     replaced = 0
     for name, child in list(root.named_children()):
-        if isinstance(child, torch.nn.Linear) and type(child) is not torch.nn.Linear:
+        if (
+            isinstance(child, torch.nn.Linear)
+            and type(child) is not torch.nn.Linear
+            and not isinstance(child, QatLinear)
+        ):
             has_bias = child.bias is not None
             plain = torch.nn.Linear(
                 child.in_features,
@@ -1310,7 +1331,7 @@ def wsd_lr_multiplier(
 def _config_from_name(name: str) -> LoopedSmolgenConfig:
     if name == "frontier":
         return LoopedSmolgenConfig.frontier()
-    if name == "mid60":
+    if name in ("mid60", "looped_mid60"):
         return LoopedSmolgenConfig.mid60()
     if name == "looped_deep":
         return LoopedSmolgenConfig.looped_deep()
@@ -1518,21 +1539,10 @@ def train_stage1(
                     fp8_cfg = Float8LinearConfig.from_recipe_name("tensorwise")
                 except (AttributeError, TypeError, ValueError):
                     fp8_cfg = Float8LinearConfig()
-                fp8_skip = ("input_proj", "value_head", "policy_head", "smolgen_compress")
-
-                def _fp8_filter(mod: torch.nn.Module, fqn: str) -> bool:
-                    if not isinstance(mod, torch.nn.Linear):
-                        return False
-                    if any(tok in fqn for tok in fp8_skip):
-                        return False
-                    return (
-                        min(mod.in_features, mod.out_features) >= 128
-                        and mod.in_features % 16 == 0
-                        and mod.out_features % 16 == 0
-                    )
-
                 ref_keys = set(model.state_dict().keys())
-                convert_to_float8_training(model, config=fp8_cfg, module_filter_fn=_fp8_filter)
+                convert_to_float8_training(
+                    model, config=fp8_cfg, module_filter_fn=_should_use_torchao_fp8
+                )
                 plain_ref_keys = ref_keys
                 fp8_active = True
                 fp8_mode = "torchao"
@@ -2208,7 +2218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
     parser.add_argument(
         "--config",
-        choices=("micro", "medium", "looped_deep", "mid60", "frontier"),
+        choices=("micro", "medium", "looped_deep", "mid60", "looped_mid60", "frontier"),
         default="micro",
     )
     parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
@@ -2405,7 +2415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--teacher-config",
-        choices=("micro", "medium", "looped_deep", "mid60", "frontier"),
+        choices=("micro", "medium", "looped_deep", "mid60", "looped_mid60", "frontier"),
         default="frontier",
         help="Architecture config for --teacher-ckpt",
     )

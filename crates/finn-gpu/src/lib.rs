@@ -725,6 +725,176 @@ mod tests {
     }
 
     #[test]
+    fn looped_mid60_python_export_layout_packs_all_layers_and_mlh_row() {
+        let spec = FinnModelSpec {
+            d_model: 640,
+            n_heads: 20,
+            d_ff: 1920,
+            n_prelude: 1,
+            n_loop_layers: 6,
+            k_tier1: 2,
+            k_tier2: 4,
+            n_coda: 1,
+            smolgen_hidden: 256,
+            smolgen_gen_sz: 256,
+            quant_mode: QuantMode::Int8,
+            flags: 0,
+        };
+        let d = spec.d_model as usize;
+        let h = spec.n_heads as usize;
+        let ff = spec.d_ff as usize;
+        let sh = spec.smolgen_hidden as usize;
+        let sg = spec.smolgen_gen_sz as usize;
+        let k2 = spec.k_tier2 as usize;
+
+        // Python exports input_proj.weight as [d_model, 112] INT8; packer transposes to [112, d_model].
+        let mut input_proj_i8 = vec![0u8; d * INPUT_PLANES];
+        input_proj_i8[3 * INPUT_PLANES + 7] = 10i8 as u8;
+        let mut input_proj_sc = vec![0.0f32; d];
+        input_proj_sc[3] = 0.25;
+        let input_proj_sc_b: Vec<u8> = input_proj_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut pos_f16 = vec![0u16; BOARD_SQUARES * d];
+        pos_f16[2 * d + 5] = f32_to_f16(-0.75);
+        let pos_b: Vec<u8> = pos_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut step_f16 = vec![0u16; k2 * d];
+        step_f16[3 * d + 11] = f32_to_f16(0.5);
+        let step_b: Vec<u8> = step_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut wgen_i8 = vec![0u8; sg * BOARD_SQUARES * BOARD_SQUARES];
+        wgen_i8[9] = (-6i8) as u8;
+        let mut wgen_sc = vec![0.0f32; sg];
+        wgen_sc[0] = 0.5;
+        let wgen_sc_b: Vec<u8> = wgen_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let final_ln_b: Vec<u8> = (0..d)
+            .flat_map(|i| f32_to_f16(if i == 0 { 1.25 } else { 1.0 }).to_le_bytes())
+            .collect();
+
+        // Row 4 carries MLH weights scaled by mlh_norm_scale (64.0) on export.
+        let mut vh_i8 = vec![0u8; 5 * d];
+        vh_i8[4 * d + 13] = 20i8 as u8;
+        let mut vh_sc = vec![0.0f32; 5];
+        vh_sc[4] = 0.25;
+        let vh_sc_b: Vec<u8> = vh_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut vb_f16 = [0u16; 5];
+        vb_f16[4] = f32_to_f16(32.0);
+        let vb_b: Vec<u8> = vb_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut pfrom_i8 = vec![0u8; 64 * d];
+        pfrom_i8[d + 4] = 8i8 as u8;
+        let mut pfrom_sc = vec![0.0f32; 64];
+        pfrom_sc[1] = 0.125;
+        let pfrom_sc_b: Vec<u8> = pfrom_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut pto_i8 = vec![0u8; 64 * d];
+        pto_i8[2 * d + 9] = (-4i8) as u8;
+        let mut pto_sc = vec![0.0f32; 64];
+        pto_sc[2] = 0.25;
+        let pto_sc_b: Vec<u8> = pto_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut ppromo_i8 = vec![0u8; 3 * 64];
+        ppromo_i8[64 + 3] = 12i8 as u8;
+        let mut ppromo_sc = vec![0.0f32; 3];
+        ppromo_sc[1] = 0.125;
+        let ppromo_sc_b: Vec<u8> = ppromo_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        // Representative last loop layer (loop.5) using exact Python state_dict export names.
+        let mut l5_comp_i8 = vec![0u8; 32 * d];
+        l5_comp_i8[6 * d + 19] = 16i8 as u8;
+        let mut l5_comp_sc = vec![0.0f32; 32];
+        l5_comp_sc[6] = 0.125;
+        let l5_comp_sc_b: Vec<u8> = l5_comp_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut l5_fc2_i8 = vec![0u8; h * sg * sh];
+        l5_fc2_i8[(19 * sg + 7) * sh + 3] = 8i8 as u8;
+        let mut l5_fc2_sc = vec![0.0f32; h * sg];
+        l5_fc2_sc[19 * sg + 7] = 0.25;
+        let l5_fc2_sc_b: Vec<u8> = l5_fc2_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut l5_up_i8 = vec![0u8; ff * d];
+        l5_up_i8[(ff - 1) * d + 2] = (-10i8) as u8;
+        let mut l5_up_sc = vec![0.0f32; ff];
+        l5_up_sc[ff - 1] = 0.25;
+        let l5_up_sc_b: Vec<u8> = l5_up_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut coda_dn_i8 = vec![0u8; d * ff];
+        coda_dn_i8[(d - 1) * ff + (ff - 1)] = 6i8 as u8;
+        let mut coda_dn_sc = vec![0.0f32; d];
+        coda_dn_sc[d - 1] = 0.5;
+        let coda_dn_sc_b: Vec<u8> = coda_dn_sc.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let inputs = [
+            TensorInput { name: "input_proj.weight", dtype: TensorDtype::I8, shape: &[d as u32, INPUT_PLANES as u32], data: &input_proj_i8 },
+            TensorInput { name: "input_proj.weight.scale", dtype: TensorDtype::F32, shape: &[d as u32], data: &input_proj_sc_b },
+            TensorInput { name: "pos_embed", dtype: TensorDtype::F16, shape: &[1, BOARD_SQUARES as u32, d as u32], data: &pos_b },
+            TensorInput { name: "loop_step_embed", dtype: TensorDtype::F16, shape: &[k2 as u32, 1, d as u32], data: &step_b },
+            TensorInput { name: "smolgen.weight_gen", dtype: TensorDtype::I8, shape: &[sg as u32, (BOARD_SQUARES * BOARD_SQUARES) as u32], data: &wgen_i8 },
+            TensorInput { name: "smolgen.weight_gen.scale", dtype: TensorDtype::F32, shape: &[sg as u32], data: &wgen_sc_b },
+            TensorInput { name: "final_norm.weight", dtype: TensorDtype::F16, shape: &[d as u32], data: &final_ln_b },
+            TensorInput { name: "value_head.weight", dtype: TensorDtype::I8, shape: &[5, d as u32], data: &vh_i8 },
+            TensorInput { name: "value_head.weight.scale", dtype: TensorDtype::F32, shape: &[5], data: &vh_sc_b },
+            TensorInput { name: "value_head.bias", dtype: TensorDtype::F16, shape: &[5], data: &vb_b },
+            TensorInput { name: "policy_head.from_proj.weight", dtype: TensorDtype::I8, shape: &[64, d as u32], data: &pfrom_i8 },
+            TensorInput { name: "policy_head.from_proj.weight.scale", dtype: TensorDtype::F32, shape: &[64], data: &pfrom_sc_b },
+            TensorInput { name: "policy_head.to_proj.weight", dtype: TensorDtype::I8, shape: &[64, d as u32], data: &pto_i8 },
+            TensorInput { name: "policy_head.to_proj.weight.scale", dtype: TensorDtype::F32, shape: &[64], data: &pto_sc_b },
+            TensorInput { name: "policy_head.underpromo_proj.weight", dtype: TensorDtype::I8, shape: &[3, 64], data: &ppromo_i8 },
+            TensorInput { name: "policy_head.underpromo_proj.weight.scale", dtype: TensorDtype::F32, shape: &[3], data: &ppromo_sc_b },
+            TensorInput { name: "loop.5.attn.smolgen_compress.weight", dtype: TensorDtype::I8, shape: &[32, d as u32], data: &l5_comp_i8 },
+            TensorInput { name: "loop.5.attn.smolgen_compress.weight.scale", dtype: TensorDtype::F32, shape: &[32], data: &l5_comp_sc_b },
+            TensorInput { name: "loop.5.attn.smolgen_fc2.weight", dtype: TensorDtype::I8, shape: &[(h * sg) as u32, sh as u32], data: &l5_fc2_i8 },
+            TensorInput { name: "loop.5.attn.smolgen_fc2.weight.scale", dtype: TensorDtype::F32, shape: &[(h * sg) as u32], data: &l5_fc2_sc_b },
+            TensorInput { name: "loop.5.w_up.weight", dtype: TensorDtype::I8, shape: &[ff as u32, d as u32], data: &l5_up_i8 },
+            TensorInput { name: "loop.5.w_up.weight.scale", dtype: TensorDtype::F32, shape: &[ff as u32], data: &l5_up_sc_b },
+            TensorInput { name: "coda.0.w_down.weight", dtype: TensorDtype::I8, shape: &[d as u32, ff as u32], data: &coda_dn_i8 },
+            TensorInput { name: "coda.0.w_down.weight.scale", dtype: TensorDtype::F32, shape: &[d as u32], data: &coda_dn_sc_b },
+        ];
+
+        let encoded = encode_finn_weights(&spec, &inputs).expect("encode mid60");
+        let parsed = parse_finn_weights(encoded).expect("parse mid60");
+        let slab = pack_weights_f16_slab(&parsed);
+        assert_eq!(slab.len(), compute_weight_slab_elems(&spec));
+
+        // Verify transposed input_proj [112, 640], pos/step embeds, weight_gen, final_norm, MLH row 4, and policy heads.
+        assert_eq!(slab[7 * d + 3], f32_to_f16(2.5));
+        let pos_off = INPUT_PLANES * d;
+        assert_eq!(slab[pos_off + 2 * d + 5], f32_to_f16(-0.75));
+        let step_off = pos_off + BOARD_SQUARES * d;
+        assert_eq!(slab[step_off + 3 * d + 11], f32_to_f16(0.5));
+        let wgen_off = step_off + k2 * d;
+        assert_eq!(slab[wgen_off + 9], f32_to_f16(-3.0));
+        let fln_off = wgen_off + sg * BOARD_SQUARES * BOARD_SQUARES;
+        assert_eq!(slab[fln_off], f32_to_f16(1.25));
+        let vh_off = fln_off + d;
+        assert_eq!(slab[vh_off + 4 * d + 13], f32_to_f16(5.0));
+        let vb_off = vh_off + 5 * d;
+        assert_eq!(slab[vb_off + 4], f32_to_f16(32.0));
+        let pfrom_off = vb_off + 5;
+        assert_eq!(slab[pfrom_off + d + 4], f32_to_f16(1.0));
+        let pto_off = pfrom_off + 64 * d;
+        assert_eq!(slab[pto_off + 2 * d + 9], f32_to_f16(-1.0));
+        let ppromo_off = pto_off + 64 * d;
+        assert_eq!(slab[ppromo_off + 64 + 3], f32_to_f16(1.5));
+
+        // Verify loop.5 (layer index 6 after prelude.0) and coda.0 (layer index 7).
+        let shared_len = ppromo_off + 3 * 64;
+        let per_layer = d + (3 * d * d) + (d * d) + (d * 32) + (sh * BOARD_SQUARES * 32)
+            + (h * sg * sh) + d + (ff * d) + (ff * d) + (d * ff);
+        let loop5 = shared_len + 6 * per_layer;
+        let l5_comp_off = loop5 + d + 3 * d * d + d * d;
+        assert_eq!(slab[l5_comp_off + 19 * 32 + 6], f32_to_f16(2.0));
+        let l5_fc2_off = l5_comp_off + d * 32 + sh * BOARD_SQUARES * 32;
+        assert_eq!(slab[l5_fc2_off + (19 * sg + 7) * sh + 3], f32_to_f16(2.0));
+        let l5_up_off = l5_fc2_off + h * sg * sh + d + ff * d;
+        assert_eq!(slab[l5_up_off + (ff - 1) * d + 2], f32_to_f16(-2.5));
+        let coda0 = shared_len + 7 * per_layer;
+        assert_eq!(slab[coda0 + per_layer - 1], f32_to_f16(3.0));
+    }
+
+    #[test]
     fn mock_backend_material_ordering_and_tier2_refinement() {
         let backend = EvalBackend::mock(2);
         assert_eq!(backend.num_gpus(), 2);
