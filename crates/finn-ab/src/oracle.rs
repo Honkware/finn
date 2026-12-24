@@ -171,16 +171,16 @@ pub fn wdl_btd_to_cp(w: f32, _d: f32, l: f32) -> i16 {
     cp.clamp(-12_000.0, 12_000.0) as i16
 }
 
-/// Runtime toggle for BTD log-odds WDL decoding and Soft-Q Tier-2 entropy gating.
+/// Runtime toggle for BTD log-odds WDL decoding and Soft-Q Tier-2 entropy gating (default ON).
 #[inline]
 pub fn oracle_btd_cp_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var("FINN_ORACLE_BTD_CP") {
-        Ok(v) => matches!(
+        Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
+            "0" | "false" | "off" | "no"
         ),
-        Err(_) => false,
+        Err(_) => true,
     })
 }
 
