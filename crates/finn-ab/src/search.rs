@@ -259,7 +259,7 @@ impl SotaFlags {
             signed_lmr: load(&SIGNED_LMR, "FINN_SOTA_SIGNED_LMR", true),
             cont_hist: load(&CONT_HIST, "FINN_SOTA_CONT_HIST", true),
             probcut: load(&PROBCUT, "FINN_SOTA_PROBCUT", true),
-            softq_policy: load(&SOFTQ_POLICY, "FINN_ORACLE_SOFTQ_POLICY", false),
+            softq_policy: load(&SOFTQ_POLICY, "FINN_ORACLE_SOFTQ_POLICY", true),
         }
     }
 }
@@ -5572,8 +5572,14 @@ mod smp_tests {
         let weights = Arc::new(NnueWeights::bootstrap());
         let tt = Arc::new(TranspositionTable::new(1));
         let s = TacticalSearcher::new(weights, tt);
-        assert!(s.sota.cuckoo && s.sota.signed_lmr && s.sota.cont_hist && s.sota.probcut);
-        assert!(!s.sota.hist && !s.sota.pv_prune && !s.sota.softq_policy);
+        assert!(
+            s.sota.cuckoo
+                && s.sota.signed_lmr
+                && s.sota.cont_hist
+                && s.sota.probcut
+                && s.sota.softq_policy
+        );
+        assert!(!s.sota.hist && !s.sota.pv_prune);
         assert_eq!(s.cont_hist3.len(), CONT_HIST_LEN);
         // Verify total cont_hist footprint with cont_hist3 enabled stays <= 3 MB per thread.
         let five_tables_bytes = 5 * CONT_HIST_LEN * std::mem::size_of::<i16>();
