@@ -240,24 +240,26 @@ impl SotaFlags {
         static CONT_HIST: OnceLock<bool> = OnceLock::new();
         static PROBCUT: OnceLock<bool> = OnceLock::new();
         static SOFTQ_POLICY: OnceLock<bool> = OnceLock::new();
-        let load = |cell: &OnceLock<bool>, name: &str| {
-            *cell.get_or_init(|| {
-                std::env::var(name).is_ok_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "on" | "yes"
-                    )
-                })
+        let load = |cell: &OnceLock<bool>, name: &str, default_on: bool| {
+            *cell.get_or_init(|| match std::env::var(name) {
+                Ok(v) if default_on => {
+                    !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+                }
+                Ok(v) => matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                ),
+                Err(_) => default_on,
             })
         };
         Self {
-            cuckoo: load(&CUCKOO, "FINN_SOTA_CUCKOO"),
-            hist: load(&HIST, "FINN_SOTA_HIST"),
-            pv_prune: load(&PV_PRUNE, "FINN_SOTA_PV_PRUNE"),
-            signed_lmr: load(&SIGNED_LMR, "FINN_SOTA_SIGNED_LMR"),
-            cont_hist: load(&CONT_HIST, "FINN_SOTA_CONT_HIST"),
-            probcut: load(&PROBCUT, "FINN_SOTA_PROBCUT"),
-            softq_policy: load(&SOFTQ_POLICY, "FINN_ORACLE_SOFTQ_POLICY"),
+            cuckoo: load(&CUCKOO, "FINN_SOTA_CUCKOO", true),
+            hist: load(&HIST, "FINN_SOTA_HIST", false),
+            pv_prune: load(&PV_PRUNE, "FINN_SOTA_PV_PRUNE", false),
+            signed_lmr: load(&SIGNED_LMR, "FINN_SOTA_SIGNED_LMR", true),
+            cont_hist: load(&CONT_HIST, "FINN_SOTA_CONT_HIST", true),
+            probcut: load(&PROBCUT, "FINN_SOTA_PROBCUT", true),
+            softq_policy: load(&SOFTQ_POLICY, "FINN_ORACLE_SOFTQ_POLICY", false),
         }
     }
 }
@@ -5566,11 +5568,13 @@ mod smp_tests {
     }
 
     #[test]
-    fn sota_flags_default_off_and_cont_hist3_zero_alloc_when_disabled() {
+    fn sota_flags_verified_defaults_and_cont_hist_budget() {
         let weights = Arc::new(NnueWeights::bootstrap());
         let tt = Arc::new(TranspositionTable::new(1));
         let s = TacticalSearcher::new(weights, tt);
-        assert!(s.cont_hist3.is_empty(), "cont_hist3 must allocate 0 bytes when disabled");
+        assert!(s.sota.cuckoo && s.sota.signed_lmr && s.sota.cont_hist && s.sota.probcut);
+        assert!(!s.sota.hist && !s.sota.pv_prune && !s.sota.softq_policy);
+        assert_eq!(s.cont_hist3.len(), CONT_HIST_LEN);
         // Verify total cont_hist footprint with cont_hist3 enabled stays <= 3 MB per thread.
         let five_tables_bytes = 5 * CONT_HIST_LEN * std::mem::size_of::<i16>();
         assert!(
