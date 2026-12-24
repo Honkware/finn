@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use finn_ab::{
     InteriorOracle, MATE_THRESHOLD, NUM_FEATURES_V6, NnueWeights, TacticalSearcher,
-    TranspositionTable, extract_v5_features, extract_v6_features, load_nnue_file, wdl_q_to_cp,
+    TranspositionTable, extract_v5_features, extract_v6_features, load_nnue_file,
+    oracle_btd_cp_enabled, wdl_btd_to_cp, wdl_q_to_cp,
 };
 use finn_core::{
     Color, Move, MoveList, POLICY_SIZE, Piece, Position, SyzygyTablebase, TbOutcome,
@@ -1770,10 +1771,14 @@ fn start_oracle_feeder(
                         top_q15[n_top] = (pidx, q15);
                         n_top += 1;
                     }
-                    let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                    let v_cp = if oracle_btd_cp_enabled() {
+                        wdl_btd_to_cp(e.wdl[0], e.wdl[1], e.wdl[2])
+                    } else {
+                        wdl_q_to_cp((e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0))
+                    };
                     oracle_ref.store(
                         pos.hash,
-                        wdl_q_to_cp(q),
+                        v_cp,
                         e.uncertainty,
                         e.policy_entropy,
                         e.tier,

@@ -151,6 +151,39 @@ pub fn wdl_q_to_cp(q: f32) -> i16 {
     cp.clamp(-12_000.0, 12_000.0) as i16
 }
 
+/// Calibrated scale for Bradley-Terry-Davidson log-odds inversion (`cp = scale * ln(W / L)`).
+/// Pure BTD at `td_scale_cp = 175` gives `175 / 2 = 87.5`; `95.0` compensates for the
+/// 20% game-outcome label blend so decoded centipawns stay aligned with NNUE scale across
+/// any training `draw_peak` (`0.50`, `0.70`, etc.).
+const BTD_LOG_ODDS_CP: f32 = 95.0;
+const BTD_PROB_FLOOR: f32 = 1e-5;
+
+/// Draw-peak-invariant Bradley-Terry-Davidson WDL-to-centipawn decoder.
+/// Since `W / L = exp(2 * cp / S)`, the draw mass cancels identically.
+#[inline]
+pub fn wdl_btd_to_cp(w: f32, _d: f32, l: f32) -> i16 {
+    if !w.is_finite() || !l.is_finite() {
+        return 0;
+    }
+    let wc = w.clamp(BTD_PROB_FLOOR, 1.0);
+    let lc = l.clamp(BTD_PROB_FLOOR, 1.0);
+    let cp = (BTD_LOG_ODDS_CP * (wc / lc).ln()).round();
+    cp.clamp(-12_000.0, 12_000.0) as i16
+}
+
+/// Runtime toggle for BTD log-odds WDL decoding and Soft-Q Tier-2 entropy gating.
+#[inline]
+pub fn oracle_btd_cp_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("FINN_ORACLE_BTD_CP") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    })
+}
+
 /// Compact decoded interior oracle hit returned from a single-cache-line probe.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OracleHit {
@@ -1190,5 +1223,51 @@ mod tests {
             oracle.effective_min_depth() > init_d,
             "Q_HIGH+Q_MID saturation must raise effective_min_depth above {init_d}"
         );
+    }
+
+    #[test]
+    fn wdl_btd_to_cp_is_draw_peak_invariant_and_antisymmetric() {
+        // Reference BTD distribution matching finn_datagen::wdl_from_cp.
+        let oracle_btd = |cp: f64, scale_cp: f64, draw_peak: f64| -> [f32; 3] {
+            let x = cp / scale_cp;
+            let nu = 2.0 * draw_peak / (1.0 - draw_peak);
+            let ew = x.exp();
+            let el = (-x).exp();
+            let s = ew + nu + el;
+            [(ew / s) as f32, (nu / s) as f32, (el / s) as f32]
+        };
+
+        for cp in [-600, -300, -150, -50, 0, 50, 150, 300, 600] {
+            let wdl_50 = oracle_btd(cp as f64, 175.0, 0.50);
+            let wdl_70 = oracle_btd(cp as f64, 175.0, 0.70);
+            let wdl_85 = oracle_btd(cp as f64, 175.0, 0.85);
+            let dec_50 = wdl_btd_to_cp(wdl_50[0], wdl_50[1], wdl_50[2]);
+            let dec_70 = wdl_btd_to_cp(wdl_70[0], wdl_70[1], wdl_70[2]);
+            let dec_85 = wdl_btd_to_cp(wdl_85[0], wdl_85[1], wdl_85[2]);
+            // Draw-peak invariance: all three distributions decode to the exact same cp (+/-1 rounding).
+            assert!(
+                (dec_50 - dec_70).abs() <= 1 && (dec_70 - dec_85).abs() <= 1,
+                "cp={cp}: dec_50={dec_50}, dec_70={dec_70}, dec_85={dec_85}"
+            );
+            // Exact antisymmetry under W <-> L swap.
+            let swapped = wdl_btd_to_cp(wdl_70[2], wdl_70[1], wdl_70[0]);
+            assert_eq!(dec_70, -swapped, "cp={cp}");
+            // Expected analytical scaling: round(cp * (BTD_LOG_ODDS_CP / 87.5)).
+            let expected = ((cp as f32) * (BTD_LOG_ODDS_CP / 87.5)).round() as i16;
+            assert!(
+                (dec_70 - expected).abs() <= 2,
+                "cp={cp}: got {dec_70}, expected {expected}"
+            );
+        }
+
+        // Adversarial edge cases: NaN/inf/zero/saturated probabilities.
+        assert_eq!(wdl_btd_to_cp(f32::NAN, 0.5, 0.2), 0);
+        assert_eq!(wdl_btd_to_cp(0.2, 0.5, f32::INFINITY), 0);
+        assert_eq!(wdl_btd_to_cp(0.0, 1.0, 0.0), 0);
+        assert_eq!(
+            wdl_btd_to_cp(1.0, 0.0, 0.0),
+            -wdl_btd_to_cp(0.0, 0.0, 1.0)
+        );
+        assert!(wdl_btd_to_cp(1.0, 0.0, 0.0) >= 1000);
     }
 }

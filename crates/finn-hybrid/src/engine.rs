@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use finn_ab::{
     InteriorOracle, MATE_THRESHOLD, NnueWeights, ProbeBound, SharedHistory, TacticalProbe,
-    TacticalSearcher, TranspositionTable, wdl_q_to_cp,
+    TacticalSearcher, TranspositionTable, oracle_btd_cp_enabled, wdl_btd_to_cp, wdl_q_to_cp,
 };
 use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
@@ -1660,6 +1660,12 @@ impl HybridEngine {
             Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
             Err(_) => true,
         };
+        let oracle_btd_cp = oracle_btd_cp_enabled();
+        let (t2_ent_tau, t2_q_cap) = if oracle_btd_cp {
+            (2.95f32, 0.75f32)
+        } else {
+            (2.40f32, 0.85f32)
+        };
         let num_oracle_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let threads_per_gpu = threads.div_ceil(num_oracle_gpus);
         let thread_batch_floor = if threads_per_gpu >= 8 {
@@ -1781,8 +1787,8 @@ impl HybridEngine {
                                 let mut k = 0usize;
                                 for i in 0..b_len {
                                     let e = evals_buf[i];
-                                    if (e.uncertainty >= 0.30 || e.policy_entropy >= 2.40)
-                                        && (e.wdl[0] - e.wdl[2]).abs() < 0.85
+                                    if (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
+                                        && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
                                     {
                                         t2_indices[k] = i;
                                         t2_slots[k] = e.hidden_slot;
@@ -1853,10 +1859,14 @@ impl HybridEngine {
                                 };
                                 let top_priors =
                                     softmax_legal_policy(&pos, mv_slice, p_slice, temp, &mut priors_buf);
-                                let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                                let v_cp = if oracle_btd_cp {
+                                    wdl_btd_to_cp(e.wdl[0], e.wdl[1], e.wdl[2])
+                                } else {
+                                    wdl_q_to_cp((e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0))
+                                };
                                 oracle.store_with_depth(
                                     pos.hash,
-                                    wdl_q_to_cp(q),
+                                    v_cp,
                                     e.uncertainty,
                                     e.policy_entropy,
                                     e.tier,
@@ -1941,8 +1951,8 @@ impl HybridEngine {
                                 let is_root = pos.hash == root_pos_copy.hash;
                                 let e = evals_buf[i];
                                 if (is_root || *depth >= 7)
-                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= 2.40)
-                                    && (e.wdl[0] - e.wdl[2]).abs() < 0.85
+                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
+                                    && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
                                 {
                                     t2_indices[k] = i;
                                     t2_slots[k] = e.hidden_slot;
@@ -2011,10 +2021,14 @@ impl HybridEngine {
                                 policy_temp,
                                 &mut priors_buf,
                             );
-                            let q = (e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0);
+                            let v_cp = if oracle_btd_cp {
+                                wdl_btd_to_cp(e.wdl[0], e.wdl[1], e.wdl[2])
+                            } else {
+                                wdl_q_to_cp((e.wdl[0] - e.wdl[2]).clamp(-1.0, 1.0))
+                            };
                             oracle.store_with_depth(
                                 pos.hash,
-                                wdl_q_to_cp(q),
+                                v_cp,
                                 e.uncertainty,
                                 e.policy_entropy,
                                 e.tier,
