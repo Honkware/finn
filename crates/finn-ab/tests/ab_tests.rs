@@ -834,11 +834,10 @@ fn oracle_hit_preserves_high_prior_without_disabling_lmp() {
     assert_eq!(base_probe.best_move, fork_mv);
 
     let oracle = Arc::new(finn_ab::InteriorOracle::new(2));
-    let mut child = pos;
     let mut list = MoveList::new();
     pos.generate_legal_moves(&mut list);
     for &mv in list.as_slice() {
-        child = pos;
+        let mut child = pos;
         child.make_move(mv);
         let top = if mv == fork_mv {
             vec![(finn_core::move_to_policy_idx(quiet_hi, child.side), 18_000u16)]

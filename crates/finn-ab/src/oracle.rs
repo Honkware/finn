@@ -175,6 +175,33 @@ impl OracleHit {
         }
         0.004
     }
+
+    /// Returns the maximum stored top-k prior in `[0.0, 1.0]` (`0.0` when `count == 0`).
+    #[inline]
+    pub fn max_prior(&self) -> f32 {
+        let n = (self.count as usize).min(ORACLE_TOP_K);
+        if n == 0 {
+            return 0.0;
+        }
+        let mut max_q15 = 0u16;
+        for &(_, q15) in &self.top_priors[..n] {
+            if q15 > max_q15 {
+                max_q15 = q15;
+            }
+        }
+        (max_q15 as f32 / PRIOR_Q15_SCALE).clamp(0.0, 1.0)
+    }
+
+    /// Returns the move prior normalized against the top move in this position (`p / p_max` in `[0, 1]`).
+    /// Falls back to `0.004` when no policy entries are stored (`count == 0`).
+    #[inline]
+    pub fn relative_move_prior(&self, mv: Move, side: Color) -> f32 {
+        let p_max = self.max_prior();
+        if p_max <= 0.004 {
+            return 0.004;
+        }
+        (self.move_prior(mv, side) / p_max).clamp(0.0, 1.0)
+    }
 }
 
 /// Single 64-byte cache-line seqlock slot holding packed value, uncertainty, entropy,

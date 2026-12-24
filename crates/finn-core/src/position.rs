@@ -110,6 +110,16 @@ const fn build_zobrist() -> ZobristKeys {
 
 const ZOBRIST: ZobristKeys = build_zobrist();
 
+#[inline(always)]
+pub(crate) const fn zobrist_piece(color: usize, piece: usize, sq: usize) -> u64 {
+    ZOBRIST.piece[color][piece][sq]
+}
+
+#[inline(always)]
+pub(crate) const fn zobrist_side() -> u64 {
+    ZOBRIST.side
+}
+
 /// Precomputed per-node opponent-king check geometry for O(1) direct and discovered check tests.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckInfo {
@@ -566,8 +576,19 @@ impl Position {
         Some((color, Piece::ALL[piece_idx]))
     }
 
+    #[inline]
+    pub const fn halfmove_clock(&self) -> u8 {
+        self.halfmove
+    }
+
     pub fn is_fifty_move_draw(&self) -> bool {
         self.halfmove >= 100
+    }
+
+    /// Checks whether a single reversible piece move reaches an ancestor in `history`.
+    #[inline]
+    pub fn has_game_cycle(&self, ply: usize, history: &[u64]) -> bool {
+        crate::cuckoo::has_game_cycle(self, ply, history)
     }
 
     pub fn is_insufficient_material(&self) -> bool {
