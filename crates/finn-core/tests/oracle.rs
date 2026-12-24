@@ -272,12 +272,32 @@ fn make_unmake_zobrist_threats_and_tactical_oracle_5000_plies() {
         assert_eq!(Move::from_uci(&pos, &uci), Some(mv));
 
         let before = pos;
-        let expected_gc = pos.move_gives_check(mv);
+        let ci = pos.check_info();
+        for &m in list.as_slice() {
+            assert_eq!(
+                pos.move_gives_check_fast(m, &ci),
+                pos.move_gives_check(m),
+                "move_gives_check_fast mismatch on {} for {}",
+                pos.to_fen(),
+                m.to_uci()
+            );
+        }
+        let expected_gc = pos.move_gives_check_fast(mv, &ci);
+        let expected_key = pos.key_after(mv);
         let undo = pos.make_move(mv);
         assert_eq!(expected_gc, pos.in_check(), "move_gives_check mismatch after {uci}");
+        assert_eq!(expected_key, pos.hash, "key_after mismatch after {uci}");
         assert_eq!(pos.hash, pos.compute_zobrist_from_scratch(), "hash drift after {uci}");
         assert_eq!(pos.pawn_hash, pos.compute_pawn_hash_from_scratch(), "pawn_hash drift after {uci}");
-        assert_eq!(pos.threats, pos.compute_threats_from_scratch(), "threats drift after {uci}");
+        assert_eq!(pos.threats_valid, 0, "make_move must leave threats lazy");
+        let scratch_threats = pos.compute_threats_from_scratch();
+        assert_eq!(pos.threats_of(Color::White), scratch_threats[0]);
+        assert_eq!(pos.threats_of(Color::Black), scratch_threats[1]);
+        assert_eq!(pos.threats_for(Color::Black), scratch_threats[1]);
+        assert_eq!(pos.threats_valid, 2);
+        pos.ensure_all_threats();
+        assert_eq!(pos.threats_valid, 3);
+        assert_eq!(pos.threats, scratch_threats, "threats drift after {uci}");
 
         // Exercise unmake and confirm exact bit-for-bit restoration, then re-apply to continue walk.
         pos.unmake_move(mv, undo);

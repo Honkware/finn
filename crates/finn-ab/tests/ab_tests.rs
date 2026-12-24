@@ -89,6 +89,7 @@ fn flip_position_colors(pos: &Position) -> Position {
     flipped.castling = 0;
     flipped.ep_sq = finn_core::NO_EP;
     flipped.threats = flipped.compute_threats_from_scratch();
+    flipped.threats_valid = 3;
     flipped.hash = flipped.compute_zobrist_from_scratch();
     flipped.pawn_hash = flipped.compute_pawn_hash_from_scratch();
     flipped

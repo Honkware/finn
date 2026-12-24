@@ -1,5 +1,3 @@
-use std::sync::OnceLock;
-
 use crate::attacks::{
     between_bb, bishop_attacks, king_attacks, knight_attacks, line_bb, pawn_attacks, rook_attacks,
 };
@@ -14,6 +12,8 @@ pub const NO_EP: u8 = 64;
 const FILE_A: u64 = 0x0101_0101_0101_0101;
 const FILE_H: u64 = 0x8080_8080_8080_8080;
 const RANK_2: u64 = 0x0000_0000_0000_FF00;
+const RANK_3: u64 = 0x0000_0000_00FF_0000;
+const RANK_6: u64 = 0x0000_FF00_0000_0000;
 const RANK_7: u64 = 0x00FF_0000_0000_0000;
 const LIGHT_SQUARES: u64 = 0x55AA_55AA_55AA_55AA;
 
@@ -28,6 +28,34 @@ const CASTLE_MASK: [u8; 64] = {
     m
 };
 
+const fn build_slider_rays(dirs: [(i32, i32); 4]) -> [u64; 64] {
+    let mut out = [0u64; 64];
+    let mut sq = 0usize;
+    while sq < 64 {
+        let f0 = (sq & 7) as i32;
+        let r0 = (sq >> 3) as i32;
+        let mut atk = 0u64;
+        let mut d = 0usize;
+        while d < 4 {
+            let (df, dr) = dirs[d];
+            let mut f = f0 + df;
+            let mut r = r0 + dr;
+            while f >= 0 && f < 8 && r >= 0 && r < 8 {
+                atk |= 1u64 << ((r * 8 + f) as usize);
+                f += df;
+                r += dr;
+            }
+            d += 1;
+        }
+        out[sq] = atk;
+        sq += 1;
+    }
+    out
+}
+
+const ROOK_RAYS: [u64; 64] = build_slider_rays([(1, 0), (-1, 0), (0, 1), (0, -1)]);
+const BISHOP_RAYS: [u64; 64] = build_slider_rays([(1, 1), (1, -1), (-1, 1), (-1, -1)]);
+
 struct ZobristKeys {
     piece: [[[u64; 64]; 6]; 2],
     castling: [u64; 16],
@@ -35,42 +63,59 @@ struct ZobristKeys {
     side: u64,
 }
 
-static ZOBRIST: OnceLock<ZobristKeys> = OnceLock::new();
+const fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
-fn zobrist() -> &'static ZobristKeys {
-    ZOBRIST.get_or_init(|| {
-        let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = || {
-            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-        let mut piece = [[[0u64; 64]; 6]; 2];
-        for side_table in &mut piece {
-            for piece_table in side_table {
-                for entry in piece_table {
-                    *entry = next();
-                }
+const fn build_zobrist() -> ZobristKeys {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut piece = [[[0u64; 64]; 6]; 2];
+    let mut c = 0usize;
+    while c < 2 {
+        let mut p = 0usize;
+        while p < 6 {
+            let mut sq = 0usize;
+            while sq < 64 {
+                piece[c][p][sq] = splitmix64_next(&mut s);
+                sq += 1;
             }
+            p += 1;
         }
-        let mut castling = [0u64; 16];
-        for entry in &mut castling {
-            *entry = next();
-        }
-        let mut ep_file = [0u64; 8];
-        for entry in &mut ep_file {
-            *entry = next();
-        }
-        let side = next();
-        ZobristKeys {
-            piece,
-            castling,
-            ep_file,
-            side,
-        }
-    })
+        c += 1;
+    }
+    let mut castling = [0u64; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        castling[i] = splitmix64_next(&mut s);
+        i += 1;
+    }
+    let mut ep_file = [0u64; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        ep_file[i] = splitmix64_next(&mut s);
+        i += 1;
+    }
+    let side = splitmix64_next(&mut s);
+    ZobristKeys {
+        piece,
+        castling,
+        ep_file,
+        side,
+    }
+}
+
+const ZOBRIST: ZobristKeys = build_zobrist();
+
+/// Precomputed per-node opponent-king check geometry for O(1) direct and discovered check tests.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckInfo {
+    pub check_squares: [u64; 6],
+    pub dc_blockers: u64,
+    pub opp_king_sq: Square,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +124,7 @@ pub struct UndoInfo {
     pub castling: u8,
     pub ep_sq: u8,
     pub halfmove: u8,
+    pub threats_valid: u8,
     pub hash: u64,
     pub pawn_hash: u64,
     pub checkers: u64,
@@ -88,7 +134,7 @@ pub struct UndoInfo {
 
 pub const EMPTY_SQ: u8 = 12;
 
-/// Cache-line-aligned board state with maintained per-side attack maps (`threats`) and O(1) mailbox.
+/// Cache-line-aligned board state with lazily populated per-side attack maps (`threats`) and O(1) mailbox.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {
@@ -104,8 +150,11 @@ pub struct Position {
     pub ep_sq: u8,
     pub halfmove: u8,
     pub fullmove: u16,
+    pub threats_valid: u8,
     pub board: [u8; 64],
 }
+
+const _: () = assert!(std::mem::size_of::<Position>() == 192);
 
 impl Position {
     pub const STARTPOS_FEN: &'static str =
@@ -134,6 +183,7 @@ impl Position {
             ep_sq: NO_EP,
             halfmove: 0,
             fullmove: 1,
+            threats_valid: 0,
             board: [EMPTY_SQ; 64],
         };
 
@@ -219,6 +269,7 @@ impl Position {
         }
 
         pos.threats = pos.compute_threats_from_scratch();
+        pos.threats_valid = 3;
         pos.refresh_checkers_and_pins();
         pos.hash = pos.compute_zobrist_from_scratch();
         pos.pawn_hash = pos.compute_pawn_hash_from_scratch();
@@ -300,6 +351,75 @@ impl Position {
     #[inline]
     pub fn in_check(&self) -> bool {
         self.checkers != 0
+    }
+
+    /// Precomputes direct check squares and discovered-check blockers for the opponent king once per node.
+    #[inline]
+    pub fn check_info(&self) -> CheckInfo {
+        let us = self.side;
+        let them = us.flip();
+        let our_bb = self.color_bb[us.index()];
+        let enemy_bb = self.color_bb[them.index()];
+        let enemy_king_bb = enemy_bb & self.piece_bb[Piece::King.index()];
+        if enemy_king_bb == 0 {
+            return CheckInfo {
+                check_squares: [0; 6],
+                dc_blockers: 0,
+                opp_king_sq: Square(0),
+            };
+        }
+        let occ = our_bb | enemy_bb;
+        let ksq = Square(enemy_king_bb.trailing_zeros() as u8);
+        let bishop_chk = bishop_attacks(ksq, occ);
+        let rook_chk = rook_attacks(ksq, occ);
+        let check_squares = [
+            pawn_attacks(them, ksq),
+            knight_attacks(ksq),
+            bishop_chk,
+            rook_chk,
+            bishop_chk | rook_chk,
+            0,
+        ];
+
+        let our_q = our_bb & self.piece_bb[Piece::Queen.index()];
+        let our_rq = (our_bb & self.piece_bb[Piece::Rook.index()]) | our_q;
+        let our_bq = (our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q;
+        let mut dc_blockers = 0u64;
+        let mut snipers =
+            (ROOK_RAYS[ksq.index()] & our_rq) | (BISHOP_RAYS[ksq.index()] & our_bq);
+        while snipers != 0 {
+            let s_sq = Square(snipers.trailing_zeros() as u8);
+            let between = between_bb(ksq, s_sq) & occ;
+            if between != 0 && (between & (between - 1)) == 0 && (between & our_bb) != 0 {
+                dc_blockers |= between;
+            }
+            snipers &= snipers - 1;
+        }
+
+        CheckInfo {
+            check_squares,
+            dc_blockers,
+            opp_king_sq: ksq,
+        }
+    }
+
+    /// O(1) check test using node-precomputed `CheckInfo`; falls back to `move_gives_check` for special moves.
+    #[inline]
+    pub fn move_gives_check_fast(&self, mv: Move, ci: &CheckInfo) -> bool {
+        let kind = mv.kind();
+        if matches!(kind, MoveKind::Quiet | MoveKind::DoublePawn | MoveKind::Capture) {
+            let from = mv.from();
+            let to = mv.to();
+            let code = self.board[from.index()];
+            debug_assert!(code < EMPTY_SQ);
+            let mover_i = (code as usize) - self.side.index() * 6;
+            if (ci.check_squares[mover_i] & to.bit()) != 0 {
+                return true;
+            }
+            return (ci.dc_blockers & from.bit()) != 0
+                && (line_bb(ci.opp_king_sq, from) & to.bit()) == 0;
+        }
+        self.move_gives_check(mv)
     }
 
     /// Returns `true` iff playing legal move `mv` leaves the opponent in check,
@@ -474,94 +594,199 @@ impl Position {
 
     /// Polyglot en passant key: hashed only when a side-to-move pawn can capture onto `ep_sq`.
     #[inline]
-    fn ep_hash_key(&self, z: &ZobristKeys) -> u64 {
+    fn ep_hash_key(&self) -> u64 {
         if self.ep_sq < 64 {
             let our_pawns = self.color_bb[self.side.index()] & self.piece_bb[Piece::Pawn.index()];
             if (pawn_attacks(self.side.flip(), Square(self.ep_sq)) & our_pawns) != 0 {
-                return z.ep_file[(self.ep_sq & 7) as usize];
+                return ZOBRIST.ep_file[(self.ep_sq & 7) as usize];
             }
         }
         0
     }
 
+    /// Computes the exact post-move Zobrist key without mutating `self`, for early TT prefetching.
+    #[inline]
+    pub fn key_after(&self, mv: Move) -> u64 {
+        let us = self.side;
+        let us_i = us.index();
+        let them_i = 1 - us_i;
+        let from = mv.from().index();
+        let to = mv.to().index();
+        let kind = mv.kind();
+        let mover_i = (self.board[from] as usize) - us_i * 6;
+
+        let mut h = self.hash ^ ZOBRIST.side ^ ZOBRIST.piece[us_i][mover_i][from];
+
+        if self.ep_sq < 64 {
+            h ^= self.ep_hash_key();
+        }
+
+        match kind {
+            MoveKind::Quiet => {
+                h ^= ZOBRIST.piece[us_i][mover_i][to];
+            }
+            MoveKind::Capture => {
+                let cap_i = (self.board[to] as usize) - them_i * 6;
+                h ^= ZOBRIST.piece[them_i][cap_i][to] ^ ZOBRIST.piece[us_i][mover_i][to];
+            }
+            MoveKind::DoublePawn => {
+                h ^= ZOBRIST.piece[us_i][mover_i][to];
+                let ep_sq = (from + to) >> 1;
+                let enemy_pawns = self.color_bb[them_i] & self.piece_bb[Piece::Pawn.index()];
+                if (pawn_attacks(us, Square(ep_sq as u8)) & enemy_pawns) != 0 {
+                    h ^= ZOBRIST.ep_file[ep_sq & 7];
+                }
+            }
+            MoveKind::EnPassant => {
+                let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
+                h ^= ZOBRIST.piece[them_i][Piece::Pawn.index()][cap_sq]
+                    ^ ZOBRIST.piece[us_i][Piece::Pawn.index()][to];
+            }
+            MoveKind::CastleKing | MoveKind::CastleQueen => {
+                let (r_from, r_to) = match (us, kind) {
+                    (Color::White, MoveKind::CastleKing) => (7usize, 5usize),
+                    (Color::White, MoveKind::CastleQueen) => (0usize, 3usize),
+                    (Color::Black, MoveKind::CastleKing) => (63usize, 61usize),
+                    _ => (56usize, 59usize),
+                };
+                h ^= ZOBRIST.piece[us_i][mover_i][to]
+                    ^ ZOBRIST.piece[us_i][Piece::Rook.index()][r_from]
+                    ^ ZOBRIST.piece[us_i][Piece::Rook.index()][r_to];
+            }
+            _ => {
+                if (kind as u8 & 4) != 0 {
+                    let cap_i = (self.board[to] as usize) - them_i * 6;
+                    h ^= ZOBRIST.piece[them_i][cap_i][to];
+                }
+                let placed_i = mv.promotion_piece().map_or(mover_i, Piece::index);
+                h ^= ZOBRIST.piece[us_i][placed_i][to];
+            }
+        }
+
+        let new_castling = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
+        if new_castling != self.castling {
+            h ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[new_castling as usize];
+        }
+        h
+    }
+
     pub fn compute_zobrist_from_scratch(&self) -> u64 {
-        let z = zobrist();
         let mut h = 0u64;
         for c in 0..2 {
             for p in 0..6 {
                 let mut bb = self.color_bb[c] & self.piece_bb[p];
                 while bb != 0 {
                     let sq = bb.trailing_zeros() as usize;
-                    h ^= z.piece[c][p][sq];
+                    h ^= ZOBRIST.piece[c][p][sq];
                     bb &= bb - 1;
                 }
             }
         }
-        h ^= z.castling[self.castling as usize];
-        h ^= self.ep_hash_key(z);
+        h ^= ZOBRIST.castling[self.castling as usize];
+        h ^= self.ep_hash_key();
         if self.side == Color::Black {
-            h ^= z.side;
+            h ^= ZOBRIST.side;
         }
         h
     }
 
     pub fn compute_pawn_hash_from_scratch(&self) -> u64 {
-        let z = zobrist();
         let mut h = 0u64;
         for c in 0..2 {
             let mut bb = self.color_bb[c] & self.piece_bb[Piece::Pawn.index()];
             while bb != 0 {
                 let sq = bb.trailing_zeros() as usize;
-                h ^= z.piece[c][Piece::Pawn.index()][sq];
+                h ^= ZOBRIST.piece[c][Piece::Pawn.index()][sq];
                 bb &= bb - 1;
             }
         }
         h
     }
 
-    pub fn compute_threats_from_scratch(&self) -> [u64; 2] {
+    #[inline]
+    pub fn compute_side_threats(&self, color: Color) -> u64 {
+        let c = color.index();
         let occ = self.occupancy();
-        let mut threats = [0u64; 2];
+        let ours = self.color_bb[c];
+        let pawns = ours & self.piece_bb[Piece::Pawn.index()];
+        let mut atk = if c == 0 {
+            ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9)
+        } else {
+            ((pawns & !FILE_H) >> 7) | ((pawns & !FILE_A) >> 9)
+        };
 
-        for c in 0..2 {
-            let ours = self.color_bb[c];
-            let pawns = ours & self.piece_bb[Piece::Pawn.index()];
-            let mut atk = if c == 0 {
-                ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9)
-            } else {
-                ((pawns & !FILE_H) >> 7) | ((pawns & !FILE_A) >> 9)
-            };
-
-            let mut knights = ours & self.piece_bb[Piece::Knight.index()];
-            while knights != 0 {
-                let sq = Square(knights.trailing_zeros() as u8);
-                atk |= knight_attacks(sq);
-                knights &= knights - 1;
-            }
-
-            let king_bb = ours & self.piece_bb[Piece::King.index()];
-            if king_bb != 0 {
-                atk |= king_attacks(Square(king_bb.trailing_zeros() as u8));
-            }
-
-            let queens = ours & self.piece_bb[Piece::Queen.index()];
-            let mut diag = (ours & self.piece_bb[Piece::Bishop.index()]) | queens;
-            while diag != 0 {
-                let sq = Square(diag.trailing_zeros() as u8);
-                atk |= bishop_attacks(sq, occ);
-                diag &= diag - 1;
-            }
-
-            let mut ortho = (ours & self.piece_bb[Piece::Rook.index()]) | queens;
-            while ortho != 0 {
-                let sq = Square(ortho.trailing_zeros() as u8);
-                atk |= rook_attacks(sq, occ);
-                ortho &= ortho - 1;
-            }
-
-            threats[c] = atk;
+        let mut knights = ours & self.piece_bb[Piece::Knight.index()];
+        while knights != 0 {
+            let sq = Square(knights.trailing_zeros() as u8);
+            atk |= knight_attacks(sq);
+            knights &= knights - 1;
         }
-        threats
+
+        let king_bb = ours & self.piece_bb[Piece::King.index()];
+        if king_bb != 0 {
+            atk |= king_attacks(Square(king_bb.trailing_zeros() as u8));
+        }
+
+        let queens = ours & self.piece_bb[Piece::Queen.index()];
+        let mut diag = (ours & self.piece_bb[Piece::Bishop.index()]) | queens;
+        while diag != 0 {
+            let sq = Square(diag.trailing_zeros() as u8);
+            atk |= bishop_attacks(sq, occ);
+            diag &= diag - 1;
+        }
+
+        let mut ortho = (ours & self.piece_bb[Piece::Rook.index()]) | queens;
+        while ortho != 0 {
+            let sq = Square(ortho.trailing_zeros() as u8);
+            atk |= rook_attacks(sq, occ);
+            ortho &= ortho - 1;
+        }
+
+        atk
+    }
+
+    pub fn compute_threats_from_scratch(&self) -> [u64; 2] {
+        [
+            self.compute_side_threats(Color::White),
+            self.compute_side_threats(Color::Black),
+        ]
+    }
+
+    /// Returns `color`'s attack map, lazily computing and caching only that side if stale.
+    #[inline]
+    pub fn threats_for(&mut self, color: Color) -> u64 {
+        let ci = color.index();
+        let mask = 1u8 << ci;
+        if (self.threats_valid & mask) == 0 {
+            self.threats[ci] = self.compute_side_threats(color);
+            self.threats_valid |= mask;
+        }
+        self.threats[ci]
+    }
+
+    /// Populates both sides' attack maps before code paths that consume both (such as NNUE).
+    #[inline]
+    pub fn ensure_all_threats(&mut self) {
+        if self.threats_valid != 3 {
+            if (self.threats_valid & 1) == 0 {
+                self.threats[0] = self.compute_side_threats(Color::White);
+            }
+            if (self.threats_valid & 2) == 0 {
+                self.threats[1] = self.compute_side_threats(Color::Black);
+            }
+            self.threats_valid = 3;
+        }
+    }
+
+    /// Read-only accessor that hits the cached attack map when valid and falls back on demand.
+    #[inline]
+    pub fn threats_of(&self, color: Color) -> u64 {
+        let ci = color.index();
+        if (self.threats_valid & (1u8 << ci)) != 0 {
+            self.threats[ci]
+        } else {
+            self.compute_side_threats(color)
+        }
     }
 
     fn refresh_checkers_and_pins(&mut self) {
@@ -581,7 +806,7 @@ impl Position {
         let enemy_bq = (enemy_bb & self.piece_bb[Piece::Bishop.index()]) | enemy_q;
 
         let mut snipers =
-            (rook_attacks(ksq, 0) & enemy_rq) | (bishop_attacks(ksq, 0) & enemy_bq);
+            (ROOK_RAYS[ksq.index()] & enemy_rq) | (BISHOP_RAYS[ksq.index()] & enemy_bq);
         while snipers != 0 {
             let s_sq = Square(snipers.trailing_zeros() as u8);
             let between = between_bb(ksq, s_sq) & occ;
@@ -598,7 +823,6 @@ impl Position {
     }
 
     pub fn make_move(&mut self, mv: Move) -> UndoInfo {
-        let z = zobrist();
         let us = self.side;
         let them = us.flip();
         let us_i = us.index();
@@ -610,10 +834,19 @@ impl Position {
         let from_bit = from.bit();
         let to_bit = to.bit();
 
-        let (_, mover) = self.piece_on(from).expect("make_move missing source piece");
+        let from_code = self.board[from.index()];
+        debug_assert!(from_code < EMPTY_SQ);
+        let mover = Piece::ALL[(from_code as usize) - us_i * 6];
         let captured = match kind {
             MoveKind::EnPassant => Some(Piece::Pawn),
-            k if (k as u8 & 4) != 0 => self.piece_on(to).map(|(_, p)| p),
+            k if (k as u8 & 4) != 0 => {
+                let cap_code = self.board[to.index()];
+                if cap_code < EMPTY_SQ {
+                    Some(Piece::ALL[(cap_code as usize) - them_i * 6])
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
 
@@ -622,6 +855,7 @@ impl Position {
             castling: self.castling,
             ep_sq: self.ep_sq,
             halfmove: self.halfmove,
+            threats_valid: self.threats_valid,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             checkers: self.checkers,
@@ -630,7 +864,7 @@ impl Position {
         };
 
         if self.ep_sq < 64 {
-            self.hash ^= self.ep_hash_key(z);
+            self.hash ^= self.ep_hash_key();
             self.ep_sq = NO_EP;
         }
 
@@ -638,9 +872,9 @@ impl Position {
         self.color_bb[us_i] ^= from_bit;
         self.piece_bb[mover.index()] ^= from_bit;
         self.board[from.index()] = EMPTY_SQ;
-        self.hash ^= z.piece[us_i][mover.index()][from.index()];
+        self.hash ^= ZOBRIST.piece[us_i][mover.index()][from.index()];
         if mover == Piece::Pawn {
-            self.pawn_hash ^= z.piece[us_i][Piece::Pawn.index()][from.index()];
+            self.pawn_hash ^= ZOBRIST.piece[us_i][Piece::Pawn.index()][from.index()];
         }
 
         // Remove captured piece if any.
@@ -658,9 +892,9 @@ impl Position {
             self.color_bb[them_i] ^= cap_bit;
             self.piece_bb[cap_piece.index()] ^= cap_bit;
             self.board[cap_sq.index()] = EMPTY_SQ;
-            self.hash ^= z.piece[them_i][cap_piece.index()][cap_sq.index()];
+            self.hash ^= ZOBRIST.piece[them_i][cap_piece.index()][cap_sq.index()];
             if cap_piece == Piece::Pawn {
-                self.pawn_hash ^= z.piece[them_i][Piece::Pawn.index()][cap_sq.index()];
+                self.pawn_hash ^= ZOBRIST.piece[them_i][Piece::Pawn.index()][cap_sq.index()];
             }
         }
 
@@ -669,9 +903,9 @@ impl Position {
         self.color_bb[us_i] |= to_bit;
         self.piece_bb[placed.index()] |= to_bit;
         self.board[to.index()] = (us_i * 6 + placed.index()) as u8;
-        self.hash ^= z.piece[us_i][placed.index()][to.index()];
+        self.hash ^= ZOBRIST.piece[us_i][placed.index()][to.index()];
         if placed == Piece::Pawn {
-            self.pawn_hash ^= z.piece[us_i][Piece::Pawn.index()][to.index()];
+            self.pawn_hash ^= ZOBRIST.piece[us_i][Piece::Pawn.index()][to.index()];
         }
 
         // Special move side effects: double pawn EP square or castling rook shift.
@@ -691,15 +925,16 @@ impl Position {
                 self.piece_bb[Piece::Rook.index()] ^= r_mask;
                 self.board[r_from] = EMPTY_SQ;
                 self.board[r_to] = (us_i * 6 + Piece::Rook.index()) as u8;
-                self.hash ^= z.piece[us_i][Piece::Rook.index()][r_from];
-                self.hash ^= z.piece[us_i][Piece::Rook.index()][r_to];
+                self.hash ^= ZOBRIST.piece[us_i][Piece::Rook.index()][r_from];
+                self.hash ^= ZOBRIST.piece[us_i][Piece::Rook.index()][r_to];
             }
             _ => {}
         }
 
         let new_castling = self.castling & CASTLE_MASK[from.index()] & CASTLE_MASK[to.index()];
         if new_castling != self.castling {
-            self.hash ^= z.castling[self.castling as usize] ^ z.castling[new_castling as usize];
+            self.hash ^=
+                ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[new_castling as usize];
             self.castling = new_castling;
         }
 
@@ -713,12 +948,12 @@ impl Position {
         }
 
         self.side = them;
-        self.hash ^= z.side;
+        self.hash ^= ZOBRIST.side;
         if self.ep_sq < 64 {
-            self.hash ^= self.ep_hash_key(z);
+            self.hash ^= self.ep_hash_key();
         }
 
-        self.threats = self.compute_threats_from_scratch();
+        self.threats_valid = 0;
         self.refresh_checkers_and_pins();
         undo
     }
@@ -740,7 +975,9 @@ impl Position {
         let from_bit = from.bit();
         let to_bit = to.bit();
 
-        let placed = self.piece_on(to).expect("unmake_move missing dest piece").1;
+        let to_code = self.board[to.index()];
+        debug_assert!(to_code < EMPTY_SQ);
+        let placed = Piece::ALL[(to_code as usize) - us_i * 6];
         let mover = if mv.is_promotion() { Piece::Pawn } else { placed };
 
         self.color_bb[us_i] ^= to_bit;
@@ -788,15 +1025,16 @@ impl Position {
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
         self.threats = undo.threats;
+        self.threats_valid = undo.threats_valid;
     }
 
     pub fn make_null_move(&mut self) -> UndoInfo {
-        let z = zobrist();
         let undo = UndoInfo {
             captured: None,
             castling: self.castling,
             ep_sq: self.ep_sq,
             halfmove: self.halfmove,
+            threats_valid: self.threats_valid,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             checkers: self.checkers,
@@ -804,7 +1042,7 @@ impl Position {
             threats: self.threats,
         };
         if self.ep_sq < 64 {
-            self.hash ^= self.ep_hash_key(z);
+            self.hash ^= self.ep_hash_key();
             self.ep_sq = NO_EP;
         }
         self.halfmove = self.halfmove.saturating_add(1);
@@ -812,7 +1050,7 @@ impl Position {
             self.fullmove += 1;
         }
         self.side = self.side.flip();
-        self.hash ^= z.side;
+        self.hash ^= ZOBRIST.side;
         self.refresh_checkers_and_pins();
         undo
     }
@@ -830,9 +1068,9 @@ impl Position {
     }
 
     /// Squares forbidden to our king, adding slider x-rays through the king when in check.
-    fn king_danger_mask(&self, ksq: Square, occ: u64) -> u64 {
+    fn king_danger_mask(&self, ksq: Square, occ: u64, enemy_atk: u64) -> u64 {
         let them_i = self.side.flip().index();
-        let mut danger = self.threats[them_i];
+        let mut danger = enemy_atk;
         if self.checkers != 0 {
             let occ_no_king = occ ^ ksq.bit();
             let enemy_bb = self.color_bb[them_i];
@@ -921,22 +1159,22 @@ impl Position {
         let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
 
         if piece == Piece::King {
+            let enemy_atk = self.threats_of(them);
             return match kind {
                 MoveKind::Quiet => {
                     (to_bit & enemy_bb) == 0
                         && (king_attacks(ksq) & to_bit) != 0
-                        && (self.king_danger_mask(ksq, occ) & to_bit) == 0
+                        && (self.king_danger_mask(ksq, occ, enemy_atk) & to_bit) == 0
                 }
                 MoveKind::Capture => {
                     (to_bit & enemy_bb) != 0
                         && (king_attacks(ksq) & to_bit) != 0
-                        && (self.king_danger_mask(ksq, occ) & to_bit) == 0
+                        && (self.king_danger_mask(ksq, occ, enemy_atk) & to_bit) == 0
                 }
                 MoveKind::CastleKing => {
                     if self.checkers != 0 {
                         return false;
                     }
-                    let enemy_atk = self.threats[them.index()];
                     if us == Color::White {
                         from == Square(4)
                             && to == Square(6)
@@ -955,7 +1193,6 @@ impl Position {
                     if self.checkers != 0 {
                         return false;
                     }
-                    let enemy_atk = self.threats[them.index()];
                     if us == Color::White {
                         from == Square(4)
                             && to == Square(2)
@@ -1101,7 +1338,8 @@ impl Position {
         let empty = !occ;
         let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
 
-        let king_danger = self.king_danger_mask(ksq, occ);
+        let enemy_atk = self.threats_of(them);
+        let king_danger = self.king_danger_mask(ksq, occ, enemy_atk);
         let mut king_moves = king_attacks(ksq) & !our_bb & !king_danger;
         while king_moves != 0 {
             let to = Square(king_moves.trailing_zeros() as u8);
@@ -1128,7 +1366,6 @@ impl Position {
 
         // Castling (only when not in check).
         if self.checkers == 0 {
-            let enemy_atk = self.threats[them.index()];
             if us == Color::White {
                 if (self.castling & CASTLE_WK) != 0
                     && (occ & 0x0000_0000_0000_0060) == 0
@@ -1164,28 +1401,49 @@ impl Position {
         // When in single check, pinned pieces have zero legal moves.
         let movable = if self.checkers != 0 { !self.pinned } else { !0u64 };
 
-        // Pawns.
-        let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
-        let double_rank = if us == Color::White { RANK_2 } else { RANK_7 };
-        let mut pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable;
-        while pawns != 0 {
-            let from = Square(pawns.trailing_zeros() as u8);
-            let from_bit = from.bit();
-            let pin_mask = if (self.pinned & from_bit) != 0 {
-                line_bb(ksq, from)
-            } else {
-                !0u64
-            };
-            let allowed = check_mask & pin_mask;
-            let is_promo = (from_bit & promo_rank) != 0;
-
-            let step1 = if us == Color::White {
-                Square(from.0 + 8)
-            } else {
-                Square(from.0 - 8)
-            };
-            if (step1.bit() & empty) != 0 {
-                if (step1.bit() & allowed) != 0 {
+        // Pawns via bulk bitboard shift pre-filtering (preserves exact per-pawn move order).
+        let pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable;
+        if pawns != 0 {
+            let king_file = FILE_A << (ksq.0 & 7);
+            let pushable = (pawns & !self.pinned) | (pawns & self.pinned & king_file);
+            let cap_targets = enemy_bb & check_mask;
+            let (s1_from, s2_from, left_from, right_from, promo_rank, d1, d2, dl, dr) =
+                if us == Color::White {
+                    let s1_all = (pushable << 8) & empty;
+                    (
+                        (s1_all & check_mask) >> 8,
+                        (((s1_all & RANK_3) << 8) & empty & check_mask) >> 16,
+                        (((pawns & !FILE_A) << 7) & cap_targets) >> 7,
+                        (((pawns & !FILE_H) << 9) & cap_targets) >> 9,
+                        RANK_7,
+                        8i8,
+                        16i8,
+                        7i8,
+                        9i8,
+                    )
+                } else {
+                    let s1_all = (pushable >> 8) & empty;
+                    (
+                        (s1_all & check_mask) << 8,
+                        (((s1_all & RANK_6) >> 8) & empty & check_mask) << 16,
+                        (((pawns & !FILE_A) >> 9) & cap_targets) << 9,
+                        (((pawns & !FILE_H) >> 7) & cap_targets) << 7,
+                        RANK_2,
+                        -8i8,
+                        -16i8,
+                        -9i8,
+                        -7i8,
+                    )
+                };
+            let mut active = s1_from | s2_from | left_from | right_from;
+            let pinned_active = active & self.pinned;
+            while active != 0 {
+                let from_u = active.trailing_zeros() as u8;
+                let from = Square(from_u);
+                let bit = 1u64 << from_u;
+                let is_promo = (bit & promo_rank) != 0;
+                if (s1_from & bit) != 0 {
+                    let step1 = Square((from_u as i8 + d1) as u8);
                     if is_promo {
                         list.push(Move::new(from, step1, MoveKind::PromoQ));
                         list.push(Move::new(from, step1, MoveKind::PromoR));
@@ -1195,33 +1453,48 @@ impl Position {
                         list.push(Move::new(from, step1, MoveKind::Quiet));
                     }
                 }
-                if (from_bit & double_rank) != 0 {
-                    let step2 = if us == Color::White {
-                        Square(from.0 + 16)
+                if (s2_from & bit) != 0 {
+                    list.push(Move::new(
+                        from,
+                        Square((from_u as i8 + d2) as u8),
+                        MoveKind::DoublePawn,
+                    ));
+                }
+                if ((left_from | right_from) & bit) != 0 {
+                    let pin_mask = if pinned_active != 0 && (pinned_active & bit) != 0 {
+                        line_bb(ksq, from)
                     } else {
-                        Square(from.0 - 16)
+                        !0u64
                     };
-                    if (step2.bit() & empty & allowed) != 0 {
-                        list.push(Move::new(from, step2, MoveKind::DoublePawn));
+                    if (left_from & bit) != 0 {
+                        let to = Square((from_u as i8 + dl) as u8);
+                        if (to.bit() & pin_mask) != 0 {
+                            if is_promo {
+                                list.push(Move::new(from, to, MoveKind::PromoCapQ));
+                                list.push(Move::new(from, to, MoveKind::PromoCapR));
+                                list.push(Move::new(from, to, MoveKind::PromoCapB));
+                                list.push(Move::new(from, to, MoveKind::PromoCapN));
+                            } else {
+                                list.push(Move::new(from, to, MoveKind::Capture));
+                            }
+                        }
+                    }
+                    if (right_from & bit) != 0 {
+                        let to = Square((from_u as i8 + dr) as u8);
+                        if (to.bit() & pin_mask) != 0 {
+                            if is_promo {
+                                list.push(Move::new(from, to, MoveKind::PromoCapQ));
+                                list.push(Move::new(from, to, MoveKind::PromoCapR));
+                                list.push(Move::new(from, to, MoveKind::PromoCapB));
+                                list.push(Move::new(from, to, MoveKind::PromoCapN));
+                            } else {
+                                list.push(Move::new(from, to, MoveKind::Capture));
+                            }
+                        }
                     }
                 }
+                active &= active - 1;
             }
-
-            let mut caps = pawn_attacks(us, from) & enemy_bb & allowed;
-            while caps != 0 {
-                let to = Square(caps.trailing_zeros() as u8);
-                if is_promo {
-                    list.push(Move::new(from, to, MoveKind::PromoCapQ));
-                    list.push(Move::new(from, to, MoveKind::PromoCapR));
-                    list.push(Move::new(from, to, MoveKind::PromoCapB));
-                    list.push(Move::new(from, to, MoveKind::PromoCapN));
-                } else {
-                    list.push(Move::new(from, to, MoveKind::Capture));
-                }
-                caps &= caps - 1;
-            }
-
-            pawns &= pawns - 1;
         }
 
         // Knights (pinned knights can never move along a pin ray).
@@ -1300,7 +1573,8 @@ impl Position {
         let empty = !occ;
         let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
 
-        let king_danger = self.king_danger_mask(ksq, occ);
+        let enemy_atk = self.threats_of(them);
+        let king_danger = self.king_danger_mask(ksq, occ, enemy_atk);
         let mut king_caps = king_attacks(ksq) & enemy_bb & !king_danger;
         while king_caps != 0 {
             let to = Square(king_caps.trailing_zeros() as u8);
@@ -1323,48 +1597,81 @@ impl Position {
 
         let movable = if self.checkers != 0 { !self.pinned } else { !0u64 };
 
-        let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
-        let mut pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable;
-        while pawns != 0 {
-            let from = Square(pawns.trailing_zeros() as u8);
-            let from_bit = from.bit();
-            let pin_mask = if (self.pinned & from_bit) != 0 {
-                line_bb(ksq, from)
-            } else {
-                !0u64
-            };
-            let allowed = check_mask & pin_mask;
-            let is_promo = (from_bit & promo_rank) != 0;
-
-            if is_promo {
-                let step1 = if us == Color::White {
-                    Square(from.0 + 8)
+        let pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable;
+        if pawns != 0 {
+            let king_file = FILE_A << (ksq.0 & 7);
+            let cap_targets = enemy_bb & check_mask;
+            let (promo_push_from, left_from, right_from, promo_rank, d1, dl, dr) =
+                if us == Color::White {
+                    let pushable_promo = (pawns & RANK_7) & (!self.pinned | king_file);
+                    (
+                        ((pushable_promo << 8) & empty & check_mask) >> 8,
+                        (((pawns & !FILE_A) << 7) & cap_targets) >> 7,
+                        (((pawns & !FILE_H) << 9) & cap_targets) >> 9,
+                        RANK_7,
+                        8i8,
+                        7i8,
+                        9i8,
+                    )
                 } else {
-                    Square(from.0 - 8)
+                    let pushable_promo = (pawns & RANK_2) & (!self.pinned | king_file);
+                    (
+                        ((pushable_promo >> 8) & empty & check_mask) << 8,
+                        (((pawns & !FILE_A) >> 9) & cap_targets) << 9,
+                        (((pawns & !FILE_H) >> 7) & cap_targets) << 7,
+                        RANK_2,
+                        -8i8,
+                        -9i8,
+                        -7i8,
+                    )
                 };
-                if (step1.bit() & empty & allowed) != 0 {
+            let mut active = promo_push_from | left_from | right_from;
+            let pinned_active = active & self.pinned;
+            while active != 0 {
+                let from_u = active.trailing_zeros() as u8;
+                let from = Square(from_u);
+                let bit = 1u64 << from_u;
+                let is_promo = (bit & promo_rank) != 0;
+                if (promo_push_from & bit) != 0 {
+                    let step1 = Square((from_u as i8 + d1) as u8);
                     list.push(Move::new(from, step1, MoveKind::PromoQ));
                     list.push(Move::new(from, step1, MoveKind::PromoR));
                     list.push(Move::new(from, step1, MoveKind::PromoB));
                     list.push(Move::new(from, step1, MoveKind::PromoN));
                 }
-            }
-
-            let mut caps = pawn_attacks(us, from) & enemy_bb & allowed;
-            while caps != 0 {
-                let to = Square(caps.trailing_zeros() as u8);
-                if is_promo {
-                    list.push(Move::new(from, to, MoveKind::PromoCapQ));
-                    list.push(Move::new(from, to, MoveKind::PromoCapR));
-                    list.push(Move::new(from, to, MoveKind::PromoCapB));
-                    list.push(Move::new(from, to, MoveKind::PromoCapN));
+                let pin_mask = if pinned_active != 0 && (pinned_active & bit) != 0 {
+                    line_bb(ksq, from)
                 } else {
-                    list.push(Move::new(from, to, MoveKind::Capture));
+                    !0u64
+                };
+                if (left_from & bit) != 0 {
+                    let to = Square((from_u as i8 + dl) as u8);
+                    if (to.bit() & pin_mask) != 0 {
+                        if is_promo {
+                            list.push(Move::new(from, to, MoveKind::PromoCapQ));
+                            list.push(Move::new(from, to, MoveKind::PromoCapR));
+                            list.push(Move::new(from, to, MoveKind::PromoCapB));
+                            list.push(Move::new(from, to, MoveKind::PromoCapN));
+                        } else {
+                            list.push(Move::new(from, to, MoveKind::Capture));
+                        }
+                    }
                 }
-                caps &= caps - 1;
+                if (right_from & bit) != 0 {
+                    let to = Square((from_u as i8 + dr) as u8);
+                    if (to.bit() & pin_mask) != 0 {
+                        if is_promo {
+                            list.push(Move::new(from, to, MoveKind::PromoCapQ));
+                            list.push(Move::new(from, to, MoveKind::PromoCapR));
+                            list.push(Move::new(from, to, MoveKind::PromoCapB));
+                            list.push(Move::new(from, to, MoveKind::PromoCapN));
+                        } else {
+                            list.push(Move::new(from, to, MoveKind::Capture));
+                        }
+                    }
+                }
+                active &= active - 1;
             }
-
-            pawns &= pawns - 1;
         }
 
         let cap_mask = enemy_bb & check_mask;
@@ -1431,7 +1738,8 @@ impl Position {
         let empty = !occ;
         let ksq = Square((our_bb & self.piece_bb[Piece::King.index()]).trailing_zeros() as u8);
 
-        let king_danger = self.king_danger_mask(ksq, occ);
+        let enemy_atk = self.threats_of(them);
+        let king_danger = self.king_danger_mask(ksq, occ, enemy_atk);
         let mut king_quiets = king_attacks(ksq) & empty & !king_danger;
         while king_quiets != 0 {
             let to = Square(king_quiets.trailing_zeros() as u8);
@@ -1451,7 +1759,6 @@ impl Position {
         };
 
         if self.checkers == 0 {
-            let enemy_atk = self.threats[them.index()];
             if us == Color::White {
                 if (self.castling & CASTLE_WK) != 0
                     && (occ & 0x0000_0000_0000_0060) == 0
@@ -1489,38 +1796,71 @@ impl Position {
         let movable = if self.checkers != 0 { !self.pinned } else { !0u64 };
 
         let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
-        let double_rank = if us == Color::White { RANK_2 } else { RANK_7 };
-        let mut pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable & !promo_rank;
-        while pawns != 0 {
-            let from = Square(pawns.trailing_zeros() as u8);
-            let from_bit = from.bit();
-            let pin_mask = if (self.pinned & from_bit) != 0 {
-                line_bb(ksq, from)
-            } else {
-                !0u64
-            };
-            let step1 = if us == Color::White {
-                Square(from.0 + 8)
-            } else {
-                Square(from.0 - 8)
-            };
-            if (step1.bit() & empty) != 0 {
-                let allowed = quiet_mask & pin_mask;
-                if (step1.bit() & allowed) != 0 {
-                    list.push(Move::new(from, step1, MoveKind::Quiet));
+        let pawns = our_bb & self.piece_bb[Piece::Pawn.index()] & movable & !promo_rank;
+        if pawns != 0 {
+            let king_file = FILE_A << (ksq.0 & 7);
+            let pushable = (pawns & !self.pinned) | (pawns & self.pinned & king_file);
+            if us == Color::White {
+                let s1_all = (pushable << 8) & empty;
+                let s1_targets = s1_all & check_mask;
+                let s2_from = (((s1_all & RANK_3) << 8) & quiet_mask) >> 16;
+                if s2_from == 0 {
+                    let mut s1 = s1_targets;
+                    while s1 != 0 {
+                        let to = s1.trailing_zeros() as u8;
+                        list.push(Move::new(Square(to - 8), Square(to), MoveKind::Quiet));
+                        s1 &= s1 - 1;
+                    }
+                } else {
+                    let s1_from = s1_targets >> 8;
+                    let mut active = s1_from | s2_from;
+                    while active != 0 {
+                        let from = active.trailing_zeros() as u8;
+                        let bit = 1u64 << from;
+                        if (s1_from & bit) != 0 {
+                            list.push(Move::new(Square(from), Square(from + 8), MoveKind::Quiet));
+                        }
+                        if (s2_from & bit) != 0 {
+                            list.push(Move::new(
+                                Square(from),
+                                Square(from + 16),
+                                MoveKind::DoublePawn,
+                            ));
+                        }
+                        active &= active - 1;
+                    }
                 }
-                if (from_bit & double_rank) != 0 {
-                    let step2 = if us == Color::White {
-                        Square(from.0 + 16)
-                    } else {
-                        Square(from.0 - 16)
-                    };
-                    if (step2.bit() & allowed) != 0 {
-                        list.push(Move::new(from, step2, MoveKind::DoublePawn));
+            } else {
+                let s1_all = (pushable >> 8) & empty;
+                let s1_targets = s1_all & check_mask;
+                let s2_from = (((s1_all & RANK_6) >> 8) & quiet_mask) << 16;
+                if s2_from == 0 {
+                    let mut s1 = s1_targets;
+                    while s1 != 0 {
+                        let to = s1.trailing_zeros() as u8;
+                        list.push(Move::new(Square(to + 8), Square(to), MoveKind::Quiet));
+                        s1 &= s1 - 1;
+                    }
+                } else {
+                    let s1_from = s1_targets << 8;
+                    let mut active = s1_from | s2_from;
+                    while active != 0 {
+                        let from = active.trailing_zeros() as u8;
+                        let bit = 1u64 << from;
+                        if (s1_from & bit) != 0 {
+                            list.push(Move::new(Square(from), Square(from - 8), MoveKind::Quiet));
+                        }
+                        if (s2_from & bit) != 0 {
+                            list.push(Move::new(
+                                Square(from),
+                                Square(from - 16),
+                                MoveKind::DoublePawn,
+                            ));
+                        }
+                        active &= active - 1;
                     }
                 }
             }
-            pawns &= pawns - 1;
         }
 
         let mut knights = our_bb & self.piece_bb[Piece::Knight.index()] & !self.pinned;
@@ -1593,7 +1933,8 @@ impl Position {
         let our_rq = (our_bb & self.piece_bb[Piece::Rook.index()]) | our_q;
         let our_bq = (our_bb & self.piece_bb[Piece::Bishop.index()]) | our_q;
         let mut dc_blockers = 0u64;
-        let mut dc_snipers = (rook_attacks(eksq, 0) & our_rq) | (bishop_attacks(eksq, 0) & our_bq);
+        let mut dc_snipers =
+            (ROOK_RAYS[eksq.index()] & our_rq) | (BISHOP_RAYS[eksq.index()] & our_bq);
         while dc_snipers != 0 {
             let s_sq = Square(dc_snipers.trailing_zeros() as u8);
             let between = between_bb(eksq, s_sq) & occ;
@@ -1609,8 +1950,8 @@ impl Position {
         let rook_chk = rook_attacks(eksq, occ);
 
         // King captures + discovered-check king steps.
-        let king_danger = self.threats[them.index()];
-        let king_safe = king_attacks(ksq) & !our_bb & !king_danger;
+        let enemy_atk = self.threats_of(them);
+        let king_safe = king_attacks(ksq) & !our_bb & !enemy_atk;
         let mut king_caps = king_safe & enemy_bb;
         while king_caps != 0 {
             let to = Square(king_caps.trailing_zeros() as u8);
@@ -1627,7 +1968,6 @@ impl Position {
         }
 
         // Castling delivering check via the rook landing square.
-        let enemy_atk = self.threats[them.index()];
         if us == Color::White {
             if (self.castling & CASTLE_WK) != 0
                 && (occ & 0x0000_0000_0000_0060) == 0

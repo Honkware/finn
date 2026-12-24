@@ -500,23 +500,21 @@ impl TacticalSearcher {
     }
 
     #[inline]
-    fn mark_acc_move(&mut self, child_ply: usize, mv: Move, next: Position) {
+    fn mark_acc_move(&mut self, child_ply: usize, mv: Move) {
         self.acc_valid[child_ply] = false;
         self.small_acc_valid[child_ply] = false;
         self.acc_step_move[child_ply] = mv;
-        self.acc_step_pos[child_ply] = next;
     }
 
     #[inline]
-    fn mark_acc_null(&mut self, child_ply: usize, next: Position) {
+    fn mark_acc_null(&mut self, child_ply: usize) {
         self.acc_valid[child_ply] = false;
         self.small_acc_valid[child_ply] = false;
         self.acc_step_move[child_ply] = Move::NONE;
-        self.acc_step_pos[child_ply] = next;
     }
 
     #[inline]
-    fn evaluate_ply(&mut self, pos: &Position, ply: usize) -> i32 {
+    fn evaluate_ply(&mut self, pos: &mut Position, ply: usize) -> i32 {
         let pc = pos.occupancy().count_ones();
         if let (Some(sw), Some(s_finny)) = (&self.small_weights, &mut self.small_finny)
             && simple_material_eval(pos).abs() >= self.small_net_threshold
@@ -527,6 +525,7 @@ impl TacticalSearcher {
                     k -= 1;
                 }
                 if !self.small_acc_valid[k] || ply.saturating_sub(k) >= 4 {
+                    pos.ensure_all_threats();
                     self.small_acc_stack[ply].refresh_cached(pos, sw, s_finny);
                     self.small_acc_valid[ply] = true;
                 } else {
@@ -539,11 +538,19 @@ impl TacticalSearcher {
                         if mv == Move::NONE {
                             dst.copy_active_from(src, sl1);
                         } else {
+                            self.acc_step_pos[p].ensure_all_threats();
+                            let next_pos: &Position = if p + 1 == ply {
+                                pos.ensure_all_threats();
+                                pos
+                            } else {
+                                self.acc_step_pos[p + 1].ensure_all_threats();
+                                &self.acc_step_pos[p + 1]
+                            };
                             dst.update_from_cached(
                                 src,
                                 &self.acc_step_pos[p],
                                 mv,
-                                &self.acc_step_pos[p + 1],
+                                next_pos,
                                 sw,
                                 s_finny,
                             );
@@ -565,6 +572,7 @@ impl TacticalSearcher {
                 k -= 1;
             }
             if !self.acc_valid[k] || ply.saturating_sub(k) >= 4 {
+                pos.ensure_all_threats();
                 self.acc_stack[ply].refresh_cached(pos, &self.weights, &mut self.finny);
                 self.acc_valid[ply] = true;
             } else {
@@ -577,11 +585,19 @@ impl TacticalSearcher {
                     if mv == Move::NONE {
                         dst.copy_active_from(src, l1);
                     } else {
+                        self.acc_step_pos[p].ensure_all_threats();
+                        let next_pos: &Position = if p + 1 == ply {
+                            pos.ensure_all_threats();
+                            pos
+                        } else {
+                            self.acc_step_pos[p + 1].ensure_all_threats();
+                            &self.acc_step_pos[p + 1]
+                        };
                         dst.update_from_cached(
                             src,
                             &self.acc_step_pos[p],
                             mv,
-                            &self.acc_step_pos[p + 1],
+                            next_pos,
                             &self.weights,
                             &mut self.finny,
                         );
@@ -808,6 +824,7 @@ impl TacticalSearcher {
             self.root_best_move = Move::NONE;
             self.path_hashes[0] = child.hash;
             self.path_floor[0] = 0;
+            child.ensure_all_threats();
             self.acc_stack[0].refresh_cached(&child, &self.weights, &mut self.finny);
             self.acc_step_pos[0] = child;
             self.acc_valid[0] = true;
@@ -859,6 +876,7 @@ impl TacticalSearcher {
         self.path_hashes[0] = board.hash;
         self.path_floor[0] = 0;
 
+        board.ensure_all_threats();
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
@@ -1018,6 +1036,7 @@ impl TacticalSearcher {
             };
         }
 
+        board.ensure_all_threats();
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
@@ -1238,6 +1257,7 @@ impl TacticalSearcher {
             };
         }
 
+        board.ensure_all_threats();
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
@@ -1419,6 +1439,7 @@ impl TacticalSearcher {
             };
         }
 
+        board.ensure_all_threats();
         self.acc_stack[0].refresh_cached(&board, &self.weights, &mut self.finny);
         self.acc_step_pos[0] = board;
         self.acc_valid[0] = true;
@@ -1964,7 +1985,6 @@ impl TacticalSearcher {
             self.oracle_bias_white[0] = 0;
         }
         let side_i = pos.side.index();
-        let opp_threats = pos.threats[pos.side.flip().index()];
         let (has_queens, pawn_idx, np_w_idx, np_b_idx, major_idx, minor_idx) = if in_check {
             (0, 0, 0, 0, 0, 0)
         } else {
@@ -2263,9 +2283,10 @@ impl TacticalSearcher {
             let r = 3
                 + depth / 3
                 + ((corrected_eval - beta) / self.params.nmp_div).clamp(0, 3) as u8;
+            self.acc_step_pos[ply] = *pos;
             let undo = pos.make_null_move();
             self.tt.prefetch(pos.hash);
-            self.mark_acc_null(ply + 1, *pos);
+            self.mark_acc_null(ply + 1);
             self.double_exts[ply + 1] = self.double_exts[ply];
             self.path_floor[ply + 1] = ply + 1;
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
@@ -2334,6 +2355,7 @@ impl TacticalSearcher {
             });
             let see_threshold = (pc_beta - corrected_eval).max(0);
             if !tt_blocks_pc && see_threshold <= 1050 {
+                let _ = pos.threats_for(pos.side.flip());
                 let mut pc_moves = MoveList::new();
                 pos.generate_noisy_moves(&mut pc_moves);
                 let pc_len = pc_moves.len();
@@ -2350,6 +2372,7 @@ impl TacticalSearcher {
                 let pc_scores = unsafe {
                     std::slice::from_raw_parts_mut(pc_scores.as_mut_ptr().cast::<i32>(), pc_len)
                 };
+                let mut saved_pc_pos = false;
                 for i in 0..pc_len {
                     pick_best_move(pc_moves.as_mut_slice(), pc_scores, i);
                     let mv = pc_moves.as_slice()[i];
@@ -2359,9 +2382,13 @@ impl TacticalSearcher {
                     if !see_ge(pos, mv, see_threshold) {
                         continue;
                     }
+                    if !saved_pc_pos {
+                        self.acc_step_pos[ply] = *pos;
+                        saved_pc_pos = true;
+                    }
+                    self.tt.prefetch(pos.key_after(mv));
                     let undo = pos.make_move(mv);
-                    self.tt.prefetch(pos.hash);
-                    self.mark_acc_move(ply + 1, mv, *pos);
+                    self.mark_acc_move(ply + 1, mv);
                     self.double_exts[ply + 1] = self.double_exts[ply];
                     self.path_floor[ply + 1] = ply + 1;
                     self.move_piece12[ply + 1] = NO_PREV_PIECE;
@@ -2483,6 +2510,9 @@ impl TacticalSearcher {
         let mut had_legal_move = false;
         let mut skip_quiets = false;
 
+        let opp_threats = pos.threats_for(pos.side.flip());
+        let mut saved_step_pos = false;
+        let mut check_info: Option<finn_core::CheckInfo> = None;
         'stages: for stage in 0..5 {
             if !use_staged && stage >= 2 {
                 break 'stages;
@@ -2568,11 +2598,12 @@ impl TacticalSearcher {
                         && (skip_quiets || moves_searched >= lmp_limit)
                     {
                         skip_quiets = true;
+                        let ci = check_info.get_or_insert_with(|| pos.check_info());
                         let mut kept = 0usize;
                         let slice = list.as_mut_slice();
                         for idx in 0..slice.len() {
                             let mv = slice[idx];
-                            if pos.move_gives_check(mv)
+                            if pos.move_gives_check_fast(mv, ci)
                                 || oracle_hit
                                     .is_some_and(|h| h.move_prior(mv, pos.side) >= HIGH_PRIOR_THRESHOLD)
                             {
@@ -2724,7 +2755,8 @@ impl TacticalSearcher {
                                 h.move_prior(candidate, pos.side) >= HIGH_PRIOR_THRESHOLD
                             });
                             if !keep_prior {
-                                if !pos.move_gives_check(candidate) {
+                                let ci = check_info.get_or_insert_with(|| pos.check_info());
+                                if !pos.move_gives_check_fast(candidate, ci) {
                                     continue;
                                 }
                                 prechecked_gives_check = Some(true);
@@ -2939,7 +2971,10 @@ impl TacticalSearcher {
                     (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
                 if moves_searched >= lmp_limit {
                     skip_quiets = true;
-                    let gc = gives_check_opt.unwrap_or_else(|| pos.move_gives_check(mv));
+                    let gc = gives_check_opt.unwrap_or_else(|| {
+                        let ci = check_info.get_or_insert_with(|| pos.check_info());
+                        pos.move_gives_check_fast(mv, ci)
+                    });
                     if !gc {
                         continue;
                     }
@@ -2947,7 +2982,14 @@ impl TacticalSearcher {
                 }
             }
 
-            let gives_check = gives_check_opt.unwrap_or_else(|| pos.move_gives_check(mv));
+            let gives_check = gives_check_opt.unwrap_or_else(|| {
+                if stage == 0 {
+                    pos.move_gives_check(mv)
+                } else {
+                    let ci = check_info.get_or_insert_with(|| pos.check_info());
+                    pos.move_gives_check_fast(mv, ci)
+                }
+            });
             if extension == 0
                 && gives_check
                 && depth > 1
@@ -3122,11 +3164,15 @@ impl TacticalSearcher {
                 }
             }
 
+            if !saved_step_pos {
+                self.acc_step_pos[ply] = *pos;
+                saved_step_pos = true;
+            }
+            self.tt.prefetch(pos.key_after(mv));
             let undo = pos.make_move(mv);
             debug_assert_eq!(gives_check, pos.in_check());
 
-            self.tt.prefetch(pos.hash);
-            self.mark_acc_move(ply + 1, mv, *pos);
+            self.mark_acc_move(ply + 1, mv);
             self.double_exts[ply + 1] =
                 self.double_exts[ply].saturating_add(u8::from(extension >= 2));
             self.path_floor[ply + 1] = if pos.halfmove == 0 {
@@ -3729,6 +3775,7 @@ impl TacticalSearcher {
             }
         }
 
+        let opp_threats = pos.threats_for(pos.side.flip());
         let mut list = MoveList::new();
         if !in_check && qs_ply > 0 {
             pos.generate_noisy_moves(&mut list);
@@ -3746,7 +3793,6 @@ impl TacticalSearcher {
         let len = list.len();
         let mut scores = [MaybeUninit::<i32>::uninit(); 256];
         let side_i = pos.side.index();
-        let opp_threats = pos.threats[1 - side_i];
         for (i, &mv) in list.as_slice().iter().enumerate() {
             let sc = if mv == tt_move {
                 2_000_000
@@ -3782,6 +3828,7 @@ impl TacticalSearcher {
         let mut best_score = stand_pat;
         let mut best_move = Move::NONE;
         let mut seen_moves = 0u8;
+        let mut saved_step_pos = false;
         for move_idx in 0..len {
             pick_best_move(list.as_mut_slice(), scores, move_idx);
             let mv = list.as_slice()[move_idx];
@@ -3815,9 +3862,13 @@ impl TacticalSearcher {
                 continue;
             }
 
+            if !saved_step_pos {
+                self.acc_step_pos[ply] = *pos;
+                saved_step_pos = true;
+            }
+            self.tt.prefetch(pos.key_after(mv));
             let undo = pos.make_move(mv);
-            self.tt.prefetch(pos.hash);
-            self.mark_acc_move(ply + 1, mv, *pos);
+            self.mark_acc_move(ply + 1, mv);
             self.move_piece12[ply + 1] = NO_PREV_PIECE;
             self.oracle_bias_white[ply + 1] =
                 (self.oracle_bias_white[ply] * self.oracle_cfg.prop_tac_num) / 8;
@@ -3902,7 +3953,7 @@ impl TacticalSearcher {
         moves: &[Move],
         out_scores: &mut [MaybeUninit<i32>],
     ) {
-        let opp_threats = pos.threats[pos.side.flip().index()];
+        let opp_threats = pos.threats_of(pos.side.flip());
         for (i, &mv) in moves.iter().enumerate() {
             let mvv = score_tactical_move(pos, mv);
             let mover_p6 = pos
@@ -4007,7 +4058,7 @@ impl TacticalSearcher {
         out_scores: &mut [MaybeUninit<i32>],
     ) {
         let side_i = pos.side.index();
-        let opp_threats = pos.threats[pos.side.flip().index()];
+        let opp_threats = pos.threats_of(pos.side.flip());
         let k0 = self.killers[ply][0];
         let k1 = self.killers[ply][1];
         let prev_pc12 = self.move_piece12[ply];

@@ -661,11 +661,12 @@ fn extract_threat_features(pos: &Position, persp: Color, king_buckets: usize, ou
             pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::Pawn.index()],
         ),
     ];
+    let threats = [pos.threats_of(Color::White), pos.threats_of(Color::Black)];
     for c in [Color::White, Color::Black] {
         let ci = c.index();
         let oi = c.flip().index();
-        let opp_atk = pos.threats[oi];
-        let own_atk = pos.threats[ci];
+        let opp_atk = threats[oi];
+        let own_atk = threats[ci];
         let opp_pawn = pawn_threats[oi];
         for piece in Piece::ALL {
             let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
@@ -802,11 +803,12 @@ impl Accumulator {
             [0, 0]
         };
 
+        let threats = [pos.threats_of(Color::White), pos.threats_of(Color::Black)];
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
-            let opp_atk = pos.threats[oi];
-            let own_atk = pos.threats[ci];
+            let opp_atk = threats[oi];
+            let own_atk = threats[ci];
             let opp_pawn = pawn_threats[oi];
             for piece in Piece::ALL {
                 let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
@@ -950,6 +952,7 @@ impl Accumulator {
         let mut n_sub = 0usize;
         let mut n_add = 0usize;
 
+        let new_threats = [pos.threats_of(Color::White), pos.threats_of(Color::Black)];
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
@@ -957,8 +960,8 @@ impl Accumulator {
             let new_c = pos.color_bb[ci];
             let old_opp = entry.threats[oi];
             let old_own = entry.threats[ci];
-            let new_opp = pos.threats[oi];
-            let new_own = pos.threats[ci];
+            let new_opp = new_threats[oi];
+            let new_own = new_threats[ci];
 
             let old_opp_hit = old_c & old_opp;
             let new_opp_hit = new_c & new_opp;
@@ -1137,7 +1140,7 @@ impl Accumulator {
 
         entry.color_bb = pos.color_bb;
         entry.piece_bb = pos.piece_bb;
-        entry.threats = pos.threats;
+        entry.threats = new_threats;
         entry.pawn_threats = new_pawn_threats;
         entry.board = pos.board;
         self.sides[pi][..l1].copy_from_slice(&entry.acc[..l1]);
@@ -1421,13 +1424,15 @@ impl Accumulator {
             ([0, 0], [0, 0], 0)
         };
 
+        let prev_threats = [prev.threats_of(Color::White), prev.threats_of(Color::Black)];
+        let next_threats = [next.threats_of(Color::White), next.threats_of(Color::Black)];
         for c in [Color::White, Color::Black] {
             let ci = c.index();
             let oi = c.flip().index();
-            let old_opp_atk = prev.threats[oi];
-            let old_own_atk = prev.threats[ci];
-            let new_opp_atk = next.threats[oi];
-            let new_own_atk = next.threats[ci];
+            let old_opp_atk = prev_threats[oi];
+            let old_own_atk = prev_threats[ci];
+            let new_opp_atk = next_threats[oi];
+            let new_own_atk = next_threats[ci];
 
             if weights.threat_v5 {
                 let old_opp_hit = prev.color_bb[ci] & old_opp_atk;
@@ -2696,11 +2701,12 @@ pub fn eval_scalar_i32(pos: &Position, weights: &NnueWeights) -> i32 {
         [0, 0]
     };
 
+    let threats = [pos.threats_of(Color::White), pos.threats_of(Color::Black)];
     for c in [Color::White, Color::Black] {
         let ci = c.index();
         let oi = c.flip().index();
-        let opp_atk = pos.threats[oi];
-        let own_atk = pos.threats[ci];
+        let opp_atk = threats[oi];
+        let own_atk = threats[ci];
         let opp_pawn = pawn_threats[oi];
         for piece in Piece::ALL {
             let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
@@ -2825,11 +2831,12 @@ pub fn eval_scalar_f32(pos: &Position, weights: &NnueWeights) -> f32 {
         sides[0][i] = b;
         sides[1][i] = b;
     }
+    let threats = [pos.threats_of(Color::White), pos.threats_of(Color::Black)];
     for c in [Color::White, Color::Black] {
         let ci = c.index();
         let oi = c.flip().index();
-        let opp_atk = pos.threats[oi];
-        let own_atk = pos.threats[ci];
+        let opp_atk = threats[oi];
+        let own_atk = threats[ci];
         let opp_pawn = pawn_threats[oi];
         for piece in Piece::ALL {
             let cp_bb = pos.color_bb[ci] & pos.piece_bb[piece.index()];
