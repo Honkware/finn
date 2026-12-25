@@ -258,7 +258,6 @@ __global__ void finn_mha_64x64_kernel(
     const bool direct_fp8 = (out_fp8 != nullptr && d_act_scale != nullptr);
     const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
     const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
-    const float hi_thresh = fp8_scale * 320.0f;
 #else
     (void)out_fp8;
     (void)d_act_scale;
@@ -316,13 +315,6 @@ __global__ void finn_mha_64x64_kernel(
 
 #if FINN_HAS_CUDA_FP8
     if (direct_fp8) {
-        if (__any_sync(0xffffffffu, local_max > hi_thresh)) {
-            const float wmax = warp_reduce_max(local_max);
-            if (lane == 0 && wmax > hi_thresh) {
-                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
-                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
-            }
-        }
         return;
     }
 #endif
@@ -466,7 +458,6 @@ __global__ void finn_mha_64x64_wmma_kernel(
     const bool direct_fp8 = (out_fp8 != nullptr && d_act_scale != nullptr);
     const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
     const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
-    const float hi_thresh = fp8_scale * 320.0f;
 #else
     (void)out_fp8;
     (void)d_act_scale;
@@ -500,13 +491,6 @@ __global__ void finn_mha_64x64_wmma_kernel(
     }
 #if FINN_HAS_CUDA_FP8
     if (direct_fp8) {
-        if (__any_sync(0xffffffffu, local_max > hi_thresh)) {
-            const float wmax = warp_reduce_max(local_max);
-            if (lane == 0 && wmax > hi_thresh) {
-                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
-                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
-            }
-        }
         return;
     }
 #endif

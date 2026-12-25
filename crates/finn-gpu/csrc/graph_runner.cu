@@ -1883,11 +1883,61 @@ int finn_cuda_init(
                 );
             }
             if (err == cudaSuccess) {
-                for (int pass = 0; pass < 2; ++pass) {
+#if FINN_HAS_CUDA_FP8
+                if (ctx.arena.use_fused_fp8 && ctx.d_fp8_act_scales != nullptr) {
+                    const size_t total_layers =
+                        static_cast<size_t>(cfg->n_prelude) +
+                        static_cast<size_t>(cfg->n_loop_layers) +
+                        static_cast<size_t>(cfg->n_coda);
+                    const size_t total_scales = total_layers * 4;
+                    constexpr size_t kMaxLayerScales =
+                        (FINN_MAX_PRELUDE + FINN_MAX_LOOP + FINN_MAX_CODA) * 4;
+                    err = cudaMemsetAsync(
+                        ctx.d_fp8_act_scales, 0, total_scales * sizeof(float), ctx.stream
+                    );
+                    if (err == cudaSuccess) {
+                        ctx.arena.calibrate_fp8_scales = true;
+                        finn_run_tier1_pipeline(*cfg, ctx.weights, ctx.arena, kCalibBatch, kCalibIdx, ctx.stream);
+                        finn_run_tier2_pipeline(*cfg, ctx.weights, ctx.arena, kCalibBatch, kCalibIdx, ctx.stream);
+                        ctx.arena.calibrate_fp8_scales = false;
+                        float h_scales[kMaxLayerScales];
+                        err = cudaMemcpyAsync(
+                            h_scales,
+                            ctx.d_fp8_act_scales,
+                            total_scales * sizeof(float),
+                            cudaMemcpyDeviceToHost,
+                            ctx.stream
+                        );
+                        if (err == cudaSuccess) {
+                            err = cudaStreamSynchronize(ctx.stream);
+                        }
+                        if (err == cudaSuccess) {
+                            for (size_t i = 0; i < total_scales && i < kMaxLayerScales; ++i) {
+                                const float amax = h_scales[i];
+                                if (amax > 1e-6f && amax < 65504.0f) {
+                                    // 2.5x headroom above peak amax preserves full FP8 E4M3 3-bit mantissa precision
+                                    // across 28,000x dynamic range while preventing clipping on hotter boards.
+                                    h_scales[i] = fmaxf((amax * 2.5f) / 448.0f, 1.0f / 448.0f);
+                                } else {
+                                    h_scales[i] = 16.0f / 448.0f;
+                                }
+                            }
+                            err = cudaMemcpyAsync(
+                                ctx.d_fp8_act_scales,
+                                h_scales,
+                                total_scales * sizeof(float),
+                                cudaMemcpyHostToDevice,
+                                ctx.stream
+                            );
+                        }
+                    }
+                }
+#endif
+                if (err == cudaSuccess) {
                     finn_run_tier1_pipeline(*cfg, ctx.weights, ctx.arena, kCalibBatch, kCalibIdx, ctx.stream);
                     finn_run_tier2_pipeline(*cfg, ctx.weights, ctx.arena, kCalibBatch, kCalibIdx, ctx.stream);
                 }
-                if (ctx.arena.d_act_amax) {
+                if (err == cudaSuccess && ctx.arena.d_act_amax) {
                     err = cudaMemsetAsync(ctx.arena.d_act_amax, 0, 2 * sizeof(float), ctx.stream);
                 }
                 if (err == cudaSuccess && ctx.arena.d_smol_amax) {

@@ -207,7 +207,6 @@ __global__ void finn_rmsnorm_kernel(
     const bool direct_fp8 = (dst_fp8 != nullptr && d_act_scale != nullptr);
     const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
     const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
-    const float hi_thresh = fp8_scale * 320.0f;
 #else
     const bool direct_fp8 = false;
     (void)dst_fp8;
@@ -394,13 +393,6 @@ __global__ void finn_rmsnorm_kernel(
 
 #if FINN_HAS_CUDA_FP8
     if (direct_fp8) {
-        if (__any_sync(0xffffffffu, local_amax > hi_thresh)) {
-            const float wmax = warp_max(local_amax);
-            if (lane == 0 && wmax > hi_thresh) {
-                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
-                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
-            }
-        }
         return;
     }
 #endif
@@ -1085,7 +1077,6 @@ __global__ void finn_swiglu_split_kernel(
     const bool direct_fp8 = (dst_fp8 != nullptr && d_act_scale != nullptr);
     const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
     const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
-    const float hi_thresh = fp8_scale * 320.0f;
 #else
     const bool direct_fp8 = false;
     (void)dst_fp8;
@@ -1170,13 +1161,6 @@ __global__ void finn_swiglu_split_kernel(
 
 #if FINN_HAS_CUDA_FP8
     if (direct_fp8) {
-        if (__any_sync(0xffffffffu, local_amax > hi_thresh)) {
-            const float wmax = warp_max(local_amax);
-            if (lane == 0 && wmax > hi_thresh) {
-                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
-                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
-            }
-        }
         return;
     }
 #endif
@@ -1666,15 +1650,16 @@ void run_transformer_block(
         (arena.fp4_mode >= 1) && ffn_fp4_plan && ffn_fp4_plan->ffn_dn.valid && layer.ffn_dn_w_fp4 &&
         layer.ffn_dn_desc_fp4;
 
+    const bool calib = arena.calibrate_fp8_scales;
     const bool use_fp8_qkv =
-        !use_fp4_qkv && fp8_plan && fp8_plan->qkv.valid && layer.qkv_w_fp8 && layer.qkv_desc;
+        !calib && !use_fp4_qkv && fp8_plan && fp8_plan->qkv.valid && layer.qkv_w_fp8 && layer.qkv_desc;
     const bool use_fp8_out =
-        !use_fp4_out && fp8_plan && fp8_plan->out.valid && layer.out_w_fp8 && layer.out_desc;
+        !calib && !use_fp4_out && fp8_plan && fp8_plan->out.valid && layer.out_w_fp8 && layer.out_desc;
     const bool use_fp8_gu =
-        !use_fp4_gu && ffn_fp8_plan && ffn_fp8_plan->ffn_gu.valid && layer.ffn_gu_w_fp8 &&
+        !calib && !use_fp4_gu && ffn_fp8_plan && ffn_fp8_plan->ffn_gu.valid && layer.ffn_gu_w_fp8 &&
         layer.ffn_gu_desc;
     const bool use_fp8_dn =
-        !use_fp4_dn && ffn_fp8_plan && ffn_fp8_plan->ffn_dn.valid && layer.ffn_dn_w_fp8 &&
+        !calib && !use_fp4_dn && ffn_fp8_plan && ffn_fp8_plan->ffn_dn.valid && layer.ffn_dn_w_fp8 &&
         layer.ffn_dn_desc;
 
     const bool direct_fp8_qkv =
@@ -1698,7 +1683,7 @@ void run_transformer_block(
         tokens,
         d_model,
         stream,
-        nullptr,
+        calib ? layer.qkv_act_scale_fp8 : nullptr,
         nullptr,
         direct_fp8_qkv ? arena.d_fp8_act : nullptr,
         direct_fp8_qkv ? layer.qkv_act_scale_fp8 : nullptr
@@ -1870,7 +1855,7 @@ void run_transformer_block(
         n_heads,
         d_head,
         stream,
-        nullptr,
+        calib ? layer.out_act_scale_fp8 : nullptr,
         nullptr,
         direct_fp8_out ? arena.d_fp8_act : nullptr,
         direct_fp8_out ? layer.out_act_scale_fp8 : nullptr
@@ -1939,7 +1924,7 @@ void run_transformer_block(
             ffn_tokens,
             d_model,
             stream,
-            nullptr,
+            calib ? layer.ffn_gu_act_scale_fp8 : nullptr,
             nullptr,
             direct_fp8_gu ? arena.d_fp8_act : nullptr,
             direct_fp8_gu ? layer.ffn_gu_act_scale_fp8 : nullptr
@@ -2001,7 +1986,7 @@ void run_transformer_block(
             arena.d_ffn_gate_up,
             direct_fp8_dn ? nullptr : arena.d_ffn_buf,
             d_ff,
-            nullptr,
+            calib ? layer.ffn_dn_act_scale_fp8 : nullptr,
             nullptr,
             direct_fp8_dn ? arena.d_fp8_act : nullptr,
             direct_fp8_dn ? layer.ffn_dn_act_scale_fp8 : nullptr

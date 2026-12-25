@@ -336,6 +336,7 @@ struct FinnGpuArena {
     bool use_fused_fp8;
     bool use_fp8_smolgen;
     bool use_ffn_tile;
+    bool calibrate_fp8_scales;
 };
 
 cudaError_t finn_init_policy_table();
