@@ -1,36 +1,152 @@
 #!/usr/bin/env bash
-# Reproducible Profile-Guided Optimization (PGO) build for Finn.
-# Stage 1: build instrumented finn binary with -C profile-generate
-# Stage 2: run deterministic AbOnly UCI training bench to collect .profraw
-# Stage 3: merge profiles with llvm-profdata
-# Stage 4: rebuild release finn binary with -C profile-use
+# 4-Corpus Profile-Guided Optimization (PGO) build for Finn UCI and finn-datagen.
+#
+# Corpora collected for `finn`:
+#   1. AbOnly single-thread across one or more L1 NNUE networks (--nnue / --nnue-list)
+#   2. AbOnly Lazy-SMP (Threads=8, Hash=256)
+#   3. AbPrimary GPU-Oracle (Threads=4, --weights <file.finn>) when weights + cuda are enabled
+#
+# Separate corpus collected for `finn-datagen`:
+#   4. Standalone self-play datagen workload merged into datagen.profdata
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TARGET_CPU="${TARGET_CPU:-native}"
+
+TARGET_CPU="${TARGET_CPU:-x86-64-v4}"
+FEATURES="${FEATURES:-cuda,syzygy}"
+DATAGEN_FEATURES="${DATAGEN_FEATURES:-syzygy}"
 NNUE_FILE="${NNUE_FILE:-}"
+NNUE_LIST="${NNUE_LIST:-}"
 SMALL_NNUE_FILE="${SMALL_NNUE_FILE:-}"
+WEIGHTS_FILE="${WEIGHTS_FILE:-}"
+SYZYGY_DIR="${SYZYGY_DIR:-}"
 EPD_FILE="${EPD_FILE:-}"
+GPU_ID="${GPU_ID:-0}"
+
 BENCH_POSITIONS="${BENCH_POSITIONS:-16}"
-BENCH_NODES="${BENCH_NODES:-500000}"
+BENCH_NODES="${BENCH_NODES:-400000}"
+SMP_THREADS="${SMP_THREADS:-8}"
+SMP_HASH="${SMP_HASH:-256}"
+SMP_POSITIONS="${SMP_POSITIONS:-8}"
+SMP_NODES="${SMP_NODES:-600000}"
+HYBRID_THREADS="${HYBRID_THREADS:-4}"
+HYBRID_HASH="${HYBRID_HASH:-128}"
+HYBRID_POSITIONS="${HYBRID_POSITIONS:-8}"
+HYBRID_NODES="${HYBRID_NODES:-150000}"
+
+DATAGEN_POSITIONS="${DATAGEN_POSITIONS:-4000}"
+DATAGEN_THREADS="${DATAGEN_THREADS:-4}"
+BUILD_DATAGEN="${BUILD_DATAGEN:-1}"
+
 OUT_BIN="${OUT_BIN:-}"
 OUT_DATAGEN_BIN="${OUT_DATAGEN_BIN:-}"
-BUILD_DATAGEN="${BUILD_DATAGEN:-0}"
 CARGO_EXTRA_ARGS="${CARGO_EXTRA_ARGS:-}"
-
 PGO_INST_LTO="${PGO_INST_LTO:-thin}"
 PGO_LTO="${PGO_LTO:-fat}"
 
-if [[ -z "$NNUE_FILE" ]]; then
-    echo "[pgo] warning: NNUE_FILE is unset; FNNUE006 deep-head / VNNI paths will NOT be profiled hot." >&2
-    echo "[pgo] warning: pass NNUE_FILE=/path/to/net.fnnue (and optionally SMALL_NNUE_FILE=...) for full NNUE PGO coverage." >&2
-elif [[ ! -f "$NNUE_FILE" ]]; then
-    echo "error: NNUE_FILE not found: $NNUE_FILE" >&2
-    exit 1
+usage() {
+    cat <<'EOF'
+Usage: scripts/build_pgo.sh [options]
+
+Options:
+  --target-cpu <cpu>          LLVM target-cpu (default: x86-64-v4; e.g. x86-64-v3, native)
+  --features <csv>            Cargo features for finn (default: cuda,syzygy; empty for none)
+  --datagen-features <csv>    Cargo features for finn-datagen (default: syzygy)
+  --nnue <path>               Primary .fnnue network for AbOnly and datagen profiling
+  --nnue-list <p1,p2,...>     Comma-separated .fnnue list to profile multiple L1 widths
+  --small-nnue <path>         Optional small .fnnue network for dual-net profiling
+  --weights <path>            Optional .finn GPU oracle weights for AbPrimary corpus 3
+  --syzygy <dir>              Optional Syzygy 3-4-5 tablebase directory
+  --epd <path>                Optional EPD positions file for UCI profiling
+  --gpu <id>                  GPU index for AbPrimary corpus 3 (default: 0)
+  --bench-positions <n>       Positions per AbOnly 1T network (default: 16)
+  --bench-nodes <n>           Nodes per AbOnly 1T position (default: 400000)
+  --smp-threads <n>           Threads for AbOnly Lazy-SMP corpus 2 (default: 8)
+  --smp-hash <mb>             Hash MB for AbOnly Lazy-SMP corpus 2 (default: 256)
+  --hybrid-threads <n>        Threads for AbPrimary GPU corpus 3 (default: 4)
+  --datagen-positions <n>     Positions for standalone finn-datagen corpus 4 (default: 4000)
+  --datagen-threads <n>       Threads for standalone finn-datagen corpus 4 (default: 4)
+  --out-bin <path>            Copy final finn binary to this path
+  --out-datagen-bin <path>    Copy final finn-datagen binary to this path
+  --lto <thin|fat>            Final stage CARGO_PROFILE_RELEASE_LTO (default: fat)
+  --skip-datagen              Build only finn (skip separate finn-datagen PGO build)
+  -h, --help                  Show this help text
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target-cpu) TARGET_CPU="$2"; shift 2 ;;
+        --features) FEATURES="$2"; shift 2 ;;
+        --datagen-features) DATAGEN_FEATURES="$2"; shift 2 ;;
+        --nnue) NNUE_FILE="$2"; shift 2 ;;
+        --nnue-list) NNUE_LIST="$2"; shift 2 ;;
+        --small-nnue) SMALL_NNUE_FILE="$2"; shift 2 ;;
+        --weights) WEIGHTS_FILE="$2"; shift 2 ;;
+        --syzygy) SYZYGY_DIR="$2"; shift 2 ;;
+        --epd) EPD_FILE="$2"; shift 2 ;;
+        --gpu) GPU_ID="$2"; shift 2 ;;
+        --bench-positions) BENCH_POSITIONS="$2"; shift 2 ;;
+        --bench-nodes) BENCH_NODES="$2"; shift 2 ;;
+        --smp-threads) SMP_THREADS="$2"; shift 2 ;;
+        --smp-hash) SMP_HASH="$2"; shift 2 ;;
+        --hybrid-threads) HYBRID_THREADS="$2"; shift 2 ;;
+        --datagen-positions) DATAGEN_POSITIONS="$2"; shift 2 ;;
+        --datagen-threads) DATAGEN_THREADS="$2"; shift 2 ;;
+        --out-bin) OUT_BIN="$2"; shift 2 ;;
+        --out-datagen-bin) OUT_DATAGEN_BIN="$2"; shift 2 ;;
+        --lto) PGO_LTO="$2"; shift 2 ;;
+        --skip-datagen) BUILD_DATAGEN="0"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+NNUE_ARRAY=()
+if [[ -n "$NNUE_LIST" ]]; then
+    IFS=',' read -r -a _raw_nnues <<< "$NNUE_LIST"
+    for item in "${_raw_nnues[@]}"; do
+        if [[ -n "$item" ]]; then
+            NNUE_ARRAY+=("$item")
+        fi
+    done
+fi
+if [[ -n "$NNUE_FILE" ]]; then
+    _seen=0
+    for item in "${NNUE_ARRAY[@]}"; do
+        if [[ "$item" == "$NNUE_FILE" ]]; then
+            _seen=1
+            break
+        fi
+    done
+    if [[ "$_seen" -eq 0 ]]; then
+        NNUE_ARRAY=("$NNUE_FILE" "${NNUE_ARRAY[@]}")
+    fi
 fi
 
+for net in "${NNUE_ARRAY[@]}"; do
+    if [[ ! -f "$net" ]]; then
+        echo "error: NNUE file not found: $net" >&2
+        exit 1
+    fi
+done
+if [[ "${#NNUE_ARRAY[@]}" -eq 0 ]]; then
+    echo "[pgo] warning: no NNUE file provided; FNNUE006 deep-head / VNNI paths will not be profiled hot." >&2
+fi
 if [[ -n "$SMALL_NNUE_FILE" && ! -f "$SMALL_NNUE_FILE" ]]; then
     echo "error: SMALL_NNUE_FILE not found: $SMALL_NNUE_FILE" >&2
+    exit 1
+fi
+if [[ -n "$WEIGHTS_FILE" && ! -f "$WEIGHTS_FILE" ]]; then
+    echo "error: WEIGHTS_FILE not found: $WEIGHTS_FILE" >&2
+    exit 1
+fi
+if [[ -n "$EPD_FILE" && ! -f "$EPD_FILE" ]]; then
+    echo "error: EPD_FILE not found: $EPD_FILE" >&2
     exit 1
 fi
 
@@ -39,9 +155,8 @@ find_llvm_profdata() {
         command -v llvm-profdata
         return 0
     fi
-    local sysroot
+    local sysroot cand
     sysroot="$(rustc --print sysroot)"
-    local cand
     cand="$(find "$sysroot/lib/rustlib" -maxdepth 4 -name 'llvm-profdata' -type f 2>/dev/null | head -n 1 || true)"
     if [[ -n "$cand" ]]; then
         echo "$cand"
@@ -58,34 +173,65 @@ cleanup() {
 }
 trap cleanup EXIT
 
-PROF_RAW_DIR="$PGO_DIR/raw"
-PROF_MERGED="$PGO_DIR/merged.profdata"
+PROF_FINN_RAW="$PGO_DIR/raw_finn"
+PROF_FINN_MERGED="$PGO_DIR/finn.profdata"
+PROF_DG_RAW="$PGO_DIR/raw_datagen"
+PROF_DG_MERGED="$PGO_DIR/datagen.profdata"
 INST_TARGET_DIR="$PGO_DIR/target_inst"
-mkdir -p "$PROF_RAW_DIR"
+mkdir -p "$PROF_FINN_RAW" "$PROF_DG_RAW"
 
-echo "[pgo] stage 1/4: building instrumented finn (target-cpu=$TARGET_CPU, lto=$PGO_INST_LTO)"
+FINN_FEAT_ARGS=()
+if [[ -n "$FEATURES" ]]; then
+    FINN_FEAT_ARGS=(--features "$FEATURES")
+fi
+DG_FEAT_ARGS=()
+if [[ -n "$DATAGEN_FEATURES" ]]; then
+    DG_FEAT_ARGS=(--features "$DATAGEN_FEATURES")
+fi
+
+run_uci_corpus() {
+    local bin_path="$1"
+    local search_mode="$2"
+    local threads="$3"
+    local hash_mb="$4"
+    local n_pos="$5"
+    local nodes="$6"
+    local nnue_path="$7"
+    local weights_path="$8"
+    local corpus_tag="$9"
+
+    LLVM_PROFILE_FILE="${PROF_FINN_RAW}/${corpus_tag}_%p_%m.profraw" \
+    CUDA_VISIBLE_DEVICES="${GPU_ID}" \
+    python3 - \
+        "$bin_path" "$search_mode" "$threads" "$hash_mb" "$n_pos" "$nodes" \
+        "$nnue_path" "$SMALL_NNUE_FILE" "$weights_path" "$SYZYGY_DIR" "$EPD_FILE" <<'PY'
+import subprocess
+import sys
+
 (
-    cd "$REPO_ROOT"
-    # shellcheck disable=SC2086
-    CARGO_TARGET_DIR="$INST_TARGET_DIR" \
-    CARGO_PROFILE_RELEASE_LTO="$PGO_INST_LTO" \
-    RUSTFLAGS="-C target-cpu=$TARGET_CPU -C profile-generate=$PROF_RAW_DIR" \
-        cargo build --release -p finn-uci --bin finn $CARGO_EXTRA_ARGS --quiet
-)
-
-INST_BIN="$INST_TARGET_DIR/release/finn"
-
-echo "[pgo] stage 2/4: collecting profile over $BENCH_POSITIONS positions (${BENCH_NODES} nodes each)"
-python3 - "$INST_BIN" "$BENCH_POSITIONS" "$BENCH_NODES" "$NNUE_FILE" "$SMALL_NNUE_FILE" "$EPD_FILE" <<'PY'
-import subprocess, sys
-
-inst_bin, n_pos, nodes, nnue, small_nnue, epd = (
+    bin_path,
+    search_mode,
+    threads,
+    hash_mb,
+    n_pos,
+    nodes,
+    nnue,
+    small_nnue,
+    weights,
+    syzygy,
+    epd,
+) = (
     sys.argv[1],
-    int(sys.argv[2]),
+    sys.argv[2],
     int(sys.argv[3]),
-    sys.argv[4],
-    sys.argv[5],
-    sys.argv[6],
+    int(sys.argv[4]),
+    int(sys.argv[5]),
+    int(sys.argv[6]),
+    sys.argv[7],
+    sys.argv[8],
+    sys.argv[9],
+    sys.argv[10],
+    sys.argv[11],
 )
 
 fallback_fens = [
@@ -108,19 +254,20 @@ fallback_fens = [
 ]
 
 if epd:
-    with open(epd, "r", encoding="utf-8") as f:
-        fens = [line.strip().split(";")[0].strip() for _, line in zip(range(n_pos), f) if line.strip()]
+    with open(epd, "r", encoding="utf-8") as fh:
+        fens = [line.strip().split(";")[0].strip() for _, line in zip(range(n_pos), fh) if line.strip()]
 else:
     fens = fallback_fens[:n_pos]
 
 proc = subprocess.Popen(
-    [inst_bin],
+    [bin_path],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     text=True,
     bufsize=1,
 )
+assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
 def send(cmd: str) -> None:
     proc.stdin.write(cmd + "\n")
@@ -134,13 +281,18 @@ def wait_for(prefix: str) -> None:
 
 send("uci")
 wait_for("uciok")
-send("setoption name SearchMode value AbOnly")
-send("setoption name Threads value 1")
-send("setoption name Hash value 8")
+send(f"setoption name SearchMode value {search_mode}")
+send(f"setoption name Threads value {threads}")
+send(f"setoption name Hash value {hash_mb}")
 if nnue:
     send(f"setoption name NnueFile value {nnue}")
 if small_nnue:
     send(f"setoption name SmallNnueFile value {small_nnue}")
+if syzygy:
+    send(f"setoption name SyzygyPath value {syzygy}")
+if search_mode == "AbPrimary" and weights:
+    send(f"setoption name WeightsFile value {weights}")
+    send("setoption name GPUs value 0")
 send("ucinewgame")
 send("isready")
 wait_for("readyok")
@@ -151,44 +303,137 @@ for fen in fens:
     wait_for("bestmove")
 
 send("quit")
-rc = proc.wait(timeout=10)
+rc = proc.wait(timeout=15)
 if rc != 0:
     sys.stderr.write(proc.stderr.read())
     sys.exit(rc)
 PY
+}
 
-echo "[pgo] stage 3/4: merging profiles via $LLVM_PROFDATA"
-"$LLVM_PROFDATA" merge -o "$PROF_MERGED" "$PROF_RAW_DIR"
+echo "[pgo] stage 1/4: building instrumented finn (target-cpu=${TARGET_CPU}, features=${FEATURES:-none}, lto=${PGO_INST_LTO})"
+(
+    cd "$REPO_ROOT"
+    # shellcheck disable=SC2086
+    CARGO_TARGET_DIR="$INST_TARGET_DIR" \
+    CARGO_PROFILE_RELEASE_LTO="$PGO_INST_LTO" \
+    RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C profile-generate=${PROF_FINN_RAW}" \
+        cargo build --release -p finn-uci --bin finn "${FINN_FEAT_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
+)
+INST_FINN="$INST_TARGET_DIR/release/finn"
 
-BIN_ARGS=(--bin finn)
-if [[ "$BUILD_DATAGEN" == "1" ]]; then
-    BIN_ARGS+=(--bin finn-datagen)
-    echo "[pgo] stage 4/4: building PGO-optimized finn + finn-datagen (target-cpu=$TARGET_CPU, lto=$PGO_LTO)"
+echo "[pgo] stage 2/4: collecting 3 UCI corpora for finn"
+if [[ "${#NNUE_ARRAY[@]}" -gt 0 ]]; then
+    idx=0
+    for net in "${NNUE_ARRAY[@]}"; do
+        echo "[pgo]   corpus 1.${idx}: AbOnly 1T (${BENCH_POSITIONS} pos x ${BENCH_NODES} nodes, nnue=$(basename "$net"))"
+        run_uci_corpus "$INST_FINN" "AbOnly" 1 16 "$BENCH_POSITIONS" "$BENCH_NODES" "$net" "" "c1_ab1t_${idx}"
+        idx=$(( idx + 1 ))
+    done
+    PRIMARY_NNUE="${NNUE_ARRAY[0]}"
 else
-    echo "[pgo] stage 4/4: building PGO-optimized finn (target-cpu=$TARGET_CPU, lto=$PGO_LTO)"
+    echo "[pgo]   corpus 1: AbOnly 1T bootstrap (${BENCH_POSITIONS} pos x ${BENCH_NODES} nodes)"
+    run_uci_corpus "$INST_FINN" "AbOnly" 1 16 "$BENCH_POSITIONS" "$BENCH_NODES" "" "" "c1_ab1t_boot"
+    PRIMARY_NNUE=""
 fi
+
+echo "[pgo]   corpus 2: AbOnly Lazy-SMP (Threads=${SMP_THREADS}, Hash=${SMP_HASH}MB, ${SMP_POSITIONS} pos x ${SMP_NODES} nodes)"
+run_uci_corpus "$INST_FINN" "AbOnly" "$SMP_THREADS" "$SMP_HASH" "$SMP_POSITIONS" "$SMP_NODES" "$PRIMARY_NNUE" "" "c2_smp"
+
+if [[ -n "$WEIGHTS_FILE" && ",${FEATURES}," == *",cuda,"* ]]; then
+    echo "[pgo]   corpus 3: AbPrimary GPU-Oracle (Threads=${HYBRID_THREADS}, Hash=${HYBRID_HASH}MB, weights=$(basename "$WEIGHTS_FILE"))"
+    run_uci_corpus "$INST_FINN" "AbPrimary" "$HYBRID_THREADS" "$HYBRID_HASH" "$HYBRID_POSITIONS" "$HYBRID_NODES" "$PRIMARY_NNUE" "$WEIGHTS_FILE" "c3_hybrid"
+else
+    echo "[pgo]   corpus 3: skipped AbPrimary GPU-Oracle (pass --weights <file.finn> with cuda feature to enable)"
+fi
+
+echo "[pgo] stage 3/4: merging finn profiles -> ${PROF_FINN_MERGED}"
+"$LLVM_PROFDATA" merge -o "$PROF_FINN_MERGED" "$PROF_FINN_RAW"
+
+echo "[pgo] stage 4/4: building PGO-optimized finn (target-cpu=${TARGET_CPU}, features=${FEATURES:-none}, lto=${PGO_LTO})"
 (
     cd "$REPO_ROOT"
     # shellcheck disable=SC2086
     CARGO_PROFILE_RELEASE_LTO="$PGO_LTO" \
-    RUSTFLAGS="-C target-cpu=$TARGET_CPU -C profile-use=$PROF_MERGED -C llvm-args=-pgo-warn-missing-function" \
-        cargo build --release -p finn-uci "${BIN_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
+    RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C profile-use=${PROF_FINN_MERGED} -C llvm-args=-pgo-warn-missing-function" \
+        cargo build --release -p finn-uci --bin finn "${FINN_FEAT_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
 )
 
 FINAL_BIN="$REPO_ROOT/target/release/finn"
 if [[ -n "$OUT_BIN" ]]; then
+    mkdir -p "$(dirname "$OUT_BIN")"
     cp "$FINAL_BIN" "$OUT_BIN"
-    echo "[pgo] wrote $OUT_BIN"
+    echo "[pgo] wrote ${OUT_BIN}"
 else
-    echo "[pgo] built $FINAL_BIN"
+    echo "[pgo] built ${FINAL_BIN}"
 fi
 
 if [[ "$BUILD_DATAGEN" == "1" ]]; then
+    echo "[pgo] datagen 1/4: building instrumented finn-datagen (target-cpu=${TARGET_CPU}, features=${DATAGEN_FEATURES:-none})"
+    (
+        cd "$REPO_ROOT"
+        # shellcheck disable=SC2086
+        CARGO_TARGET_DIR="$INST_TARGET_DIR" \
+        CARGO_PROFILE_RELEASE_LTO="$PGO_INST_LTO" \
+        RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C profile-generate=${PROF_DG_RAW}" \
+            cargo build --release -p finn-uci --bin finn-datagen "${DG_FEAT_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
+    )
+    INST_DG="$INST_TARGET_DIR/release/finn-datagen"
+    DG_SCRATCH="$PGO_DIR/dg_out"
+    mkdir -p "$DG_SCRATCH/npy" "$DG_SCRATCH/pol"
+
+    DG_ARGS=(
+        --arch v6
+        --npy-dir "$DG_SCRATCH/npy"
+        --policy-npy-dir "$DG_SCRATCH/pol"
+        --shard-prefix "pgo_dg"
+        --shard-size 4096
+        --policy-shard-size 4096
+        --threads "$DATAGEN_THREADS"
+        --positions "$DATAGEN_POSITIONS"
+        --soft-fast-nodes 1500
+        --fast-nodes 2500
+        --soft-deep-nodes 4500
+        --deep-nodes 7500
+        --full-prob-pct 20
+        --save-fast
+        --policy-prob-pct 40
+        --dfrc-pct 45
+        --random-plies 8
+        --no-pin
+        --seed 20261225
+    )
+    if [[ -n "$PRIMARY_NNUE" ]]; then
+        DG_ARGS+=(--nnue "$PRIMARY_NNUE")
+    fi
+    if [[ -n "$SMALL_NNUE_FILE" ]]; then
+        DG_ARGS+=(--small-nnue "$SMALL_NNUE_FILE")
+    fi
+    if [[ -n "$SYZYGY_DIR" && -d "$SYZYGY_DIR" ]]; then
+        DG_ARGS+=(--syzygy "$SYZYGY_DIR")
+    fi
+
+    echo "[pgo] datagen 2/4: collecting corpus 4 (${DATAGEN_POSITIONS} positions x ${DATAGEN_THREADS} threads)"
+    LLVM_PROFILE_FILE="${PROF_DG_RAW}/c4_datagen_%p_%m.profraw" \
+        "$INST_DG" "${DG_ARGS[@]}" >/dev/null
+
+    echo "[pgo] datagen 3/4: merging separate datagen profile -> ${PROF_DG_MERGED}"
+    "$LLVM_PROFDATA" merge -o "$PROF_DG_MERGED" "$PROF_DG_RAW"
+
+    echo "[pgo] datagen 4/4: building PGO-optimized finn-datagen (target-cpu=${TARGET_CPU}, features=${DATAGEN_FEATURES:-none}, lto=${PGO_LTO})"
+    (
+        cd "$REPO_ROOT"
+        # shellcheck disable=SC2086
+        CARGO_PROFILE_RELEASE_LTO="$PGO_LTO" \
+        RUSTFLAGS="-C target-cpu=${TARGET_CPU} -C profile-use=${PROF_DG_MERGED} -C llvm-args=-pgo-warn-missing-function" \
+            cargo build --release -p finn-uci --bin finn-datagen "${DG_FEAT_ARGS[@]}" $CARGO_EXTRA_ARGS --quiet
+    )
+
     FINAL_DATAGEN_BIN="$REPO_ROOT/target/release/finn-datagen"
     if [[ -n "$OUT_DATAGEN_BIN" ]]; then
+        mkdir -p "$(dirname "$OUT_DATAGEN_BIN")"
         cp "$FINAL_DATAGEN_BIN" "$OUT_DATAGEN_BIN"
-        echo "[pgo] wrote $OUT_DATAGEN_BIN"
+        echo "[pgo] wrote ${OUT_DATAGEN_BIN}"
     else
-        echo "[pgo] built $FINAL_DATAGEN_BIN"
+        echo "[pgo] built ${FINAL_DATAGEN_BIN}"
     fi
 fi
