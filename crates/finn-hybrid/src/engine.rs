@@ -15,7 +15,7 @@ use finn_core::{
     Move, MoveList, POLICY_SIZE, Position, SyzygyTablebase, TbOutcome, encode_position_planes,
     move_to_policy_idx,
 };
-use finn_gpu::{EvalBackend, EvalOut, PLANE_STRIDE};
+use finn_gpu::{EvalBackend, EvalOut, PLANE_STRIDE, POLICY_TOPK, PolicyTopK};
 use finn_mcgs::{
     BP_SCALE, BoundKind, FLAG_TIER2_DONE, McgsSearch, NodeId, PRIOR_Q15_SCALE, PathStep,
     SelectOutcome, SelectScratch, UNPROBED_CP,
@@ -37,6 +37,262 @@ const WATCHDOG_INITIAL_VISITS: u32 = 16;
 const WATCHDOG_MAX_DEPTH: u8 = 12;
 
 type DisagreeLogHandle = Arc<Mutex<BufWriter<File>>>;
+
+/// Runtime-tunable soft-time management multipliers (`FINN_TM_PARAMS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TmParams {
+    node_base: f32,
+    node_scale: f32,
+    fall_gain: f32,
+    instab_gain: f32,
+    max_mult: f32,
+}
+
+impl Default for TmParams {
+    fn default() -> Self {
+        Self {
+            node_base: 1.21,
+            node_scale: 1.80,
+            fall_gain: 11.0,
+            instab_gain: 0.50,
+            max_mult: 2.50,
+        }
+    }
+}
+
+impl TmParams {
+    fn parse(raw: &str) -> Self {
+        let mut p = Self::default();
+        for item in raw.split(',') {
+            if let Some((k, v)) = item.trim().split_once('=') {
+                let k = k.trim();
+                let Ok(x) = v.trim().parse::<f32>() else {
+                    continue;
+                };
+                if !x.is_finite() {
+                    continue;
+                }
+                match k {
+                    "tm_node_base" | "node_base" => p.node_base = x.clamp(0.80, 1.60),
+                    "tm_node_scale" | "node_scale" => p.node_scale = x.clamp(0.50, 3.50),
+                    "tm_fall_gain" | "fall_gain" => p.fall_gain = x.clamp(0.0, 30.0),
+                    "tm_instab_gain" | "instab_gain" => p.instab_gain = x.clamp(0.0, 1.50),
+                    "tm_max_mult" | "max_mult" => p.max_mult = x.clamp(1.0, 4.0),
+                    _ => {}
+                }
+            }
+        }
+        p
+    }
+
+    fn from_env() -> Self {
+        match std::env::var("FINN_TM_PARAMS") {
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Self::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadBest {
+    best_move: Move,
+    score_cp: i32,
+    depth: u8,
+    is_mate: bool,
+    mate_plies: i16,
+}
+
+#[derive(Clone, Copy)]
+struct Tid0Tracker {
+    depth: u8,
+    prev_move: Move,
+    cur_score: i32,
+    prev_score: i32,
+    avg_score: f32,
+    best_node_frac: f32,
+    best_move_changes: f32,
+}
+
+impl Default for Tid0Tracker {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            prev_move: Move::NONE,
+            cur_score: 0,
+            prev_score: 0,
+            avg_score: 0.0,
+            best_node_frac: 0.50,
+            best_move_changes: 0.0,
+        }
+    }
+}
+
+fn compute_effective_soft_ms(
+    base_soft: u64,
+    hard_cap: Option<u64>,
+    tr: &Tid0Tracker,
+    tm: TmParams,
+) -> u64 {
+    let node_tm = if tr.depth >= 6 {
+        ((tm.node_base - tr.best_node_frac) * tm.node_scale).clamp(0.38, 2.15)
+    } else {
+        1.0
+    };
+    let fall = if tr.depth >= 5
+        && tr.cur_score.abs() < MATE_THRESHOLD
+        && tr.prev_score.abs() < MATE_THRESHOLD
+    {
+        let drop_prev = (tr.prev_score - tr.cur_score) as f32;
+        let drop_avg = tr.avg_score - (tr.cur_score as f32);
+        ((310.0 + tm.fall_gain * drop_prev + (0.5 * tm.fall_gain) * drop_avg) / 310.0)
+            .clamp(0.80, 1.65)
+    } else {
+        1.0
+    };
+    let instab = if tr.depth >= 5 {
+        (0.86 + tm.instab_gain * tr.best_move_changes).clamp(0.86, 1.75)
+    } else {
+        1.0
+    };
+    let score_swing = if tr.depth >= 5
+        && tr.cur_score.abs() < MATE_THRESHOLD
+        && tr.prev_score.abs() < MATE_THRESHOLD
+    {
+        let diff = (tr.cur_score - tr.prev_score).abs();
+        if diff >= 80 {
+            (1.12 + ((diff - 80) as f32 / 400.0)).min(1.40)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let mult = (node_tm * fall * instab * score_swing).clamp(0.32, tm.max_mult);
+    let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
+    hard_cap.map_or(dyn_ms, |h| dyn_ms.min(h))
+}
+
+fn select_voted_best(
+    slots: &[ThreadBest],
+    fallback_move: Move,
+) -> (ThreadBest, Vec<ThreadBest>) {
+    let mut valid: Vec<(usize, ThreadBest)> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.depth > 0 && t.best_move != Move::NONE)
+        .map(|(idx, &t)| (idx, t))
+        .collect();
+    if valid.is_empty() {
+        let fb = ThreadBest {
+            best_move: fallback_move,
+            score_cp: 0,
+            depth: 0,
+            is_mate: false,
+            mate_plies: 0,
+        };
+        return (fb, vec![fb]);
+    }
+
+    let max_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
+    // Winning proved mates take precedence when from tid 0 or near the deepest completed depth.
+    if let Some(&(_, best_win)) = valid
+        .iter()
+        .filter(|(tid, t)| {
+            t.is_mate && t.score_cp > 0 && (*tid == 0 || t.depth >= max_d.saturating_sub(2))
+        })
+        .min_by(|(ia, a), (ib, b)| {
+            a.mate_plies
+                .abs()
+                .cmp(&b.mate_plies.abs())
+                .then_with(|| b.depth.cmp(&a.depth))
+                .then_with(|| ia.cmp(ib))
+        })
+    {
+        return (best_win, vec![best_win]);
+    }
+
+    // If all valid threads see a forced loss, delay checkmate as long as possible.
+    if valid.iter().all(|(_, t)| t.is_mate && t.score_cp < 0) {
+        let best_delay = valid
+            .iter()
+            .max_by(|(ia, a), (ib, b)| {
+                a.mate_plies
+                    .abs()
+                    .cmp(&b.mate_plies.abs())
+                    .then_with(|| a.depth.cmp(&b.depth))
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|&(_, t)| t)
+            .unwrap();
+        return (best_delay, vec![best_delay]);
+    }
+
+    // Filter out forced-loss threads and shallow lagging threads (>2 plies behind max depth).
+    valid.retain(|(_, t)| !t.is_mate);
+    let max_nonmate_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
+    valid.retain(|(_, t)| t.depth >= max_nonmate_d.saturating_sub(2));
+    let min_score = valid.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
+    let min_d = valid.iter().map(|(_, t)| t.depth).min().unwrap_or(0);
+
+    // Weighted votes with linear depth scaling and exact 1.5x tid=0 weight (3 vs 2).
+    let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
+    for &(tid, t) in &valid {
+        let score_delta = (t.score_cp - min_score).clamp(0, 60) as i64;
+        let depth_bonus = (t.depth.saturating_sub(min_d) as i64) + 2;
+        let base_w = (score_delta + 12) * depth_bonus;
+        let w = if tid == 0 { base_w * 3 } else { base_w * 2 };
+        if let Some(entry) = votes.iter_mut().find(|(m, _, _)| *m == t.best_move) {
+            entry.1 = entry.1.saturating_add(w);
+            if t.depth > entry.2.depth || (t.depth == entry.2.depth && tid == 0) {
+                entry.2 = t;
+            }
+        } else {
+            votes.push((t.best_move, w, t));
+        }
+    }
+
+    votes.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.depth.cmp(&a.2.depth))
+            .then_with(|| b.2.score_cp.cmp(&a.2.score_cp))
+    });
+    let winner = votes[0].2;
+    let candidates: Vec<ThreadBest> = votes.into_iter().map(|(_, _, tb)| tb).collect();
+    (winner, candidates)
+}
+
+/// Allows soft-stop past `1.25 * eff_soft` when >=2 helpers agree on the same move at strictly deeper depth than tid=0.
+fn should_helper_consensus_soft_stop(
+    slots: &[ThreadBest],
+    elapsed_ms: u64,
+    eff_soft_ms: u64,
+) -> bool {
+    if slots.len() < 3 || eff_soft_ms == 0 {
+        return false;
+    }
+    let threshold_ms = eff_soft_ms.saturating_mul(5).div_ceil(4);
+    if elapsed_ms < threshold_ms {
+        return false;
+    }
+    let tid0_depth = slots[0].depth;
+    let mut counts: [(Move, u8); 16] = [(Move::NONE, 0); 16];
+    let mut unique = 0usize;
+    for t in &slots[1..] {
+        if t.best_move == Move::NONE || t.depth <= tid0_depth {
+            continue;
+        }
+        if let Some(entry) = counts[..unique].iter_mut().find(|(m, _)| *m == t.best_move) {
+            entry.1 = entry.1.saturating_add(1);
+            if entry.1 >= 2 {
+                return true;
+            }
+        } else if unique < counts.len() {
+            counts[unique] = (t.best_move, 1);
+            unique += 1;
+        }
+    }
+    false
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RootTimeContext {
@@ -1358,172 +1614,7 @@ impl HybridEngine {
     where
         F: FnMut(&SearchInfo),
     {
-        #[derive(Clone, Copy)]
-        struct ThreadBest {
-            best_move: Move,
-            score_cp: i32,
-            depth: u8,
-            is_mate: bool,
-            mate_plies: i16,
-        }
-
-        #[derive(Clone, Copy)]
-        struct Tid0Tracker {
-            depth: u8,
-            prev_move: Move,
-            cur_score: i32,
-            prev_score: i32,
-            avg_score: f32,
-            best_node_frac: f32,
-            best_move_changes: f32,
-        }
-
-        impl Default for Tid0Tracker {
-            fn default() -> Self {
-                Self {
-                    depth: 0,
-                    prev_move: Move::NONE,
-                    cur_score: 0,
-                    prev_score: 0,
-                    avg_score: 0.0,
-                    best_node_frac: 0.50,
-                    best_move_changes: 0.0,
-                }
-            }
-        }
-
-        fn compute_effective_soft_ms(
-            base_soft: u64,
-            hard_cap: Option<u64>,
-            tr: &Tid0Tracker,
-        ) -> u64 {
-            let node_tm = if tr.depth >= 6 {
-                ((1.21 - tr.best_node_frac) * 1.80).clamp(0.38, 2.15)
-            } else {
-                1.0
-            };
-            let fall = if tr.depth >= 5
-                && tr.cur_score.abs() < MATE_THRESHOLD
-                && tr.prev_score.abs() < MATE_THRESHOLD
-            {
-                let drop_prev = (tr.prev_score - tr.cur_score) as f32;
-                let drop_avg = tr.avg_score - (tr.cur_score as f32);
-                ((310.0 + 11.0 * drop_prev + 5.5 * drop_avg) / 310.0).clamp(0.80, 1.65)
-            } else {
-                1.0
-            };
-            let instab = if tr.depth >= 5 {
-                (0.86 + 0.50 * tr.best_move_changes).clamp(0.86, 1.75)
-            } else {
-                1.0
-            };
-            let score_swing = if tr.depth >= 5
-                && tr.cur_score.abs() < MATE_THRESHOLD
-                && tr.prev_score.abs() < MATE_THRESHOLD
-            {
-                let diff = (tr.cur_score - tr.prev_score).abs();
-                if diff >= 80 {
-                    (1.12 + ((diff - 80) as f32 / 400.0)).min(1.40)
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            };
-            let mult = (node_tm * fall * instab * score_swing).clamp(0.32, 2.50);
-            let dyn_ms = ((base_soft as f32) * mult).round().max(1.0) as u64;
-            hard_cap.map_or(dyn_ms, |h| dyn_ms.min(h))
-        }
-
-        fn select_voted_best(
-            slots: &[ThreadBest],
-            fallback_move: Move,
-        ) -> (ThreadBest, Vec<ThreadBest>) {
-            let mut valid: Vec<(usize, ThreadBest)> = slots
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.depth > 0 && t.best_move != Move::NONE)
-                .map(|(idx, &t)| (idx, t))
-                .collect();
-            if valid.is_empty() {
-                let fb = ThreadBest {
-                    best_move: fallback_move,
-                    score_cp: 0,
-                    depth: 0,
-                    is_mate: false,
-                    mate_plies: 0,
-                };
-                return (fb, vec![fb]);
-            }
-
-            let max_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
-            // Winning proved mates take precedence when from tid 0 or near the deepest completed depth.
-            if let Some(&(_, best_win)) = valid
-                .iter()
-                .filter(|(tid, t)| {
-                    t.is_mate && t.score_cp > 0 && (*tid == 0 || t.depth >= max_d.saturating_sub(2))
-                })
-                .min_by(|(ia, a), (ib, b)| {
-                    a.mate_plies
-                        .abs()
-                        .cmp(&b.mate_plies.abs())
-                        .then_with(|| b.depth.cmp(&a.depth))
-                        .then_with(|| ia.cmp(ib))
-                })
-            {
-                return (best_win, vec![best_win]);
-            }
-
-            // If all valid threads see a forced loss, delay checkmate as long as possible.
-            if valid.iter().all(|(_, t)| t.is_mate && t.score_cp < 0) {
-                let best_delay = valid
-                    .iter()
-                    .max_by(|(ia, a), (ib, b)| {
-                        a.mate_plies
-                            .abs()
-                            .cmp(&b.mate_plies.abs())
-                            .then_with(|| a.depth.cmp(&b.depth))
-                            .then_with(|| ib.cmp(ia))
-                    })
-                    .map(|&(_, t)| t)
-                    .unwrap();
-                return (best_delay, vec![best_delay]);
-            }
-
-            // Filter out forced-loss threads and shallow lagging threads (>2 plies behind max depth).
-            valid.retain(|(_, t)| !t.is_mate);
-            let max_nonmate_d = valid.iter().map(|(_, t)| t.depth).max().unwrap_or(0);
-            valid.retain(|(_, t)| t.depth >= max_nonmate_d.saturating_sub(2));
-            let min_score = valid.iter().map(|(_, t)| t.score_cp).min().unwrap_or(0);
-            let min_d = valid.iter().map(|(_, t)| t.depth).min().unwrap_or(0);
-
-            // Weighted votes across deep completed threads with non-linear depth scaling and 2x tid=0 weight.
-            let mut votes: Vec<(Move, i64, ThreadBest)> = Vec::new();
-            for &(tid, t) in &valid {
-                let score_delta = (t.score_cp - min_score).clamp(0, 60) as i64;
-                let depth_shift = t.depth.saturating_sub(min_d).min(3);
-                let base_w = (score_delta + 14) * (1i64 << depth_shift) * (t.depth as i64).max(1);
-                let w = if tid == 0 { base_w * 2 } else { base_w };
-                if let Some(entry) = votes.iter_mut().find(|(m, _, _)| *m == t.best_move) {
-                    entry.1 = entry.1.saturating_add(w);
-                    if t.depth > entry.2.depth || (t.depth == entry.2.depth && tid == 0) {
-                        entry.2 = t;
-                    }
-                } else {
-                    votes.push((t.best_move, w, t));
-                }
-            }
-
-            votes.sort_by(|a, b| {
-                b.1.cmp(&a.1)
-                    .then_with(|| b.2.depth.cmp(&a.2.depth))
-                    .then_with(|| b.2.score_cp.cmp(&a.2.score_cp))
-            });
-            let winner = votes[0].2;
-            let candidates: Vec<ThreadBest> = votes.into_iter().map(|(_, _, tb)| tb).collect();
-            (winner, candidates)
-        }
-
+        let tm_params = TmParams::from_env();
         let mut tier1_evals = 0u64;
         let mut tier2_evals = 0u64;
         let mut cache_hits = 0u64;
@@ -1535,7 +1626,7 @@ impl HybridEngine {
         let mut root_priors_vec: Vec<(Move, f32)> = Vec::new();
 
         // Zero-stall t=0ms cache probe: use cached root priors immediately if already warm;
-        // otherwise launch CPU AB immediately and let the async Blackwell feeder warm root + interior.
+        // otherwise launch CPU AB immediately and let the async GPU feeder warm root + interior.
         if use_gpu
             && let Some(cached) = self.cache.probe(root_pos.hash)
         {
@@ -1668,14 +1759,12 @@ impl HybridEngine {
         };
         let num_oracle_gpus = self.config.num_gpus.max(1).min(self.backend.num_gpus().max(1));
         let threads_per_gpu = threads.div_ceil(num_oracle_gpus);
-        let thread_batch_floor = if threads_per_gpu >= 8 {
-            256
-        } else if threads_per_gpu >= 4 {
-            128
-        } else {
-            64
-        };
-        let feeder_max_batch = self.config.max_batch_size.max(thread_batch_floor).min(256);
+        let thread_batch_floor = if threads_per_gpu >= 8 { 128 } else { 64 };
+        let feeder_max_batch = std::env::var("FINN_MAX_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 256))
+            .unwrap_or_else(|| self.config.max_batch_size.max(thread_batch_floor).min(256));
         let mut oracle_feeder_handles: Vec<thread::JoinHandle<()>> = Vec::new();
         if use_gpu {
             self.oracle.reset_queues();
@@ -1696,24 +1785,120 @@ impl HybridEngine {
                 let max_batch = feeder_max_batch;
 
                 oracle_feeder_handles.push(thread::spawn(move || {
-                    const MAX_INLINE_T2: usize = 8;
+                    struct PendingTier2 {
+                        pos: Position,
+                        depth: u8,
+                        hidden_slot: u32,
+                        is_root: bool,
+                        planes: Option<Vec<u8>>,
+                    }
+
+                    const T2_PENDING_CAP: usize = 64;
+                    let t2_max_batch = max_batch.min(32).max(1);
+                    let t2_fire_min = 16usize.min(t2_max_batch);
                     let mut planes_buf = vec![0u8; max_batch * PLANE_STRIDE];
                     let mut evals_buf = vec![EvalOut::default(); max_batch];
-                    let mut policy_buf = vec![0.0f32; max_batch * POLICY_SIZE];
-                    let mut t2_indices = [0usize; MAX_INLINE_T2];
-                    let mut t2_slots = [0u32; MAX_INLINE_T2];
-                    let mut t2_evals: Vec<EvalOut> = Vec::new();
-                    let mut t2_policy: Vec<f32> = Vec::new();
+                    let mut topk_buf = vec![PolicyTopK::default(); max_batch];
+                    let mut t2_pending: VecDeque<PendingTier2> = VecDeque::with_capacity(T2_PENDING_CAP);
+                    let mut t2_batch_items: Vec<PendingTier2> = Vec::with_capacity(t2_max_batch);
+                    let mut t2_slots = vec![0u32; t2_max_batch];
+                    let mut t2_evals = vec![EvalOut::default(); t2_max_batch];
+                    let mut t2_topk = vec![PolicyTopK::default(); t2_max_batch];
                     let need_t2_planes = backend.tier2_needs_planes();
-                    let mut t2_planes: Vec<u8> = Vec::new();
+                    let mut t2_planes: Vec<u8> = if need_t2_planes {
+                        vec![0u8; t2_max_batch * PLANE_STRIDE]
+                    } else {
+                        Vec::new()
+                    };
                     let mut priors_buf = Vec::with_capacity(64);
                     let mut batch: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
                     let mut extra: Vec<(Position, u8)> = Vec::with_capacity(max_batch);
                     let mut moves = MoveList::new();
 
+                    let flush_tier2 = |t2_pending: &mut VecDeque<PendingTier2>,
+                                       t2_batch_items: &mut Vec<PendingTier2>,
+                                       t2_slots: &mut [u32],
+                                       t2_planes: &mut [u8],
+                                       planes_dummy: &[u8],
+                                       t2_evals: &mut [EvalOut],
+                                       t2_topk: &mut [PolicyTopK],
+                                       moves: &mut MoveList,
+                                       priors_buf: &mut Vec<f32>| {
+                        let k = t2_pending.len().min(t2_max_batch);
+                        if k == 0 {
+                            return;
+                        }
+                        t2_batch_items.clear();
+                        for j in 0..k {
+                            let item = t2_pending.pop_front().expect("checked len");
+                            t2_slots[j] = item.hidden_slot;
+                            if need_t2_planes
+                                && let Some(ref pl) = item.planes
+                            {
+                                t2_planes[j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE]
+                                    .copy_from_slice(pl);
+                            }
+                            t2_batch_items.push(item);
+                        }
+                        let planes_arg = if need_t2_planes {
+                            &t2_planes[..k * PLANE_STRIDE]
+                        } else {
+                            &planes_dummy[..k * PLANE_STRIDE]
+                        };
+                        if backend
+                            .eval_tier2_refine_topk(
+                                gpu_id,
+                                &t2_slots[..k],
+                                planes_arg,
+                                k,
+                                &mut t2_evals[..k],
+                                &mut t2_topk[..k],
+                            )
+                            .is_ok()
+                        {
+                            t2_counter.fetch_add(k as u64, Ordering::Relaxed);
+                            for (j, item) in t2_batch_items.iter().enumerate() {
+                                let mut refined = t2_evals[j];
+                                refined.tier = 2;
+                                let (mv_slice, temp) = if item.is_root {
+                                    (root_moves_owned.as_slice(), root_policy_temp)
+                                } else {
+                                    moves.clear();
+                                    item.pos.generate_legal_moves(moves);
+                                    (moves.as_slice(), policy_temp)
+                                };
+                                let top_priors = softmax_legal_policy_topk(
+                                    &item.pos,
+                                    mv_slice,
+                                    &t2_topk[j],
+                                    temp,
+                                    priors_buf,
+                                );
+                                let v_cp = if oracle_btd_cp {
+                                    wdl_btd_to_cp(refined.wdl[0], refined.wdl[1], refined.wdl[2])
+                                } else {
+                                    wdl_q_to_cp((refined.wdl[0] - refined.wdl[2]).clamp(-1.0, 1.0))
+                                };
+                                oracle.store_with_depth(
+                                    item.pos.hash,
+                                    v_cp,
+                                    refined.uncertainty,
+                                    refined.policy_entropy,
+                                    2,
+                                    item.depth,
+                                    &top_priors,
+                                );
+                                if item.is_root {
+                                    cache.store(item.pos.hash, refined, top_priors);
+                                }
+                            }
+                        }
+                    };
+
                     // 1. Warm root (and top uncached children while search is active) ordered by tt_move + NNUE.
                     if gpu_id == 0 {
-                        let mut warm_positions: Vec<(Position, bool)> = Vec::with_capacity(16);
+                        let warm_cap = max_batch.min(16);
+                        let mut warm_positions: Vec<(Position, bool)> = Vec::with_capacity(warm_cap);
                         if oracle.probe(root_pos_copy.hash).is_none() {
                             let dst: &mut [u8; PLANE_STRIDE] = (&mut planes_buf[..PLANE_STRIDE])
                                 .try_into()
@@ -1751,7 +1936,7 @@ impl HybridEngine {
                             let mut child_hist: Vec<Position> =
                                 Vec::with_capacity(root_hist_owned.len() + 1);
                             for &(_, child) in &scored_children {
-                                if warm_positions.len() >= 16 {
+                                if warm_positions.len() >= warm_cap {
                                     break;
                                 }
                                 if oracle.probe(child.hash).is_some() {
@@ -1772,84 +1957,19 @@ impl HybridEngine {
                         let b_len = warm_positions.len();
                         if b_len > 0
                             && backend
-                                .eval_tier1_batch(
+                                .eval_tier1_topk(
                                     gpu_id,
                                     &planes_buf[..b_len * PLANE_STRIDE],
                                     b_len,
                                     &mut evals_buf[..b_len],
-                                    &mut policy_buf[..b_len * POLICY_SIZE],
+                                    &mut topk_buf[..b_len],
                                 )
                                 .is_ok()
                         {
                             t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
-                            if oracle_tier2_enabled && !stop_flag.load(Ordering::Acquire) {
-                                // Warmup batch contains root and top depth-15 children.
-                                let mut k = 0usize;
-                                for i in 0..b_len {
-                                    let e = evals_buf[i];
-                                    if (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
-                                        && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
-                                    {
-                                        t2_indices[k] = i;
-                                        t2_slots[k] = e.hidden_slot;
-                                        k += 1;
-                                        if k >= MAX_INLINE_T2 {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if k > 0 {
-                                    if t2_evals.is_empty() {
-                                        t2_evals.resize(MAX_INLINE_T2, EvalOut::default());
-                                        t2_policy.resize(MAX_INLINE_T2 * POLICY_SIZE, 0.0);
-                                        if need_t2_planes {
-                                            t2_planes.resize(MAX_INLINE_T2 * PLANE_STRIDE, 0);
-                                        }
-                                    }
-                                    if need_t2_planes {
-                                        for (j, &idx) in t2_indices[..k].iter().enumerate() {
-                                            t2_planes[j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE]
-                                                .copy_from_slice(
-                                                    &planes_buf[idx * PLANE_STRIDE
-                                                        ..(idx + 1) * PLANE_STRIDE],
-                                                );
-                                        }
-                                    }
-                                    // CUDA reads hidden states from VRAM ring; pass existing slice to satisfy batch validation.
-                                    let planes_arg = if need_t2_planes {
-                                        &t2_planes[..k * PLANE_STRIDE]
-                                    } else {
-                                        &planes_buf[..k * PLANE_STRIDE]
-                                    };
-                                    if backend
-                                        .eval_tier2_refine(
-                                            gpu_id,
-                                            &t2_slots[..k],
-                                            planes_arg,
-                                            k,
-                                            &mut t2_evals[..k],
-                                            &mut t2_policy[..k * POLICY_SIZE],
-                                        )
-                                        .is_ok()
-                                    {
-                                        t2_counter.fetch_add(k as u64, Ordering::Relaxed);
-                                        for j in 0..k {
-                                            let idx = t2_indices[j];
-                                            let mut refined = t2_evals[j];
-                                            refined.tier = 2;
-                                            evals_buf[idx] = refined;
-                                            policy_buf[idx * POLICY_SIZE..(idx + 1) * POLICY_SIZE]
-                                                .copy_from_slice(
-                                                    &t2_policy
-                                                        [j * POLICY_SIZE..(j + 1) * POLICY_SIZE],
-                                                );
-                                        }
-                                    }
-                                }
-                            }
+                            // Publish ALL warmup Tier-1 hits immediately before queueing Tier-2.
                             for (i, &(pos, is_root)) in warm_positions.iter().enumerate() {
                                 let e = evals_buf[i];
-                                let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
                                 let (mv_slice, temp) = if is_root {
                                     (root_moves_owned.as_slice(), root_policy_temp)
                                 } else {
@@ -1857,8 +1977,13 @@ impl HybridEngine {
                                     pos.generate_legal_moves(&mut moves);
                                     (moves.as_slice(), policy_temp)
                                 };
-                                let top_priors =
-                                    softmax_legal_policy(&pos, mv_slice, p_slice, temp, &mut priors_buf);
+                                let top_priors = softmax_legal_policy_topk(
+                                    &pos,
+                                    mv_slice,
+                                    &topk_buf[i],
+                                    temp,
+                                    &mut priors_buf,
+                                );
                                 let v_cp = if oracle_btd_cp {
                                     wdl_btd_to_cp(e.wdl[0], e.wdl[1], e.wdl[2])
                                 } else {
@@ -1876,6 +2001,23 @@ impl HybridEngine {
                                 if is_root || i <= 8 {
                                     cache.store(pos.hash, e, top_priors);
                                 }
+                                if oracle_tier2_enabled
+                                    && t2_pending.len() < T2_PENDING_CAP
+                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
+                                    && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
+                                    && !t2_pending.iter().any(|p| p.pos.hash == pos.hash)
+                                {
+                                    let saved_planes = need_t2_planes.then(|| {
+                                        planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE].to_vec()
+                                    });
+                                    t2_pending.push_back(PendingTier2 {
+                                        pos,
+                                        depth: 15,
+                                        hidden_slot: e.hidden_slot,
+                                        is_root,
+                                        planes: saved_planes,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1892,6 +2034,23 @@ impl HybridEngine {
                             max_batch,
                         );
                         if batch.is_empty() {
+                            if oracle_tier2_enabled
+                                && !t2_pending.is_empty()
+                                && !stop_flag.load(Ordering::Acquire)
+                            {
+                                flush_tier2(
+                                    &mut t2_pending,
+                                    &mut t2_batch_items,
+                                    &mut t2_slots,
+                                    &mut t2_planes,
+                                    &planes_buf,
+                                    &mut t2_evals,
+                                    &mut t2_topk,
+                                    &mut moves,
+                                    &mut priors_buf,
+                                );
+                                continue;
+                            }
                             oracle.update_backpressure(num_threads, gpu_id, num_oracle_gpus);
                             thread::sleep(Duration::from_micros(50));
                             continue;
@@ -1930,12 +2089,12 @@ impl HybridEngine {
                             encode_position_planes(std::slice::from_ref(pos), dst);
                         }
                         if backend
-                            .eval_tier1_batch(
+                            .eval_tier1_topk(
                                 gpu_id,
                                 &planes_buf[..b_len * PLANE_STRIDE],
                                 b_len,
                                 &mut evals_buf[..b_len],
-                                &mut policy_buf[..b_len * POLICY_SIZE],
+                                &mut topk_buf[..b_len],
                             )
                             .is_err()
                         {
@@ -1945,79 +2104,15 @@ impl HybridEngine {
                             break;
                         }
                         t1_counter.fetch_add(b_len as u64, Ordering::Relaxed);
-                        if oracle_tier2_enabled {
-                            let mut k = 0usize;
-                            for (i, (pos, depth)) in batch.iter().enumerate() {
-                                let is_root = pos.hash == root_pos_copy.hash;
-                                let e = evals_buf[i];
-                                if (is_root || *depth >= 7)
-                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
-                                    && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
-                                {
-                                    t2_indices[k] = i;
-                                    t2_slots[k] = e.hidden_slot;
-                                    k += 1;
-                                    if k >= MAX_INLINE_T2 {
-                                        break;
-                                    }
-                                }
-                            }
-                            if k > 0 {
-                                if t2_evals.is_empty() {
-                                    t2_evals.resize(MAX_INLINE_T2, EvalOut::default());
-                                    t2_policy.resize(MAX_INLINE_T2 * POLICY_SIZE, 0.0);
-                                    if need_t2_planes {
-                                        t2_planes.resize(MAX_INLINE_T2 * PLANE_STRIDE, 0);
-                                    }
-                                }
-                                if need_t2_planes {
-                                    for (j, &idx) in t2_indices[..k].iter().enumerate() {
-                                        t2_planes[j * PLANE_STRIDE..(j + 1) * PLANE_STRIDE]
-                                            .copy_from_slice(
-                                                &planes_buf
-                                                    [idx * PLANE_STRIDE..(idx + 1) * PLANE_STRIDE],
-                                            );
-                                    }
-                                }
-                                let planes_arg = if need_t2_planes {
-                                    &t2_planes[..k * PLANE_STRIDE]
-                                } else {
-                                    &planes_buf[..k * PLANE_STRIDE]
-                                };
-                                if backend
-                                    .eval_tier2_refine(
-                                        gpu_id,
-                                        &t2_slots[..k],
-                                        planes_arg,
-                                        k,
-                                        &mut t2_evals[..k],
-                                        &mut t2_policy[..k * POLICY_SIZE],
-                                    )
-                                    .is_ok()
-                                {
-                                    t2_counter.fetch_add(k as u64, Ordering::Relaxed);
-                                    for j in 0..k {
-                                        let idx = t2_indices[j];
-                                        let mut refined = t2_evals[j];
-                                        refined.tier = 2;
-                                        evals_buf[idx] = refined;
-                                        policy_buf[idx * POLICY_SIZE..(idx + 1) * POLICY_SIZE]
-                                            .copy_from_slice(
-                                                &t2_policy[j * POLICY_SIZE..(j + 1) * POLICY_SIZE],
-                                            );
-                                    }
-                                }
-                            }
-                        }
+                        // Publish ALL Tier-1 hits immediately so CPU workers never stall on Tier-2.
                         for (i, (pos, depth)) in batch.iter().enumerate() {
                             let e = evals_buf[i];
-                            let p_slice = &policy_buf[i * POLICY_SIZE..(i + 1) * POLICY_SIZE];
                             moves.clear();
                             pos.generate_legal_moves(&mut moves);
-                            let top_priors = softmax_legal_policy(
+                            let top_priors = softmax_legal_policy_topk(
                                 pos,
                                 moves.as_slice(),
-                                p_slice,
+                                &topk_buf[i],
                                 policy_temp,
                                 &mut priors_buf,
                             );
@@ -2034,6 +2129,41 @@ impl HybridEngine {
                                 e.tier,
                                 *depth,
                                 &top_priors,
+                            );
+                            if oracle_tier2_enabled && t2_pending.len() < T2_PENDING_CAP {
+                                let is_root = pos.hash == root_pos_copy.hash;
+                                if (is_root || *depth >= 7)
+                                    && (e.uncertainty >= 0.30 || e.policy_entropy >= t2_ent_tau)
+                                    && (e.wdl[0] - e.wdl[2]).abs() < t2_q_cap
+                                    && !t2_pending.iter().any(|p| p.pos.hash == pos.hash)
+                                {
+                                    let saved_planes = need_t2_planes.then(|| {
+                                        planes_buf[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE].to_vec()
+                                    });
+                                    t2_pending.push_back(PendingTier2 {
+                                        pos: *pos,
+                                        depth: *depth,
+                                        hidden_slot: e.hidden_slot,
+                                        is_root,
+                                        planes: saved_planes,
+                                    });
+                                }
+                            }
+                        }
+                        if oracle_tier2_enabled
+                            && t2_pending.len() >= t2_fire_min
+                            && !stop_flag.load(Ordering::Acquire)
+                        {
+                            flush_tier2(
+                                &mut t2_pending,
+                                &mut t2_batch_items,
+                                &mut t2_slots,
+                                &mut t2_planes,
+                                &planes_buf,
+                                &mut t2_evals,
+                                &mut t2_topk,
+                                &mut moves,
+                                &mut priors_buf,
                             );
                         }
                     }
@@ -2103,7 +2233,7 @@ impl HybridEngine {
                     1u8.saturating_add((tid as u8) % 3).min(max_depth)
                 };
 
-                let _ = searcher.iterative_deepen_root(
+                let _final_probe = searcher.iterative_deepen_root(
                     &root_pos_copy,
                     &hashes_ref,
                     start_d,
@@ -2164,6 +2294,7 @@ impl HybridEngine {
                                         base_soft,
                                         limits.max_time_ms,
                                         &tr_snap,
+                                        tm_params,
                                     );
                                     if start.elapsed().as_millis() as u64 >= eff_soft.max(1) {
                                         iter_soft_stop = true;
@@ -2235,25 +2366,34 @@ impl HybridEngine {
             // Never mid-iteration soft-kill during an active root aspiration fail-low;
             // allow fail-lows to resolve up to hard_ms.
             let failing_low = tid0_failing_low.load(Ordering::Acquire);
-            let mid_iter_cap_ms = if is_timed_game
+            let (eff_soft_opt, mid_iter_cap_ms) = if is_timed_game
                 && !failing_low
                 && let Some(base_soft) = scaled_soft_ms
             {
                 let tr = *tid0_tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let eff_soft = compute_effective_soft_ms(base_soft, limits.max_time_ms, &tr);
+                let eff_soft =
+                    compute_effective_soft_ms(base_soft, limits.max_time_ms, &tr, tm_params);
                 let cap = eff_soft.saturating_mul(2);
-                Some(limits.max_time_ms.map_or(cap.max(1), |h| cap.max(1).min(h)))
+                (
+                    Some(eff_soft),
+                    Some(limits.max_time_ms.map_or(cap.max(1), |h| cap.max(1).min(h))),
+                )
             } else {
-                limits.max_time_ms
+                (None, limits.max_time_ms)
             };
 
             let ext_hit = stop.load(Ordering::Relaxed) && (snap.depth >= 1 || elapsed_ms >= 50);
             let local_hit = local_stop.load(Ordering::Acquire);
             let hard_hit = limits.max_time_ms.is_some_and(|ms| elapsed_ms >= ms);
-            let soft_hit = !failing_low
-                && mid_iter_cap_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1);
+            let helper_soft_hit = !failing_low
+                && snap.depth >= 1
+                && eff_soft_opt
+                    .is_some_and(|es| should_helper_consensus_soft_stop(&snap_buf, elapsed_ms, es));
+            let soft_hit = helper_soft_hit
+                || (!failing_low
+                    && mid_iter_cap_ms.is_some_and(|ms| elapsed_ms >= ms && snap.depth >= 1));
             let nodes_hit = limits.max_nodes.is_some_and(|n| cur_nodes >= n && snap.depth >= 1);
             let depth_hit = limits.max_depth.is_some_and(|d| snap.depth as u32 >= d);
 
@@ -4034,6 +4174,93 @@ fn softmax_legal_policy(
     top
 }
 
+/// Decodes GPU top-16 `(idx, logit)` policy entries into legal-move priors and top-16 `q15` pairs.
+/// Legal moves outside the top-16 receive a smooth tail logit (`min_topk_logit - 2.0`).
+fn softmax_legal_policy_topk(
+    pos: &Position,
+    moves: &[Move],
+    topk: &PolicyTopK,
+    policy_temp: f32,
+    out_priors: &mut Vec<f32>,
+) -> [(u16, u16); CACHE_TOP_K] {
+    out_priors.clear();
+    let mut top = [(EMPTY_POLICY_IDX, 0u16); CACHE_TOP_K];
+    if moves.is_empty() {
+        return top;
+    }
+
+    let mut min_valid = f32::INFINITY;
+    for j in 0..POLICY_TOPK {
+        if topk.idx[j] != EMPTY_POLICY_IDX && topk.logit[j].is_finite() {
+            min_valid = min_valid.min(topk.logit[j]);
+        }
+    }
+    let tail_logit = if min_valid.is_finite() {
+        min_valid - 2.0
+    } else {
+        -10.0
+    };
+
+    let inv_temp = 1.0 / policy_temp.clamp(0.1, 4.0);
+    let mut indices = [0u16; 256];
+    let mut logits = [0.0f32; 256];
+    let n = moves.len().min(256);
+    let mut max_logit = f32::NEG_INFINITY;
+
+    for i in 0..n {
+        let pidx = move_to_policy_idx(moves[i], pos.side);
+        indices[i] = pidx;
+        let mut l = tail_logit;
+        for j in 0..POLICY_TOPK {
+            if topk.idx[j] == pidx {
+                if topk.logit[j].is_finite() {
+                    l = topk.logit[j];
+                }
+                break;
+            }
+        }
+        logits[i] = l;
+        if l > max_logit {
+            max_logit = l;
+        }
+    }
+
+    let mut sum_exp = 0.0f32;
+    for l in &mut logits[..n] {
+        let e = ((*l - max_logit) * inv_temp).exp();
+        *l = e;
+        sum_exp += e;
+    }
+
+    out_priors.reserve(moves.len());
+    if sum_exp > 0.0 && sum_exp.is_finite() {
+        let inv = 1.0 / sum_exp;
+        for i in 0..n {
+            let p = logits[i] * inv;
+            out_priors.push(p);
+            let q15 = (p * PRIOR_Q15_SCALE)
+                .round()
+                .clamp(1.0, PRIOR_Q15_SCALE) as u16;
+            insert_top_prior(&mut top, indices[i], q15);
+        }
+    } else {
+        let uniform = 1.0 / moves.len() as f32;
+        let q15 = (uniform * PRIOR_Q15_SCALE)
+            .round()
+            .clamp(1.0, PRIOR_Q15_SCALE) as u16;
+        for &pidx in &indices[..n] {
+            out_priors.push(uniform);
+            insert_top_prior(&mut top, pidx, q15);
+        }
+    }
+
+    while out_priors.len() < moves.len() {
+        out_priors.push(1.0 / moves.len() as f32);
+    }
+
+    top
+}
+
 fn insert_top_prior(top: &mut [(u16, u16); CACHE_TOP_K], pidx: u16, q15: u16) {
     if top[CACHE_TOP_K - 1].0 != EMPTY_POLICY_IDX && q15 <= top[CACHE_TOP_K - 1].1 {
         return;
@@ -4470,5 +4697,156 @@ mod tests {
         tt.store(p100.hash, reply, 0, 10, ProbeBound::Exact, 0, true);
         let pv50 = extract_tt_pv(&tt, &p99, &[], mv_draw, 16);
         assert_eq!(pv50, vec![mv_draw], "PV must stop immediately at halfmove 100");
+    }
+
+    #[test]
+    fn select_voted_best_uses_linear_depth_and_1_5x_tid0_weight() {
+        let start = Position::startpos();
+        let e2e4 = find_uci_move(&start, "e2e4");
+        let d2d4 = find_uci_move(&start, "d2d4");
+        let g1f3 = find_uci_move(&start, "g1f3");
+
+        // Equal depth & equal score: 1.5x tid=0 weight (3*12*2=72) beats 1 helper (2*12*2=48),
+        // but 2 agreeing helpers (2*48=96 > 72) outvote lone tid=0.
+        let one_helper = [
+            ThreadBest { best_move: e2e4, score_cp: 20, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 20, depth: 15, is_mate: false, mate_plies: 0 },
+        ];
+        let (w1, _) = select_voted_best(&one_helper, g1f3);
+        assert_eq!(w1.best_move, e2e4);
+
+        let two_helpers = [
+            ThreadBest { best_move: e2e4, score_cp: 20, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 20, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 20, depth: 15, is_mate: false, mate_plies: 0 },
+        ];
+        let (w2, _) = select_voted_best(&two_helpers, g1f3);
+        assert_eq!(w2.best_move, d2d4);
+
+        // Linear depth bonus: +2 ply helper (2*(12)*(4)=96) beats equal-score tid=0 (3*(12)*(2)=72),
+        // while 2 equal-depth threads with +20cp better score (2 * 2 * (20+12) * 2 = 256) beat a single
+        // +2 ply lower-score helper (2 * 12 * 4 = 96), unlike exponential 1<<depth_shift.
+        let deeper_vs_pair = [
+            ThreadBest { best_move: e2e4, score_cp: 40, depth: 14, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: e2e4, score_cp: 40, depth: 14, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 20, depth: 16, is_mate: false, mate_plies: 0 },
+        ];
+        let (w3, _) = select_voted_best(&deeper_vs_pair, g1f3);
+        assert_eq!(w3.best_move, e2e4);
+
+        // Proved winning mate still takes precedence over non-mate votes.
+        let mate_vote = [
+            ThreadBest { best_move: e2e4, score_cp: 30, depth: 16, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 30_000, depth: 15, is_mate: true, mate_plies: 5 },
+        ];
+        let (wm, _) = select_voted_best(&mate_vote, g1f3);
+        assert_eq!(wm.best_move, d2d4);
+        assert!(wm.is_mate);
+    }
+
+    #[test]
+    fn finn_tm_params_parse_and_scale_effective_soft_ms() {
+        let def = TmParams::default();
+        assert_eq!(TmParams::parse(""), def);
+        assert_eq!(
+            TmParams::parse("tm_node_base=nan,tm_max_mult=inf,unknown=99"),
+            def
+        );
+
+        let custom = TmParams::parse(
+            "tm_node_base=1.10,tm_node_scale=2.20,tm_fall_gain=18.0,tm_instab_gain=0.80,tm_max_mult=3.20",
+        );
+        assert!((custom.node_base - 1.10).abs() < 1e-6);
+        assert!((custom.node_scale - 2.20).abs() < 1e-6);
+        assert!((custom.fall_gain - 18.0).abs() < 1e-6);
+        assert!((custom.instab_gain - 0.80).abs() < 1e-6);
+        assert!((custom.max_mult - 3.20).abs() < 1e-6);
+
+        // Clamping guards extreme values.
+        let clamped = TmParams::parse(
+            "tm_node_base=0.1,tm_node_scale=9.9,tm_fall_gain=-5.0,tm_instab_gain=9.0,tm_max_mult=10.0",
+        );
+        assert!((clamped.node_base - 0.80).abs() < 1e-6);
+        assert!((clamped.node_scale - 3.50).abs() < 1e-6);
+        assert!((clamped.fall_gain - 0.0).abs() < 1e-6);
+        assert!((clamped.instab_gain - 1.50).abs() < 1e-6);
+        assert!((clamped.max_mult - 4.0).abs() < 1e-6);
+
+        // Under score drop + high instability + low best_node_frac, higher max_mult extends soft time.
+        let volatile = Tid0Tracker {
+            depth: 10,
+            prev_move: Move::NONE,
+            cur_score: -40,
+            prev_score: 50,
+            avg_score: 40.0,
+            best_node_frac: 0.20,
+            best_move_changes: 1.5,
+        };
+        let ms_def = compute_effective_soft_ms(1000, Some(5000), &volatile, def);
+        let ms_hi = compute_effective_soft_ms(1000, Some(5000), &volatile, custom);
+        assert_eq!(ms_def, 2500);
+        assert_eq!(ms_hi, 3200);
+        // Hard cap always bounds the returned soft time.
+        assert_eq!(compute_effective_soft_ms(1000, Some(1800), &volatile, custom), 1800);
+    }
+
+    #[test]
+    fn consensus_soft_stop_thresholds() {
+        let start = Position::startpos();
+        let e2e4 = find_uci_move(&start, "e2e4");
+        let d2d4 = find_uci_move(&start, "d2d4");
+
+        let consensus = [
+            ThreadBest { best_move: e2e4, score_cp: 15, depth: 14, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 25, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 22, depth: 16, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: e2e4, score_cp: 12, depth: 14, is_mate: false, mate_plies: 0 },
+        ];
+        // Below 1.25 * 1000ms = 1250ms: must NOT trigger.
+        assert!(!should_helper_consensus_soft_stop(&consensus, 1249, 1000));
+        // At >= 1250ms with 2 helpers strictly deeper than tid=0 agreeing on d2d4: triggers.
+        assert!(should_helper_consensus_soft_stop(&consensus, 1250, 1000));
+
+        // Only 1 deeper helper (other is equal depth to tid=0): must NOT trigger.
+        let one_deeper = [
+            ThreadBest { best_move: e2e4, score_cp: 15, depth: 14, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 25, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 22, depth: 14, is_mate: false, mate_plies: 0 },
+        ];
+        assert!(!should_helper_consensus_soft_stop(&one_deeper, 1500, 1000));
+
+        // Two deeper helpers disagreeing on moves: must NOT trigger.
+        let disagree = [
+            ThreadBest { best_move: e2e4, score_cp: 15, depth: 14, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: d2d4, score_cp: 25, depth: 15, is_mate: false, mate_plies: 0 },
+            ThreadBest { best_move: e2e4, score_cp: 22, depth: 15, is_mate: false, mate_plies: 0 },
+        ];
+        assert!(!should_helper_consensus_soft_stop(&disagree, 1500, 1000));
+    }
+
+    #[test]
+    fn softmax_legal_policy_topk_preserves_top_legal_ordering() {
+        let start = Position::startpos();
+        let mut list = finn_core::MoveList::new();
+        start.generate_legal_moves(&mut list);
+        let e2e4 = find_uci_move(&start, "e2e4");
+        let d2d4 = find_uci_move(&start, "d2d4");
+        let e_idx = move_to_policy_idx(e2e4, start.side);
+        let d_idx = move_to_policy_idx(d2d4, start.side);
+
+        let mut tk = PolicyTopK::default();
+        tk.idx[0] = e_idx;
+        tk.logit[0] = 6.0;
+        tk.idx[1] = d_idx;
+        tk.logit[1] = 4.5;
+
+        let mut priors = Vec::new();
+        let top = softmax_legal_policy_topk(&start, list.as_slice(), &tk, 1.0, &mut priors);
+        assert_eq!(priors.len(), list.len());
+        let sum: f32 = priors.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "priors must sum to 1, got {sum}");
+        assert_eq!(top[0].0, e_idx);
+        assert_eq!(top[1].0, d_idx);
+        assert!(top[0].1 > top[1].1);
     }
 }

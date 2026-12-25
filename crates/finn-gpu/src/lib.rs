@@ -21,6 +21,7 @@ pub const INPUT_PLANES: usize = 112;
 pub const BOARD_SQUARES: usize = 64;
 pub const PLANE_STRIDE: usize = INPUT_PLANES * BOARD_SQUARES;
 pub const POLICY_SIZE: usize = 1858;
+pub const POLICY_TOPK: usize = 16;
 pub const GRAPH_BUCKETS: [usize; 13] = [1, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512];
 
 const RING_CAPACITY: usize = 4096;
@@ -39,6 +40,54 @@ pub struct EvalOut {
 
 // Keep Rust EvalOut byte-identical to FinnEvalOut in csrc/finn_kernels.h.
 const _: () = assert!(size_of::<EvalOut>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PolicyTopK {
+    pub idx: [u16; POLICY_TOPK],
+    pub logit: [f32; POLICY_TOPK],
+}
+
+impl Default for PolicyTopK {
+    fn default() -> Self {
+        Self {
+            idx: [u16::MAX; POLICY_TOPK],
+            logit: [-1e30; POLICY_TOPK],
+        }
+    }
+}
+
+// Keep Rust PolicyTopK byte-identical to FinnPolicyTopK in csrc/finn_kernels.h.
+const _: () = assert!(size_of::<PolicyTopK>() == 96);
+
+/// Extracts exact descending top-16 `(idx, logit)` pairs matching `finn_output_heads_kernel`.
+pub fn extract_policy_topk(logits: &[f32]) -> PolicyTopK {
+    let mut out = PolicyTopK::default();
+    let n = logits.len().min(POLICY_SIZE);
+    for (m, &raw) in logits.iter().take(n).enumerate() {
+        let lv = if raw.is_finite() { raw } else { -1e30 };
+        let li = m as u16;
+        let last = POLICY_TOPK - 1;
+        if out.idx[last] != u16::MAX && (lv < out.logit[last] || (lv == out.logit[last] && li >= out.idx[last])) {
+            continue;
+        }
+        let mut pos = last;
+        while pos > 0 {
+            let prev_idx = out.idx[pos - 1];
+            let prev_val = out.logit[pos - 1];
+            if prev_idx == u16::MAX || lv > prev_val || (lv == prev_val && li < prev_idx) {
+                out.idx[pos] = prev_idx;
+                out.logit[pos] = prev_val;
+                pos -= 1;
+            } else {
+                break;
+            }
+        }
+        out.idx[pos] = li;
+        out.logit[pos] = lv;
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct BatchResult {
@@ -309,6 +358,86 @@ impl MockBackend {
         }
         Ok(())
     }
+
+    pub fn eval_tier1_topk(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        let mut ring = self.rings[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} ring lock poisoned"))?;
+        let mut tmp_policy = [0.0f32; POLICY_SIZE];
+        for i in 0..batch_len {
+            let item_planes = &planes[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE];
+            let hidden = Self::decode_position(item_planes);
+            let slot = ring.insert(hidden);
+            let wdl = Self::score_to_wdl(hidden.score, hidden.phase, 1.0);
+            let policy_entropy = Self::fill_policy_and_entropy(
+                hidden.pos_hash,
+                hidden.us_squares_mask,
+                1.0,
+                &mut tmp_policy,
+            );
+            out_evals[i] = EvalOut {
+                wdl,
+                uncertainty: hidden.uncertainty,
+                policy_entropy,
+                mlh: hidden.mlh,
+                tier: 1,
+                hidden_slot: slot,
+            };
+            out_topk[i] = extract_policy_topk(&tmp_policy);
+        }
+        Ok(())
+    }
+
+    pub fn eval_tier2_refine_topk(
+        &self,
+        gpu_id: usize,
+        hidden_slots: &[u32],
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        let ring = self.rings[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} ring lock poisoned"))?;
+        let extra_loops = self.spec.k_tier2.saturating_sub(self.spec.k_tier1).max(1) as f32;
+        let uncertainty_decay = (0.58f32).powf(extra_loops * 0.5);
+        let sharpen = 1.0 + 0.08 * extra_loops;
+        let mut tmp_policy = [0.0f32; POLICY_SIZE];
+        for i in 0..batch_len {
+            let slot = hidden_slots[i];
+            let hidden = ring.get(slot).unwrap_or_else(|| {
+                let item_planes = &planes[i * PLANE_STRIDE..(i + 1) * PLANE_STRIDE];
+                Self::decode_position(item_planes)
+            });
+            let tactical_delta = (((hidden.pos_hash >> 16) & 0xff) as f32 / 255.0 - 0.5) * 0.14;
+            let refined_score = hidden.score + tactical_delta * hidden.phase;
+            let wdl = Self::score_to_wdl(refined_score, hidden.phase, sharpen);
+            let policy_entropy = Self::fill_policy_and_entropy(
+                hidden.pos_hash,
+                hidden.us_squares_mask,
+                1.0 + 0.14 * extra_loops,
+                &mut tmp_policy,
+            );
+            out_evals[i] = EvalOut {
+                wdl,
+                uncertainty: (hidden.uncertainty * uncertainty_decay).max(0.005),
+                policy_entropy,
+                mlh: (hidden.mlh * 0.96).max(2.0),
+                tier: 2,
+                hidden_slot: slot,
+            };
+            out_topk[i] = extract_policy_topk(&tmp_policy);
+        }
+        Ok(())
+    }
 }
 
 pub enum EvalBackend {
@@ -415,6 +544,55 @@ impl EvalBackend {
         }
     }
 
+    pub fn eval_tier1_topk(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        validate_topk_batch_args(self.num_gpus(), gpu_id, planes, batch_len, out_evals, out_topk)?;
+        if batch_len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Mock(m) => m.eval_tier1_topk(gpu_id, planes, batch_len, out_evals, out_topk),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => c.eval_tier1_topk(gpu_id, planes, batch_len, out_evals, out_topk),
+        }
+    }
+
+    pub fn eval_tier2_refine_topk(
+        &self,
+        gpu_id: usize,
+        hidden_slots: &[u32],
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        validate_topk_batch_args(self.num_gpus(), gpu_id, planes, batch_len, out_evals, out_topk)?;
+        if hidden_slots.len() < batch_len {
+            return Err(format!(
+                "hidden_slots len {} < batch_len {batch_len}",
+                hidden_slots.len()
+            ));
+        }
+        if batch_len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Mock(m) => {
+                m.eval_tier2_refine_topk(gpu_id, hidden_slots, planes, batch_len, out_evals, out_topk)
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(c) => {
+                c.eval_tier2_refine_topk(gpu_id, hidden_slots, planes, batch_len, out_evals, out_topk)
+            }
+        }
+    }
+
     pub fn eval_tier1_owned(
         &self,
         gpu_id: usize,
@@ -464,6 +642,41 @@ fn validate_batch_args(
         return Err(format!(
             "out_policy len {} < required {min_policy} for batch_len {batch_len}",
             out_policy.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_topk_batch_args(
+    num_gpus: usize,
+    gpu_id: usize,
+    planes: &[u8],
+    batch_len: usize,
+    out_evals: &[EvalOut],
+    out_topk: &[PolicyTopK],
+) -> Result<(), String> {
+    if gpu_id >= num_gpus {
+        return Err(format!("gpu_id {gpu_id} out of range for {num_gpus} GPUs"));
+    }
+    let min_planes = batch_len
+        .checked_mul(PLANE_STRIDE)
+        .ok_or_else(|| "planes size overflow".to_string())?;
+    if planes.len() < min_planes {
+        return Err(format!(
+            "planes buffer {} bytes < required {min_planes} for batch_len {batch_len}",
+            planes.len()
+        ));
+    }
+    if out_evals.len() < batch_len {
+        return Err(format!(
+            "out_evals len {} < batch_len {batch_len}",
+            out_evals.len()
+        ));
+    }
+    if out_topk.len() < batch_len {
+        return Err(format!(
+            "out_topk len {} < batch_len {batch_len}",
+            out_topk.len()
         ));
     }
     Ok(())
@@ -1294,5 +1507,72 @@ mod tests {
         let coda0 = shared_len + 3 * per_layer;
         let coda0_down_off = coda0 + per_layer - d * ff;
         assert_eq!(slab[coda0_down_off], f32_to_f16(2.0));
+    }
+
+    #[test]
+    fn policy_topk_matches_full_sort_oracle_and_mock_backend() {
+        let mut logits = vec![-5.0f32; POLICY_SIZE];
+        // Include ties to verify deterministic smaller-index tie-breaking matching GPU warp_argmax.
+        logits[17] = 4.25;
+        logits[5] = 4.25;
+        logits[1857] = 7.5;
+        logits[900] = 6.0;
+        logits[42] = f32::NAN;
+        for i in 0..32usize {
+            logits[200 + i * 13] = 1.0 + (i as f32) * 0.15;
+        }
+
+        let got = extract_policy_topk(&logits);
+        let mut oracle: Vec<(u16, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u16, if v.is_finite() { v } else { -1e30 }))
+            .collect();
+        oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for k in 0..POLICY_TOPK {
+            assert_eq!(got.idx[k], oracle[k].0, "mismatch idx at rank {k}");
+            assert_eq!(got.logit[k], oracle[k].1, "mismatch logit at rank {k}");
+        }
+        assert_eq!(got.idx[0], 1857);
+        assert_eq!(got.idx[1], 900);
+        // Tie on 4.25: index 5 must precede index 17.
+        let pos5 = got.idx.iter().position(|&x| x == 5).expect("idx 5 in topk");
+        let pos17 = got.idx.iter().position(|&x| x == 17).expect("idx 17 in topk");
+        assert!(pos5 < pos17);
+
+        // Verify MockBackend top-k Tier-1 & Tier-2 match full-policy Tier-1 & Tier-2 exactly.
+        let backend_full = EvalBackend::mock(1);
+        let backend_topk = EvalBackend::mock(1);
+        let planes = make_planes(&[(4, 27), (0, 12), (5, 4)], &[(3, 56), (5, 60)]);
+        let mut e_full = [EvalOut::default(); 1];
+        let mut p_full = vec![0.0f32; POLICY_SIZE];
+        backend_full
+            .eval_tier1_batch(0, &planes, 1, &mut e_full, &mut p_full)
+            .expect("full tier1");
+
+        let mut e_topk = [EvalOut::default(); 1];
+        let mut tk = [PolicyTopK::default(); 1];
+        backend_topk
+            .eval_tier1_topk(0, &planes, 1, &mut e_topk, &mut tk)
+            .expect("topk tier1");
+
+        assert_eq!(e_full[0], e_topk[0]);
+        assert_eq!(tk[0], extract_policy_topk(&p_full));
+
+        let slots = [e_full[0].hidden_slot];
+        let mut t2_full = [EvalOut::default(); 1];
+        let mut t2_p = vec![0.0f32; POLICY_SIZE];
+        backend_full
+            .eval_tier2_refine(0, &slots, &planes, 1, &mut t2_full, &mut t2_p)
+            .expect("full tier2");
+        let mut t2_topk = [EvalOut::default(); 1];
+        let mut t2_tk = [PolicyTopK::default(); 1];
+        backend_topk
+            .eval_tier2_refine_topk(0, &slots, &planes, 1, &mut t2_topk, &mut t2_tk)
+            .expect("topk tier2");
+
+        assert_eq!(t2_full[0], t2_topk[0]);
+        assert_eq!(t2_tk[0], extract_policy_topk(&t2_p));
     }
 }

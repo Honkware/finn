@@ -213,7 +213,9 @@ __global__ void finn_mha_64x64_kernel(
     int n_heads,
     int d_head,
     float* __restrict__ d_amax_out,
-    float* __restrict__ d_amax_zero
+    float* __restrict__ d_amax_zero,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ d_act_scale
 ) {
     extern __shared__ __half smem[];
     __half* s_k = smem;
@@ -252,6 +254,15 @@ __global__ void finn_mha_64x64_kernel(
     const int q_start = warp * 16;
     const int q_end = q_start + 16;
     float local_max = 0.0f;
+#if FINN_HAS_CUDA_FP8
+    const bool direct_fp8 = (out_fp8 != nullptr && d_act_scale != nullptr);
+    const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
+    const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
+    const float hi_thresh = fp8_scale * 320.0f;
+#else
+    (void)out_fp8;
+    (void)d_act_scale;
+#endif
 
     for (int q = q_start; q < q_end; ++q) {
         const __half* q_ptr =
@@ -278,19 +289,43 @@ __global__ void finn_mha_64x64_kernel(
         s_w[warp][k1] = p1 * inv_sum;
         __syncwarp();
 
-        __half* out_row =
-            out + (static_cast<size_t>(b) * kBoardSquares + q) * d_model + head * d_head;
+        const size_t row_out_off =
+            (static_cast<size_t>(b) * kBoardSquares + q) * d_model + head * d_head;
         for (int d = lane; d < d_head; d += 32) {
             float acc = 0.0f;
             #pragma unroll 8
             for (int k = 0; k < kBoardSquares; ++k) {
                 acc += s_w[warp][k] * __half2float(s_v[k * d_head + d]);
             }
-            out_row[d] = __float2half(acc);
             local_max = fmaxf(local_max, fabsf(acc));
+#if FINN_HAS_CUDA_FP8
+            if (direct_fp8) {
+                const float qv = fminf(fmaxf(acc * inv_fp8_scale, -448.0f), 448.0f);
+                out_fp8[row_out_off + d] = static_cast<uint8_t>(
+                    __nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3)
+                );
+            } else {
+                out[row_out_off + d] = __float2half(acc);
+            }
+#else
+            out[row_out_off + d] = __float2half(acc);
+#endif
         }
         __syncwarp();
     }
+
+#if FINN_HAS_CUDA_FP8
+    if (direct_fp8) {
+        if (__any_sync(0xffffffffu, local_max > hi_thresh)) {
+            const float wmax = warp_reduce_max(local_max);
+            if (lane == 0 && wmax > hi_thresh) {
+                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
+                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
+            }
+        }
+        return;
+    }
+#endif
 
     if (d_amax_out != nullptr) {
         local_max = warp_reduce_max(local_max);
@@ -320,7 +355,9 @@ __global__ void finn_mha_64x64_wmma_kernel(
     int n_heads,
     int d_head,
     float* __restrict__ d_amax_out,
-    float* __restrict__ d_amax_zero
+    float* __restrict__ d_amax_zero,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ d_act_scale
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
@@ -425,6 +462,15 @@ __global__ void finn_mha_64x64_wmma_kernel(
     const int half2_per_row = d_head >> 1;
     const int total_h2 = 16 * half2_per_row;
     float local_max = 0.0f;
+#if FINN_HAS_CUDA_FP8
+    const bool direct_fp8 = (out_fp8 != nullptr && d_act_scale != nullptr);
+    const float fp8_scale = direct_fp8 ? (*d_act_scale) : 1.0f;
+    const float inv_fp8_scale = direct_fp8 ? (1.0f / fp8_scale) : 1.0f;
+    const float hi_thresh = fp8_scale * 320.0f;
+#else
+    (void)out_fp8;
+    (void)d_act_scale;
+#endif
     for (int idx = lane; idx < total_h2; idx += 32) {
         const int r = idx / half2_per_row;
         const int d2 = idx - r * half2_per_row;
@@ -432,12 +478,38 @@ __global__ void finn_mha_64x64_wmma_kernel(
         const float v0 = s_scores_w[s_off];
         const float v1 = s_scores_w[s_off + 1];
         local_max = fmaxf(local_max, fmaxf(fabsf(v0), fabsf(v1)));
-        __half* out_ptr = out
-            + (static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model
+        const size_t elem_off =
+            (static_cast<size_t>(b) * kBoardSquares + q_base + r) * d_model
             + head * d_head
             + (d2 << 1);
-        *reinterpret_cast<__half2*>(out_ptr) = __floats2half2_rn(v0, v1);
+#if FINN_HAS_CUDA_FP8
+        if (direct_fp8) {
+            const float2 vf = make_float2(
+                fminf(fmaxf(v0 * inv_fp8_scale, -448.0f), 448.0f),
+                fminf(fmaxf(v1 * inv_fp8_scale, -448.0f), 448.0f)
+            );
+            *reinterpret_cast<uint16_t*>(out_fp8 + elem_off) = static_cast<uint16_t>(
+                __nv_cvt_float2_to_fp8x2(vf, __NV_SATFINITE, __NV_E4M3)
+            );
+        } else {
+            *reinterpret_cast<__half2*>(out + elem_off) = __floats2half2_rn(v0, v1);
+        }
+#else
+        *reinterpret_cast<__half2*>(out + elem_off) = __floats2half2_rn(v0, v1);
+#endif
     }
+#if FINN_HAS_CUDA_FP8
+    if (direct_fp8) {
+        if (__any_sync(0xffffffffu, local_max > hi_thresh)) {
+            const float wmax = warp_reduce_max(local_max);
+            if (lane == 0 && wmax > hi_thresh) {
+                const float new_scale = fmaxf((wmax * 1.5f) / 448.0f, 1e-5f);
+                atomicMax(reinterpret_cast<unsigned int*>(d_act_scale), __float_as_uint(new_scale));
+            }
+        }
+        return;
+    }
+#endif
     if (d_amax_out != nullptr) {
         local_max = warp_reduce_max(local_max);
         if (lane == 0) {
@@ -462,6 +534,8 @@ __global__ void finn_mha_64x64_wmma_kernel(
     (void)d_head;
     (void)d_amax_out;
     (void)d_amax_zero;
+    (void)out_fp8;
+    (void)d_act_scale;
 #endif
 }
 
@@ -484,7 +558,11 @@ cublasStatus_t finn_launch_smolgen_bias(
     int smolgen_hidden,
     int smolgen_gen_sz,
     bool use_fp16_acc,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const FinnGpuArena* fp8_arena,
+    const FinnLayerWeights* fp8_layer,
+    const FinnDeviceWeights* fp8_dev,
+    int bucket_idx
 ) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -504,6 +582,21 @@ cublasStatus_t finn_launch_smolgen_bias(
     const int comp_len = kBoardSquares * kSmolCompressDim;
     const int head_gen = n_heads * smolgen_gen_sz;
     const int pair_len = kBoardSquares * kBoardSquares;
+
+#if FINN_HAS_CUDA_FP8
+    const FinnFp8SmolPlans* smol_fp8 =
+        (fp8_arena && fp8_arena->use_fp8_smolgen && fp8_arena->aux_lt_handle &&
+         fp8_arena->fp8_smol_buckets && fp8_arena->d_smol_fp8_act && fp8_arena->d_smol_amax &&
+         fp8_arena->d_smol_act_scale && fp8_layer && fp8_dev &&
+         bucket_idx >= 0 && bucket_idx < FINN_NUM_BUCKETS)
+            ? &fp8_arena->fp8_smol_buckets[bucket_idx]
+            : nullptr;
+#else
+    (void)fp8_arena;
+    (void)fp8_layer;
+    (void)fp8_dev;
+    (void)bucket_idx;
+#endif
 
     // 1. Row-major: d_smol_comp[B*64, 32] = hidden[B*64, d_model] @ w_compress[d_model, 32]
     //    Col-major: C^T[32, B*64] = B^T[32, d_model] @ A^T[d_model, B*64]
@@ -534,27 +627,59 @@ cublasStatus_t finn_launch_smolgen_bias(
 
     // 2. Row-major: d_smol_mid[B, sh] = d_smol_comp[B, 2048] @ w_fc1[sh, 2048]^T
     //    Col-major: C^T[sh, B] = (B_cm)^T[sh, 2048] @ A^T[2048, B]
-    st = cublasGemmEx(
-        cublas,
-        CUBLAS_OP_T,
-        CUBLAS_OP_N,
-        smolgen_hidden,
-        batch,
-        comp_len,
-        alpha_ptr,
-        w_fc1,
-        CUDA_R_16F,
-        comp_len,
-        d_smol_comp,
-        CUDA_R_16F,
-        comp_len,
-        beta_ptr,
-        d_smol_mid,
-        CUDA_R_16F,
-        smolgen_hidden,
-        gemm_compute,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-    );
+#if FINN_HAS_CUDA_FP8
+    if (smol_fp8 && smol_fp8->fc1.valid && fp8_layer->smol_fc1_w_fp8 && fp8_layer->smol_fc1_desc) {
+        finn_quantize_fp16_to_fp8_e4m3(
+            d_smol_comp,
+            fp8_arena->d_smol_fp8_act,
+            fp8_arena->d_smol_amax,
+            fp8_arena->d_smol_act_scale,
+            batch * comp_len,
+            stream
+        );
+        st = cublasLtMatmul(
+            fp8_arena->aux_lt_handle,
+            fp8_layer->smol_fc1_desc,
+            &alpha,
+            fp8_layer->smol_fc1_w_fp8,
+            smol_fp8->fc1.a_desc,
+            fp8_arena->d_smol_fp8_act,
+            smol_fp8->fc1.b_desc,
+            &beta,
+            d_smol_mid,
+            smol_fp8->fc1.c_desc,
+            d_smol_mid,
+            smol_fp8->fc1.d_desc,
+            &smol_fp8->fc1.algo,
+            fp8_arena->d_aux_lt_ws,
+            fp8_arena->aux_lt_ws_bytes,
+            stream
+        );
+    } else
+#endif
+    {
+        st = cublasGemmEx(
+            cublas,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            smolgen_hidden,
+            batch,
+            comp_len,
+            alpha_ptr,
+            w_fc1,
+            CUDA_R_16F,
+            comp_len,
+            d_smol_comp,
+            CUDA_R_16F,
+            comp_len,
+            beta_ptr,
+            d_smol_mid,
+            CUDA_R_16F,
+            smolgen_hidden,
+            gemm_compute,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+    }
     if (st != CUBLAS_STATUS_SUCCESS) {
         return st;
     }
@@ -567,27 +692,59 @@ cublasStatus_t finn_launch_smolgen_bias(
 
     // 3. Row-major: d_smol_gen[B, H*sg] = d_smol_mid[B, sh] @ w_fc2[H*sg, sh]^T
     //    Col-major: C^T[H*sg, B] = (B_cm)^T[H*sg, sh] @ A^T[sh, B]
-    st = cublasGemmEx(
-        cublas,
-        CUBLAS_OP_T,
-        CUBLAS_OP_N,
-        head_gen,
-        batch,
-        smolgen_hidden,
-        alpha_ptr,
-        w_fc2,
-        CUDA_R_16F,
-        smolgen_hidden,
-        d_smol_mid,
-        CUDA_R_16F,
-        smolgen_hidden,
-        beta_ptr,
-        d_smol_gen,
-        CUDA_R_16F,
-        head_gen,
-        gemm_compute,
-        CUBLAS_GEMM_DEFAULT_TENSOR_OP
-    );
+#if FINN_HAS_CUDA_FP8
+    if (smol_fp8 && smol_fp8->fc2.valid && fp8_layer->smol_fc2_w_fp8 && fp8_layer->smol_fc2_desc) {
+        finn_quantize_fp16_to_fp8_e4m3(
+            d_smol_mid,
+            fp8_arena->d_smol_fp8_act,
+            fp8_arena->d_smol_amax,
+            fp8_arena->d_smol_act_scale,
+            batch * smolgen_hidden,
+            stream
+        );
+        st = cublasLtMatmul(
+            fp8_arena->aux_lt_handle,
+            fp8_layer->smol_fc2_desc,
+            &alpha,
+            fp8_layer->smol_fc2_w_fp8,
+            smol_fp8->fc2.a_desc,
+            fp8_arena->d_smol_fp8_act,
+            smol_fp8->fc2.b_desc,
+            &beta,
+            d_smol_gen,
+            smol_fp8->fc2.c_desc,
+            d_smol_gen,
+            smol_fp8->fc2.d_desc,
+            &smol_fp8->fc2.algo,
+            fp8_arena->d_aux_lt_ws,
+            fp8_arena->aux_lt_ws_bytes,
+            stream
+        );
+    } else
+#endif
+    {
+        st = cublasGemmEx(
+            cublas,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            head_gen,
+            batch,
+            smolgen_hidden,
+            alpha_ptr,
+            w_fc2,
+            CUDA_R_16F,
+            smolgen_hidden,
+            d_smol_mid,
+            CUDA_R_16F,
+            smolgen_hidden,
+            beta_ptr,
+            d_smol_gen,
+            CUDA_R_16F,
+            head_gen,
+            gemm_compute,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+    }
     if (st != CUBLAS_STATUS_SUCCESS) {
         return st;
     }
@@ -604,6 +761,36 @@ cublasStatus_t finn_launch_smolgen_bias(
 
     // 4. Row-major: out_bias[B*H, 4096] (FP16) = d_smol_gen[B*H, sg] @ w_gen[sg, 4096]
     //    Col-major: C^T[4096, B*H] = B^T[4096, sg] @ A^T[sg, B*H]
+#if FINN_HAS_CUDA_FP8
+    if (smol_fp8 && smol_fp8->gen.valid && fp8_dev->smol_gen_w_fp8 && fp8_dev->smol_gen_desc) {
+        finn_quantize_fp16_to_fp8_e4m3(
+            d_smol_gen,
+            fp8_arena->d_smol_fp8_act,
+            fp8_arena->d_smol_amax,
+            fp8_arena->d_smol_act_scale,
+            batch * head_gen,
+            stream
+        );
+        return cublasLtMatmul(
+            fp8_arena->aux_lt_handle,
+            fp8_dev->smol_gen_desc,
+            &alpha,
+            fp8_dev->smol_gen_w_fp8,
+            smol_fp8->gen.a_desc,
+            fp8_arena->d_smol_fp8_act,
+            smol_fp8->gen.b_desc,
+            &beta,
+            out_bias,
+            smol_fp8->gen.c_desc,
+            out_bias,
+            smol_fp8->gen.d_desc,
+            &smol_fp8->gen.algo,
+            fp8_arena->d_aux_lt_ws,
+            fp8_arena->aux_lt_ws_bytes,
+            stream
+        );
+    }
+#endif
     return cublasGemmEx(
         cublas,
         CUBLAS_OP_N,
@@ -636,7 +823,9 @@ void finn_launch_mha_64x64(
     int d_head,
     cudaStream_t stream,
     float* d_amax_out,
-    float* d_amax_zero
+    float* d_amax_zero,
+    uint8_t* out_fp8,
+    float* d_act_scale
 ) {
     dim3 grid(n_heads, batch);
     dim3 block(32, 4);
@@ -656,7 +845,9 @@ void finn_launch_mha_64x64(
             n_heads,
             d_head,
             d_amax_out,
-            d_amax_zero
+            d_amax_zero,
+            out_fp8,
+            d_act_scale
         );
         return;
     }
@@ -668,7 +859,9 @@ void finn_launch_mha_64x64(
         n_heads,
         d_head,
         d_amax_out,
-        d_amax_zero
+        d_amax_zero,
+        out_fp8,
+        d_act_scale
     );
 }
 

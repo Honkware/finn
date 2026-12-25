@@ -3,7 +3,7 @@ use std::ptr;
 
 use crate::reference::{SmolgenMhaParams, SmolgenWeightsRef};
 use crate::weights::FinnWeights;
-use crate::{BOARD_SQUARES, EvalOut};
+use crate::{BOARD_SQUARES, EvalOut, PolicyTopK};
 
 #[repr(C)]
 struct FinnCudaConfig {
@@ -53,6 +53,23 @@ unsafe extern "C" {
         batch_len: c_int,
         out_evals: *mut EvalOut,
         out_policy: *mut f32,
+    ) -> c_int;
+    fn finn_cuda_eval_tier1_topk(
+        handle: *mut FinnCudaHandle,
+        gpu_id: c_int,
+        planes: *const u8,
+        batch_len: c_int,
+        out_evals: *mut EvalOut,
+        out_topk: *mut PolicyTopK,
+    ) -> c_int;
+    fn finn_cuda_eval_tier2_topk(
+        handle: *mut FinnCudaHandle,
+        gpu_id: c_int,
+        hidden_slots: *const u32,
+        planes: *const u8,
+        batch_len: c_int,
+        out_evals: *mut EvalOut,
+        out_topk: *mut PolicyTopK,
     ) -> c_int;
     fn finn_cuda_test_smolgen_mha(
         q: *const f32,
@@ -255,6 +272,64 @@ impl CudaBackend {
         };
         if rc != 0 {
             return Err(format!("finn_cuda_eval_tier2 failed with code {rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn eval_tier1_topk(
+        &self,
+        gpu_id: usize,
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        let _guard = self.gpu_locks[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} lock poisoned"))?;
+        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len; per-GPU lock held.
+        let rc = unsafe {
+            finn_cuda_eval_tier1_topk(
+                self.handle,
+                gpu_id as c_int,
+                planes.as_ptr(),
+                batch_len as c_int,
+                out_evals.as_mut_ptr(),
+                out_topk.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("finn_cuda_eval_tier1_topk failed with code {rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn eval_tier2_refine_topk(
+        &self,
+        gpu_id: usize,
+        hidden_slots: &[u32],
+        planes: &[u8],
+        batch_len: usize,
+        out_evals: &mut [EvalOut],
+        out_topk: &mut [PolicyTopK],
+    ) -> Result<(), String> {
+        let _guard = self.gpu_locks[gpu_id]
+            .lock()
+            .map_err(|_| format!("gpu {gpu_id} lock poisoned"))?;
+        // SAFETY: Caller has validated gpu_id and slice lengths for batch_len; per-GPU lock held.
+        let rc = unsafe {
+            finn_cuda_eval_tier2_topk(
+                self.handle,
+                gpu_id as c_int,
+                hidden_slots.as_ptr(),
+                planes.as_ptr(),
+                batch_len as c_int,
+                out_evals.as_mut_ptr(),
+                out_topk.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("finn_cuda_eval_tier2_topk failed with code {rc}"));
         }
         Ok(())
     }

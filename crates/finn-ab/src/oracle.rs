@@ -22,6 +22,8 @@ pub const MAX_ORACLE_THREADS: usize = 64;
 const NUM_PRIO_TIERS: usize = 3;
 const RING_CAP: usize = 64;
 const RING_MASK: usize = RING_CAP - 1;
+const LOCAL_DEDUP_CAP: usize = 64;
+const LOCAL_DEDUP_MASK: usize = LOCAL_DEDUP_CAP - 1;
 const EMPTY_POLICY_IDX: u16 = u16::MAX;
 const PRIOR_Q15_SCALE: f32 = 32_767.0;
 const INFLIGHT_WORDS: usize = 8192; // 524,288 bits = 64 KiB
@@ -156,19 +158,54 @@ pub fn wdl_q_to_cp(q: f32) -> i16 {
 /// 20% game-outcome label blend so decoded centipawns stay aligned with NNUE scale across
 /// any training `draw_peak` (`0.50`, `0.70`, etc.).
 const BTD_LOG_ODDS_CP: f32 = 95.0;
+const BTD_SCALE_MIN: f32 = 50.0;
+const BTD_SCALE_MAX: f32 = 180.0;
 const BTD_PROB_FLOOR: f32 = 1e-5;
+
+/// Parses and clamps a `FINN_ORACLE_BTD_SCALE` value into `[50.0, 180.0]`, defaulting to `95.0`.
+#[inline]
+pub fn parse_btd_scale(raw: Option<&str>) -> f32 {
+    match raw {
+        Some(v) => match v.trim().parse::<f32>() {
+            Ok(x) if x.is_finite() => x.clamp(BTD_SCALE_MIN, BTD_SCALE_MAX),
+            _ => BTD_LOG_ODDS_CP,
+        },
+        None => BTD_LOG_ODDS_CP,
+    }
+}
+
+/// Runtime-calibrated BTD log-odds scale from `FINN_ORACLE_BTD_SCALE` (default `95.0`, clamp `50.0..180.0`).
+#[inline]
+pub fn oracle_btd_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let env_val = std::env::var("FINN_ORACLE_BTD_SCALE").ok();
+        parse_btd_scale(env_val.as_deref())
+    })
+}
+
+/// Draw-peak-invariant Bradley-Terry-Davidson WDL-to-centipawn decoder with explicit scale.
+#[inline]
+pub fn wdl_btd_to_cp_with_scale(w: f32, _d: f32, l: f32, scale: f32) -> i16 {
+    if !w.is_finite() || !l.is_finite() {
+        return 0;
+    }
+    let s = if scale.is_finite() {
+        scale.clamp(BTD_SCALE_MIN, BTD_SCALE_MAX)
+    } else {
+        BTD_LOG_ODDS_CP
+    };
+    let wc = w.clamp(BTD_PROB_FLOOR, 1.0);
+    let lc = l.clamp(BTD_PROB_FLOOR, 1.0);
+    let cp = (s * (wc / lc).ln()).round();
+    cp.clamp(-12_000.0, 12_000.0) as i16
+}
 
 /// Draw-peak-invariant Bradley-Terry-Davidson WDL-to-centipawn decoder.
 /// Since `W / L = exp(2 * cp / S)`, the draw mass cancels identically.
 #[inline]
-pub fn wdl_btd_to_cp(w: f32, _d: f32, l: f32) -> i16 {
-    if !w.is_finite() || !l.is_finite() {
-        return 0;
-    }
-    let wc = w.clamp(BTD_PROB_FLOOR, 1.0);
-    let lc = l.clamp(BTD_PROB_FLOOR, 1.0);
-    let cp = (BTD_LOG_ODDS_CP * (wc / lc).ln()).round();
-    cp.clamp(-12_000.0, 12_000.0) as i16
+pub fn wdl_btd_to_cp(w: f32, d: f32, l: f32) -> i16 {
+    wdl_btd_to_cp_with_scale(w, d, l, oracle_btd_scale())
 }
 
 /// Runtime toggle for BTD log-odds WDL decoding and Soft-Q Tier-2 entropy gating (default ON).
@@ -399,14 +436,71 @@ impl ThreadRing {
     }
 }
 
+/// Producer-private 64-entry ring dedup filter avoiding shared `inflight` MESI traffic.
+#[repr(C, align(64))]
+struct LocalDedupRing {
+    cursor: UnsafeCell<usize>,
+    len: UnsafeCell<usize>,
+    epoch: UnsafeCell<u64>,
+    hashes: UnsafeCell<[u64; LOCAL_DEDUP_CAP]>,
+}
+
+// SAFETY: Accessed exclusively by the single producer search thread owning `tid`.
+unsafe impl Sync for LocalDedupRing {}
+unsafe impl Send for LocalDedupRing {}
+
+impl LocalDedupRing {
+    fn new() -> Self {
+        Self {
+            cursor: UnsafeCell::new(0),
+            len: UnsafeCell::new(0),
+            epoch: UnsafeCell::new(0),
+            hashes: UnsafeCell::new([0u64; LOCAL_DEDUP_CAP]),
+        }
+    }
+
+    #[inline]
+    fn contains_or_sync(&self, cur_epoch: u64, hash: u64) -> bool {
+        // SAFETY: Single producer thread `tid` owns this filter exclusively.
+        unsafe {
+            let ep = &mut *self.epoch.get();
+            if *ep != cur_epoch {
+                *ep = cur_epoch;
+                *self.cursor.get() = 0;
+                *self.len.get() = 0;
+                return false;
+            }
+            let len = *self.len.get();
+            let hashes = &*self.hashes.get();
+            hashes[..len].contains(&hash)
+        }
+    }
+
+    #[inline]
+    fn insert(&self, hash: u64) {
+        // SAFETY: Single producer thread `tid` owns this filter exclusively.
+        unsafe {
+            let cur = *self.cursor.get();
+            (*self.hashes.get())[cur & LOCAL_DEDUP_MASK] = hash;
+            *self.cursor.get() = cur.wrapping_add(1);
+            let len = *self.len.get();
+            if len < LOCAL_DEDUP_CAP {
+                *self.len.get() = len + 1;
+            }
+        }
+    }
+}
+
 struct ThreadPrioRings {
     tiers: [ThreadRing; NUM_PRIO_TIERS],
+    local_dedup: LocalDedupRing,
 }
 
 impl ThreadPrioRings {
     fn new() -> Self {
         Self {
             tiers: [ThreadRing::new(), ThreadRing::new(), ThreadRing::new()],
+            local_dedup: LocalDedupRing::new(),
         }
     }
 }
@@ -417,6 +511,7 @@ pub struct InteriorOracle {
     bucket_mask: usize,
     rings: Box<[ThreadPrioRings]>,
     inflight: Box<[AtomicU64; INFLIGHT_WORDS]>,
+    clear_epoch: PaddedAtomicU64,
     drain_cursor: AtomicU64,
     effective_min_depth: AtomicU8,
     min_depth_floor: AtomicU8,
@@ -461,6 +556,7 @@ impl InteriorOracle {
             bucket_mask: num_buckets - 1,
             rings,
             inflight,
+            clear_epoch: PaddedAtomicU64(AtomicU64::new(0)),
             drain_cursor: AtomicU64::new(0),
             effective_min_depth: AtomicU8::new(config.min_depth),
             min_depth_floor: AtomicU8::new(config.min_depth),
@@ -563,6 +659,7 @@ impl InteriorOracle {
         for w in self.inflight.iter() {
             w.store(0, Ordering::Relaxed);
         }
+        self.clear_epoch.0.fetch_add(1, Ordering::Release);
         self.bump_generation();
     }
 
@@ -629,27 +726,35 @@ impl InteriorOracle {
     }
 
     /// Non-blocking priority enqueue from CPU search thread `tid`.
-    /// Checks ring capacity before touching the shared inflight atomic bitset.
+    /// Checks ring capacity and the thread-local 64-entry dedup filter before touching `inflight`.
     #[inline]
     pub fn try_enqueue_prio(&self, tid: usize, prio: u8, depth: u8, pos: &Position) -> bool {
         if tid >= MAX_ORACLE_THREADS {
             return false;
         }
-        let ring = &self.rings[tid].tiers[(prio as usize).min(NUM_PRIO_TIERS - 1)];
+        let tr = &self.rings[tid];
+        let ring = &tr.tiers[(prio as usize).min(NUM_PRIO_TIERS - 1)];
         if ring.is_full() {
+            return false;
+        }
+        let cur_epoch = self.clear_epoch.0.load(Ordering::Acquire);
+        if tr.local_dedup.contains_or_sync(cur_epoch, pos.hash) {
             return false;
         }
         let (word, bit) = Self::inflight_word_bit(pos.hash);
         if (self.inflight[word].load(Ordering::Relaxed) & bit) != 0 {
+            tr.local_dedup.insert(pos.hash);
             return false;
         }
         if (self.inflight[word].fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
+            tr.local_dedup.insert(pos.hash);
             return false;
         }
         if !ring.try_push(pos, depth) {
             self.inflight[word].fetch_and(!bit, Ordering::Relaxed);
             return false;
         }
+        tr.local_dedup.insert(pos.hash);
         true
     }
 
@@ -664,6 +769,7 @@ impl InteriorOracle {
     pub fn clear_inflight(&self, hash: u64) {
         let (word, bit) = Self::inflight_word_bit(hash);
         self.inflight[word].fetch_and(!bit, Ordering::Relaxed);
+        self.clear_epoch.0.fetch_add(1, Ordering::Release);
     }
 
     /// Updates closed-loop `effective_min_depth` from per-GPU `Q_HIGH + Q_MID` queue occupancy EMA.
@@ -1269,5 +1375,75 @@ mod tests {
             -wdl_btd_to_cp(0.0, 0.0, 1.0)
         );
         assert!(wdl_btd_to_cp(1.0, 0.0, 0.0) >= 1000);
+    }
+
+    #[test]
+    fn btd_scale_parse_and_override_clamps_and_scales_proportionally() {
+        assert_eq!(parse_btd_scale(None), BTD_LOG_ODDS_CP);
+        assert_eq!(parse_btd_scale(Some("120.5")), 120.5);
+        assert_eq!(parse_btd_scale(Some(" 87.5 ")), 87.5);
+        assert_eq!(parse_btd_scale(Some("10.0")), BTD_SCALE_MIN);
+        assert_eq!(parse_btd_scale(Some("450.0")), BTD_SCALE_MAX);
+        assert_eq!(parse_btd_scale(Some("NaN")), BTD_LOG_ODDS_CP);
+        assert_eq!(parse_btd_scale(Some("inf")), BTD_LOG_ODDS_CP);
+        assert_eq!(parse_btd_scale(Some("not-a-number")), BTD_LOG_ODDS_CP);
+
+        let w = 0.65f32;
+        let d = 0.25f32;
+        let l = 0.10f32;
+        let cp_lo = wdl_btd_to_cp_with_scale(w, d, l, 50.0);
+        let cp_def = wdl_btd_to_cp_with_scale(w, d, l, 95.0);
+        let cp_hi = wdl_btd_to_cp_with_scale(w, d, l, 180.0);
+        assert!(cp_lo < cp_def && cp_def < cp_hi);
+        // Out-of-range scales clamp identically to 50.0 and 180.0.
+        assert_eq!(wdl_btd_to_cp_with_scale(w, d, l, 1.0), cp_lo);
+        assert_eq!(wdl_btd_to_cp_with_scale(w, d, l, 999.0), cp_hi);
+        assert_eq!(wdl_btd_to_cp_with_scale(w, d, l, f32::NAN), cp_def);
+        // Exact antisymmetry at arbitrary scale.
+        assert_eq!(
+            wdl_btd_to_cp_with_scale(w, d, l, 130.0),
+            -wdl_btd_to_cp_with_scale(l, d, w, 130.0)
+        );
+    }
+
+    #[test]
+    fn oracle_local_dedup_ring_filters_before_inflight_and_wraps_at_64() {
+        let oracle = InteriorOracle::new(1);
+        let mut p0 = Position::startpos();
+        p0.hash = 0xDEAD_BEEF_0001;
+
+        assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_HIGH, 8, &p0));
+
+        // Manually clear ONLY the shared inflight bit without bumping clear_epoch.
+        // tid=0 must still be filtered by its thread-local 64-entry ring before touching inflight.
+        let (word, bit) = InteriorOracle::inflight_word_bit(p0.hash);
+        oracle.inflight[word].fetch_and(!bit, Ordering::Relaxed);
+        assert!(!oracle.try_enqueue_prio(0, InteriorOracle::PRIO_HIGH, 8, &p0));
+
+        // Another thread tid=1 has its own isolated local filter and sees inflight==0 -> succeeds.
+        assert!(oracle.try_enqueue_prio(1, InteriorOracle::PRIO_HIGH, 8, &p0));
+
+        // Evict p0 from tid=0's 64-entry local dedup ring by inserting 64 distinct hashes.
+        let mut drained = Vec::new();
+        oracle.drain_batch(4, &mut drained, 64);
+        for i in 0..LOCAL_DEDUP_CAP {
+            let mut p = Position::startpos();
+            p.hash = 0x5500_0000 + i as u64;
+            assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_MID, 6, &p));
+            if i == 31 {
+                // Keep SPSC ring below capacity while advancing the local dedup ring.
+                oracle.drain_batch(4, &mut drained, 64);
+            }
+        }
+        oracle.drain_batch(4, &mut drained, 64);
+
+        // Clear shared inflight bit for p0 without bumping clear_epoch; p0 is now evicted from tid=0 ring.
+        oracle.inflight[word].fetch_and(!bit, Ordering::Relaxed);
+        assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_HIGH, 8, &p0));
+
+        // Calling clear_inflight bumps clear_epoch so tid=0 immediately accepts re-enqueue of p0.
+        oracle.drain_batch(4, &mut drained, 64);
+        oracle.clear_inflight(p0.hash);
+        assert!(oracle.try_enqueue_prio(0, InteriorOracle::PRIO_HIGH, 8, &p0));
     }
 }
