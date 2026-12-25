@@ -15,7 +15,7 @@ except ImportError:
 import threading
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,7 @@ from train.models.looped_smolgen import (
     QatLinear,
     export_finn_weights,
     load_finn_weights,
+    read_finn_header_config,
 )
 from train.muon import MuonAdamW, apply_qk_clip
 
@@ -48,6 +49,8 @@ class LossConfig:
     consistency_weight: float = 0.35
     huber_delta: float = 0.25
     mlh_norm_scale: float = 64.0
+    volatility_aux: bool = False
+    volatility_huber_delta: float = 0.5
 
 
 @dataclass(slots=True, frozen=True)
@@ -86,6 +89,57 @@ def _policy_loss_per_sample(policy_logits: torch.Tensor, batch: TrainingBatch) -
     return -(policy_target * F.log_softmax(logits, dim=-1)).sum(dim=-1)
 
 
+def _uncertainty_loss_per_sample(
+    logvar: torch.Tensor,
+    q_pred: torch.Tensor,
+    q_target: torch.Tensor,
+    target_wdl: torch.Tensor,
+    *,
+    volatility_aux: bool,
+    huber_delta: float,
+    q_ref_t2: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not volatility_aux:
+        return 0.5 * (torch.exp(-logvar) * (q_pred.detach() - q_target).pow(2) + logvar)
+    huber_err_sq = 2.0 * F.huber_loss(
+        q_pred.detach(), q_target, delta=max(1e-3, float(huber_delta)), reduction="none"
+    )
+    # Trinomial outcome variance Var(Z | W, D, L) = (W + L) - (W - L)^2.
+    wdl_var = (target_wdl[:, 0] + target_wdl[:, 2] - q_target.pow(2)).clamp(0.0, 1.0)
+    var_obs = huber_err_sq + 0.05 * wdl_var
+    if q_ref_t2 is not None:
+        var_obs = var_obs + 0.25 * (q_ref_t2.detach() - q_pred.detach()).pow(2)
+    var_obs = var_obs.clamp(1e-4, 4.0)
+    sigma_sg = torch.exp(0.5 * logvar).detach()
+    beta_nll = 0.5 * sigma_sg * (torch.exp(-logvar) * var_obs + logvar)
+    huber_lv = F.huber_loss(logvar, torch.log(var_obs), delta=1.0, reduction="none")
+    return beta_nll + 0.5 * huber_lv
+
+
+def _resolve_loss_weights(
+    raw_weight: torch.Tensor,
+    *,
+    unweighted_wdl: bool,
+    weight_boost: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute de-stacked base weights and calibration-safe WDL weights."""
+    raw_w = raw_weight.float().clamp_min(1e-6)
+    boost_f = float(weight_boost)
+    if boost_f > 1.0 + 1e-6:
+        is_boosted = raw_w > (1.0 + 1e-6)
+        # Boosted rows already appear boost_f times in the window perm; divide out boost_f
+        # so sampling boost never double-stacks onto batch.weight.
+        sample_w = torch.where(is_boosted, (raw_w / boost_f).clamp_min(1.0), raw_w)
+        # Horvitz-Thompson inverse weight keeps expected WDL contribution at <= 1.0x.
+        non_boost_wdl = torch.ones_like(raw_w) if unweighted_wdl else raw_w.clamp_max(1.0)
+        wdl_w = torch.where(is_boosted, torch.full_like(raw_w, 1.0 / boost_f), non_boost_wdl)
+        wdl_w = wdl_w / wdl_w.mean().clamp_min(1e-6)
+        return sample_w, wdl_w
+    if unweighted_wdl:
+        return raw_w, torch.ones_like(raw_w)
+    return raw_w, raw_w / raw_w.mean().clamp_min(1e-6)
+
+
 def compute_multitask_loss_tensors(
     out_t1: ModelOutput,
     out_t2: ModelOutput,
@@ -97,9 +151,15 @@ def compute_multitask_loss_tensors(
     optimistic_policy_temp: float = 0.25,
     tier2_amortize_weight: float = 0.0,
     use_tier2: bool = True,
+    unweighted_wdl: bool = False,
+    weight_boost: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute weighted losses returning detached 0-d GPU tensors to avoid per-step host sync."""
-    sample_w = batch.weight.float().clamp_min(1e-6)
+    sample_w, wdl_base_w = _resolve_loss_weights(
+        batch.weight,
+        unweighted_wdl=unweighted_wdl,
+        weight_boost=weight_boost,
+    )
 
     target_wdl = batch.wdl.float()
     wdl_t2_per = -(target_wdl * F.log_softmax(out_t2.wdl_logits.float(), dim=-1)).sum(dim=-1)
@@ -114,7 +174,14 @@ def compute_multitask_loss_tensors(
     q_pred = probs_t2[:, 0] - probs_t2[:, 2]
     q_target = target_wdl[:, 0] - target_wdl[:, 2]
     logvar = out_t2.uncertainty_logvar.float()
-    het_nll_per = 0.5 * (torch.exp(-logvar) * (q_pred.detach() - q_target).pow(2) + logvar)
+    het_nll_per = _uncertainty_loss_per_sample(
+        logvar,
+        q_pred,
+        q_target,
+        target_wdl,
+        volatility_aux=cfg.volatility_aux,
+        huber_delta=cfg.volatility_huber_delta,
+    )
 
     policy_per = _policy_loss_per_sample(out_t2.policy_logits, batch)
 
@@ -123,6 +190,7 @@ def compute_multitask_loss_tensors(
         scale = surprise.median().clamp_min(1e-3)
         sample_w = sample_w * (surprise / scale).clamp(0.25, 4.0).pow(hard_mine_gamma)
     norm_w = sample_w / sample_w.mean().clamp_min(1e-6)
+    wdl_w = wdl_base_w if (unweighted_wdl or float(weight_boost) > 1.0 + 1e-6) else norm_w
 
     if optimistic_policy_alpha > 0.0:
         opt_temp = max(1e-3, float(optimistic_policy_temp))
@@ -140,9 +208,9 @@ def compute_multitask_loss_tensors(
         out_t2.mlh.float(), mlh_target, delta=cfg.huber_delta, reduction="none"
     )
 
-    wdl_loss = (wdl_t2_per * norm_w).mean()
-    wdl_kl_loss = (wdl_kl_per * norm_w).mean()
-    wdl_t1_loss = (wdl_t1_per * norm_w).mean() if use_tier2 else wdl_loss
+    wdl_loss = (wdl_t2_per * wdl_w).mean()
+    wdl_kl_loss = (wdl_kl_per * wdl_w).mean()
+    wdl_t1_loss = (wdl_t1_per * wdl_w).mean() if use_tier2 else wdl_loss
     het_loss = (het_nll_per * norm_w).mean()
     policy_loss = (policy_per * pol_w).mean()
     mlh_loss = (mlh_per * norm_w).mean()
@@ -154,8 +222,14 @@ def compute_multitask_loss_tensors(
         probs_t1 = F.softmax(out_t1.wdl_logits.float(), dim=-1)
         q_pred_t1 = probs_t1[:, 0] - probs_t1[:, 2]
         logvar_t1 = out_t1.uncertainty_logvar.float()
-        het_t1_per = 0.5 * (
-            torch.exp(-logvar_t1) * (q_pred_t1.detach() - q_target).pow(2) + logvar_t1
+        het_t1_per = _uncertainty_loss_per_sample(
+            logvar_t1,
+            q_pred_t1,
+            q_target,
+            target_wdl,
+            volatility_aux=cfg.volatility_aux,
+            huber_delta=cfg.volatility_huber_delta,
+            q_ref_t2=q_pred,
         )
         mlh_t1_per = F.huber_loss(
             out_t1.mlh.float(), mlh_target, delta=cfg.huber_delta, reduction="none"
@@ -229,6 +303,8 @@ def compute_multitask_loss(
     optimistic_policy_temp: float = 0.25,
     tier2_amortize_weight: float = 0.0,
     use_tier2: bool = True,
+    unweighted_wdl: bool = False,
+    weight_boost: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute weighted WDL CE, heteroscedastic NLL, policy KL/CE, MLH Huber, and Tier-1->2 consistency."""
     total, metrics_t = compute_multitask_loss_tensors(
@@ -241,6 +317,8 @@ def compute_multitask_loss(
         optimistic_policy_temp=optimistic_policy_temp,
         tier2_amortize_weight=tier2_amortize_weight,
         use_tier2=use_tier2,
+        unweighted_wdl=unweighted_wdl,
+        weight_boost=weight_boost,
     )
     return total, {k: float(v.item()) for k, v in metrics_t.items()}
 
@@ -251,6 +329,7 @@ def compute_distill_loss_tensor(
     *,
     temp: float = 1.5,
     sample_w: torch.Tensor | None = None,
+    wdl_w: torch.Tensor | None = None,
     policy_top_k: int = 64,
     student_mlh_scale: float = 1.0,
     teacher_mlh_scale: float = 1.0,
@@ -287,7 +366,17 @@ def compute_distill_loss_tensor(
         teacher.uncertainty_logvar.float().detach(),
         reduction="none",
     )
-    per_sample = pol_kl_per + 1.5 * wdl_kl_per + mlh_distill_w * mlh_per + 0.25 * unc_per
+    aux_per = pol_kl_per + mlh_distill_w * mlh_per + 0.25 * unc_per
+    if wdl_w is not None:
+        ww = wdl_w.float().clamp_min(1e-6)
+        ww = ww / ww.mean().clamp_min(1e-6)
+        wdl_term = (wdl_kl_per * ww).mean()
+        if sample_w is not None:
+            sw = sample_w.float().clamp_min(1e-6)
+            sw = sw / sw.mean().clamp_min(1e-6)
+            return 1.5 * wdl_term + (aux_per * sw).mean()
+        return 1.5 * wdl_term + aux_per.mean()
+    per_sample = aux_per + 1.5 * wdl_kl_per
     if sample_w is not None:
         w = sample_w.float().clamp_min(1e-6)
         w = w / w.mean().clamp_min(1e-6)
@@ -970,7 +1059,7 @@ def _load_window_state(
     return ds, perm
 
 
-_TORCHAO_FP8_SKIP = ("input_proj", "value_head", "policy_head", "smolgen_")
+_TORCHAO_FP8_SKIP = ("input_proj", "value_head", "policy_head", "smolgen_", "tier2_lora")
 
 
 def _should_use_torchao_fp8(mod: torch.nn.Module, fqn: str) -> bool:
@@ -1013,6 +1102,79 @@ def _unwrap_fp8_linear_inplace(root: torch.nn.Module) -> int:
     return replaced
 
 
+def _to_sparse_policy(
+    policy: torch.Tensor,
+    policy_prob: torch.Tensor | None,
+    target_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if policy_prob is not None:
+        cur_k = int(policy.shape[1])
+        if cur_k == target_k:
+            return policy.to(dtype=torch.int16), policy_prob.to(dtype=torch.float16)
+        if cur_k > target_k:
+            sub_idx = policy[:, :target_k].to(dtype=torch.int16)
+            sub_prob = policy_prob[:, :target_k].float()
+            sums = sub_prob.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            return sub_idx, (sub_prob / sums).to(dtype=torch.float16)
+        pad = target_k - cur_k
+        return (
+            F.pad(policy.to(dtype=torch.int16), (0, pad), value=0),
+            F.pad(policy_prob.to(dtype=torch.float16), (0, pad), value=0.0),
+        )
+    if policy.ndim == 1:
+        bsz = int(policy.shape[0])
+        p_idx = torch.zeros((bsz, target_k), dtype=torch.int16, device=policy.device)
+        p_prob = torch.zeros((bsz, target_k), dtype=torch.float16, device=policy.device)
+        p_idx[:, 0] = policy.to(dtype=torch.int16)
+        p_prob[:, 0] = 1.0
+        return p_idx, p_prob
+    top_vals, top_idx = torch.topk(policy.float(), k=min(target_k, int(policy.shape[1])), dim=-1)
+    top_vals = top_vals.clamp_min(0.0)
+    sums = top_vals.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    top_vals = top_vals / sums
+    if top_idx.shape[1] < target_k:
+        pad = target_k - int(top_idx.shape[1])
+        top_idx = F.pad(top_idx, (0, pad), value=0)
+        top_vals = F.pad(top_vals, (0, pad), value=0.0)
+    return top_idx.to(dtype=torch.int16), top_vals.to(dtype=torch.float16)
+
+
+def _concat_training_batches(
+    main_batch: TrainingBatch,
+    anchor_batch: TrainingBatch,
+    *,
+    cap_anchor_weight: bool = False,
+) -> TrainingBatch:
+    """Concatenate primary and anchor batches while unifying mixed policy representations."""
+    a_weight = anchor_batch.weight.clamp_max(1.0) if cap_anchor_weight else anchor_batch.weight
+    if (
+        main_batch.policy_prob is None
+        and anchor_batch.policy_prob is None
+        and main_batch.policy.ndim == anchor_batch.policy.ndim
+    ):
+        pol = torch.cat((main_batch.policy, anchor_batch.policy), dim=0)
+        pol_prob: torch.Tensor | None = None
+    else:
+        widths = [
+            int(b.policy.shape[1])
+            for b in (main_batch, anchor_batch)
+            if b.policy_prob is not None
+        ]
+        target_k = max(widths) if widths else 32
+        m_idx, m_prob = _to_sparse_policy(main_batch.policy, main_batch.policy_prob, target_k)
+        a_idx, a_prob = _to_sparse_policy(anchor_batch.policy, anchor_batch.policy_prob, target_k)
+        pol = torch.cat((m_idx, a_idx), dim=0)
+        pol_prob = torch.cat((m_prob, a_prob), dim=0)
+    return TrainingBatch(
+        planes=torch.cat((main_batch.planes, anchor_batch.planes), dim=0),
+        wdl=torch.cat((main_batch.wdl, anchor_batch.wdl), dim=0),
+        policy=pol,
+        mlh=torch.cat((main_batch.mlh, anchor_batch.mlh), dim=0),
+        weight=torch.cat((main_batch.weight, a_weight), dim=0),
+        policy_prob=pol_prob,
+    )
+
+
 class _CudaBatchPrefetcher:
     """Two-slot pinned-memory CUDA batch prefetcher with async shard-window preloading."""
 
@@ -1033,9 +1195,19 @@ class _CudaBatchPrefetcher:
         decided_keep_prob: float,
         decided_q_thresh: float,
         weight_boost: float = 1.0,
+        anchor_shards: list[Path] | None = None,
+        anchor_max_ram_shards: int = 0,
+        anchor_batch_size: int = 0,
+        initial_anchor_dataset: NpzShardDataset | None = None,
+        initial_anchor_perm: torch.Tensor | None = None,
+        anchor_shard_cursor: int = 0,
+        anchor_shard_rng: np.random.Generator | None = None,
+        anchor_perm_gen: torch.Generator | None = None,
     ) -> None:
         self._device = device
         self._batch_size = batch_size
+        self._anchor_bs = max(0, min(batch_size - 1, int(anchor_batch_size)))
+        self._main_bs = batch_size - self._anchor_bs
         self._plane_dtype = torch.bfloat16 if use_bf16 else torch.float32
         self._base_shards = base_shards
         self._priority_shards = priority_shards
@@ -1052,10 +1224,20 @@ class _CudaBatchPrefetcher:
         self._sampling_lock = threading.Lock()
         self._resample_pending = False
 
+        self._anchor_shards = list(anchor_shards) if anchor_shards else []
+        self._anchor_max_ram_shards = int(anchor_max_ram_shards)
+        self._anchor_dataset = initial_anchor_dataset
+        self._anchor_perm = initial_anchor_perm
+        self._anchor_cursor = 0
+        self._anchor_shard_cursor = int(anchor_shard_cursor)
+        self._anchor_shard_rng = anchor_shard_rng
+        self._anchor_perm_gen = anchor_perm_gen
+
         self._stream = torch.cuda.Stream(device=device)
         self._num_slots = 3
         self._slot_cursor = 0
         self._pin_slots: list[dict[str, torch.Tensor]] = [{} for _ in range(self._num_slots)]
+        self._anchor_pin_slots: list[dict[str, torch.Tensor]] = [{} for _ in range(self._num_slots)]
         self._slot_copy_events: list[torch.cuda.Event | None] = [None] * self._num_slots
         self._queue: queue.Queue[
             tuple[TrainingBatch | BaseException, torch.cuda.Event | None]
@@ -1107,6 +1289,22 @@ class _CudaBatchPrefetcher:
                     window.append(self._priority_shards[int(idx)])
         return window
 
+    def _next_anchor_window_paths(self) -> list[Path]:
+        assert self._anchor_shard_rng is not None
+        win_sz = (
+            self._anchor_max_ram_shards
+            if self._anchor_max_ram_shards > 0
+            else len(self._anchor_shards)
+        )
+        if self._anchor_shard_cursor >= len(self._anchor_shards):
+            self._anchor_shard_rng.shuffle(self._anchor_shards)
+            self._anchor_shard_cursor = 0
+        window = list(
+            self._anchor_shards[self._anchor_shard_cursor : self._anchor_shard_cursor + win_sz]
+        )
+        self._anchor_shard_cursor += len(window)
+        return window
+
     def _put_item(
         self, item: tuple[TrainingBatch | BaseException, torch.cuda.Event | None]
     ) -> bool:
@@ -1117,6 +1315,40 @@ class _CudaBatchPrefetcher:
             except queue.Full:
                 continue
         return False
+
+    def _stage_to_device(
+        self,
+        ds: NpzShardDataset,
+        g: dict[str, torch.Tensor | None],
+    ) -> TrainingBatch:
+        wdl_h = g["wdl"]
+        pol_h = g["policy"]
+        mlh_h = g["mlh"]
+        weight_h = g["weight"]
+        pol_prob_h = g["policy_prob"]
+        dense_h = g["planes_dense"]
+        bits_h = g["planes_bits"]
+        tail_h = g["planes_tail"]
+        assert wdl_h is not None and pol_h is not None and mlh_h is not None and weight_h is not None
+        if dense_h is not None:
+            planes_d = dense_h.to(self._device, dtype=self._plane_dtype, non_blocking=True)
+        else:
+            assert bits_h is not None and tail_h is not None
+            bits_d = bits_h.to(self._device, non_blocking=True)
+            tail_d = tail_h.to(self._device, non_blocking=True)
+            planes_d = ds.unpack_device_planes(bits_d, tail_d, out_dtype=self._plane_dtype)
+        return TrainingBatch(
+            planes=planes_d,
+            wdl=wdl_h.to(self._device, non_blocking=True),
+            policy=pol_h.to(self._device, non_blocking=True),
+            mlh=mlh_h.to(self._device, non_blocking=True),
+            weight=weight_h.to(self._device, non_blocking=True),
+            policy_prob=(
+                pol_prob_h.to(self._device, non_blocking=True)
+                if pol_prob_h is not None
+                else None
+            ),
+        )
 
     def _run(self) -> None:
         try:
@@ -1142,7 +1374,7 @@ class _CudaBatchPrefetcher:
 
                 n_perm = int(self._perm.numel())
                 exhausted = self._cursor >= n_perm or (
-                    n_perm >= self._batch_size and self._cursor + self._batch_size > n_perm
+                    n_perm >= self._main_bs and self._cursor + self._main_bs > n_perm
                 )
                 if exhausted:
                     if self._base_shards:
@@ -1186,9 +1418,42 @@ class _CudaBatchPrefetcher:
                         weight_boost=cur_boost,
                     )
 
-                end = min(n_perm, self._cursor + self._batch_size)
+                end = min(n_perm, self._cursor + self._main_bs)
                 idx = self._perm[self._cursor : end]
                 self._cursor = end
+
+                anchor_idx: torch.Tensor | None = None
+                if self._anchor_bs > 0 and self._anchor_dataset is not None and self._anchor_perm is not None:
+                    a_n = int(self._anchor_perm.numel())
+                    a_exhausted = self._anchor_cursor >= a_n or (
+                        a_n >= self._anchor_bs and self._anchor_cursor + self._anchor_bs > a_n
+                    )
+                    if a_exhausted:
+                        if self._anchor_shards and self._anchor_max_ram_shards > 0 and len(self._anchor_shards) > self._anchor_max_ram_shards:
+                            assert self._anchor_shard_rng is not None
+                            a_paths = self._next_anchor_window_paths()
+                            a_seed = int(self._anchor_shard_rng.integers(0, 2**31 - 1))
+                            self._anchor_dataset, self._anchor_perm = _load_window_state(
+                                a_paths,
+                                a_seed,
+                                decided_keep_prob=1.0,
+                                decided_q_thresh=self._decided_q_thresh,
+                                weight_boost=1.0,
+                            )
+                        else:
+                            assert self._anchor_perm_gen is not None
+                            self._anchor_perm = _build_window_perm(
+                                self._anchor_dataset,
+                                self._anchor_perm_gen,
+                                decided_keep_prob=1.0,
+                                decided_q_thresh=self._decided_q_thresh,
+                                weight_boost=1.0,
+                            )
+                        self._anchor_cursor = 0
+                        a_n = int(self._anchor_perm.numel())
+                    a_end = min(a_n, self._anchor_cursor + self._anchor_bs)
+                    anchor_idx = self._anchor_perm[self._anchor_cursor : a_end]
+                    self._anchor_cursor = a_end
 
                 slot_id = self._slot_cursor
                 self._slot_cursor = (slot_id + 1) % self._num_slots
@@ -1198,41 +1463,25 @@ class _CudaBatchPrefetcher:
                 slot = self._pin_slots[slot_id]
 
                 ds = self._dataset
-                g = ds.gather_into_slot(idx, slot, cap=self._batch_size, pin_memory=True)
-                wdl_h = g["wdl"]
-                pol_h = g["policy"]
-                mlh_h = g["mlh"]
-                weight_h = g["weight"]
-                pol_prob_h = g["policy_prob"]
-                dense_h = g["planes_dense"]
-                bits_h = g["planes_bits"]
-                tail_h = g["planes_tail"]
-                assert wdl_h is not None and pol_h is not None and mlh_h is not None and weight_h is not None
+                g = ds.gather_into_slot(idx, slot, cap=self._main_bs, pin_memory=True)
+                a_g: dict[str, torch.Tensor | None] | None = None
+                if anchor_idx is not None and self._anchor_dataset is not None:
+                    a_g = self._anchor_dataset.gather_into_slot(
+                        anchor_idx,
+                        self._anchor_pin_slots[slot_id],
+                        cap=self._anchor_bs,
+                        pin_memory=True,
+                    )
 
                 with torch.cuda.stream(self._stream):
-                    if dense_h is not None:
-                        planes_d = dense_h.to(
-                            self._device, dtype=self._plane_dtype, non_blocking=True
+                    batch = self._stage_to_device(ds, g)
+                    if a_g is not None and self._anchor_dataset is not None:
+                        anchor_batch = self._stage_to_device(self._anchor_dataset, a_g)
+                        batch = _concat_training_batches(
+                            batch,
+                            anchor_batch,
+                            cap_anchor_weight=(cur_boost > 1.0 + 1e-6),
                         )
-                    else:
-                        assert bits_h is not None and tail_h is not None
-                        bits_d = bits_h.to(self._device, non_blocking=True)
-                        tail_d = tail_h.to(self._device, non_blocking=True)
-                        planes_d = ds.unpack_device_planes(
-                            bits_d, tail_d, out_dtype=self._plane_dtype
-                        )
-                    batch = TrainingBatch(
-                        planes=planes_d,
-                        wdl=wdl_h.to(self._device, non_blocking=True),
-                        policy=pol_h.to(self._device, non_blocking=True),
-                        mlh=mlh_h.to(self._device, non_blocking=True),
-                        weight=weight_h.to(self._device, non_blocking=True),
-                        policy_prob=(
-                            pol_prob_h.to(self._device, non_blocking=True)
-                            if pol_prob_h is not None
-                            else None
-                        ),
-                    )
                     ev = torch.cuda.Event()
                     ev.record(self._stream)
                     self._slot_copy_events[slot_id] = ev
@@ -1332,16 +1581,27 @@ def wsd_lr_multiplier(
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
 
 
-def _config_from_name(name: str) -> LoopedSmolgenConfig:
+def _config_from_name(
+    name: str,
+    *,
+    ffn_type: str = "swiglu",
+    tier2_lora_rank: int = 0,
+) -> LoopedSmolgenConfig:
     if name == "frontier":
-        return LoopedSmolgenConfig.frontier()
-    if name in ("mid60", "looped_mid60"):
-        return LoopedSmolgenConfig.mid60()
-    if name == "looped_deep":
-        return LoopedSmolgenConfig.looped_deep()
-    if name == "medium":
-        return LoopedSmolgenConfig.medium()
-    return LoopedSmolgenConfig.micro()
+        base = LoopedSmolgenConfig.frontier()
+    elif name in ("mid60", "looped_mid60"):
+        base = LoopedSmolgenConfig.mid60()
+    elif name in ("looped_ld45m", "ld45m"):
+        base = LoopedSmolgenConfig.looped_ld45m()
+    elif name == "looped_deep":
+        base = LoopedSmolgenConfig.looped_deep()
+    elif name == "medium":
+        base = LoopedSmolgenConfig.medium()
+    else:
+        base = LoopedSmolgenConfig.micro()
+    if ffn_type != base.ffn_type or tier2_lora_rank != base.tier2_lora_rank:
+        return replace(base, ffn_type=ffn_type, tier2_lora_rank=int(tier2_lora_rank))
+    return base
 
 
 def _detect_ddp_env() -> tuple[int, int, int]:
@@ -1355,6 +1615,8 @@ def train_stage1(
     cfg: LoopedSmolgenConfig,
     *,
     data_path: Path | None = None,
+    anchor_data_path: Path | None = None,
+    anchor_frac: float = 0.0,
     smoke: bool = False,
     steps: int = 20,
     batch_size: int = 16,
@@ -1373,6 +1635,7 @@ def train_stage1(
     decided_q_thresh: float = 0.96,
     cooldown_decided_keep: float | None = None,
     cooldown_weight_boost: float = 1.0,
+    cooldown_unweighted_wdl: bool | None = None,
     hard_mine_gamma: float = 0.0,
     qat_start_step: int | None = None,
     loss_cfg: LossConfig = LossConfig(),
@@ -1402,6 +1665,7 @@ def train_stage1(
     optimistic_policy_temp: float = 0.25,
     tier2_amortize_weight: float = 0.0,
     teacher_ckpt: Path | None = None,
+    teacher_finn: Path | None = None,
     teacher_config: str = "frontier",
     distill_alpha: float = 0.0,
     distill_temp: float = 1.5,
@@ -1412,6 +1676,10 @@ def train_stage1(
         raise ValueError("pass either data_path or smoke=True")
     if fp8_backend not in ("native", "torchao"):
         raise ValueError(f"unsupported fp8_backend {fp8_backend!r}; choose 'native' or 'torchao'")
+    if teacher_ckpt is not None and teacher_finn is not None:
+        raise ValueError("pass at most one of teacher_ckpt or teacher_finn")
+    if not (0.0 <= float(anchor_frac) < 1.0):
+        raise ValueError(f"anchor_frac must be in [0, 1), got {anchor_frac}")
     if lr_schedule == "wsd_sqrt":
         lr_schedule = "wsd"
         wsd_decay_style = "sqrt"
@@ -1451,6 +1719,17 @@ def train_stage1(
         qat_enabled=(qat_start_step == 0),
         mlh_norm_scale=eff_mlh_scale,
     ).to(device)
+    if is_main and cfg.tier2_lora_rank > 0:
+        lora_params = model.tier2_lora_param_count()
+        total_params = sum(p.numel() for p in set(model.parameters()))
+        base_params = max(1, total_params - lora_params)
+        pct = 100.0 * float(lora_params) / float(base_params)
+        print(
+            f"tier2 depth-aware LoRA enabled: rank={cfg.tier2_lora_rank} "
+            f"tier2_steps={cfg.k_tier2 - cfg.k_tier1} "
+            f"lora_params={lora_params:,} (+{pct:.2f}% over {base_params:,} base params).",
+            flush=True,
+        )
     if use_flex_attn:
         n_flex = model.set_flex_attn(True)
         if is_main:
@@ -1648,11 +1927,13 @@ def train_stage1(
         from torch.nn.parallel import DistributedDataParallel
 
         ddp_mod: torch.nn.Module = _DdpUnifiedRunner(model, split_frac=split_tier2_frac)
+        dynamic_lora = cfg.tier2_lora_rank > 0 and (tier2_start_step > 0 or tier2_prob < 1.0)
         ddp_wrapped = DistributedDataParallel(
             ddp_mod,
             device_ids=[local_rank] if device.type == "cuda" else None,
             output_device=local_rank if device.type == "cuda" else None,
-            static_graph=True,
+            static_graph=not dynamic_lora,
+            find_unused_parameters=dynamic_lora,
             gradient_as_bucket_view=True,
         )
         if compile_model and device.type == "cuda":
@@ -1674,7 +1955,25 @@ def train_stage1(
     teacher_t1: torch.nn.Module | None = None
     teacher_t2: torch.nn.Module | None = None
     teacher_mlh_scale = 1.0
-    if teacher_ckpt is not None and distill_alpha > 0.0:
+    if teacher_finn is not None and distill_alpha > 0.0:
+        if not teacher_finn.is_file():
+            raise FileNotFoundError(f"teacher_finn not found: {teacher_finn}")
+        t_cfg = read_finn_header_config(teacher_finn)
+        teacher_mlh_scale = 1.0
+        teacher_model = LoopedSmolgenNet(t_cfg, mlh_norm_scale=teacher_mlh_scale)
+        t_info = load_finn_weights(teacher_model, teacher_finn, mlh_norm_scale=teacher_mlh_scale)
+        teacher_model = teacher_model.to(device).eval()
+        for tp in teacher_model.parameters():
+            tp.requires_grad_(False)
+        if is_main:
+            print(
+                f"online FINNWT01 distillation enabled: teacher_finn={teacher_finn} "
+                f"(d={t_cfg.d_model}, h={t_cfg.n_heads}, loop={t_cfg.n_loop_layers}, "
+                f"k1={t_cfg.k_tier1}, k2={t_cfg.k_tier2}, tensors={t_info['tensors']}) "
+                f"alpha={distill_alpha:.2f} temp={distill_temp:.2f}",
+                flush=True,
+            )
+    elif teacher_ckpt is not None and distill_alpha > 0.0:
         if not teacher_ckpt.is_file():
             raise FileNotFoundError(f"teacher_ckpt not found: {teacher_ckpt}")
         t_cfg = _config_from_name(teacher_config)
@@ -1729,8 +2028,24 @@ def train_stage1(
     shard_cursor = 0
     shard_rng = np.random.default_rng(rank_seed)
 
+    anchor_dataset: NpzShardDataset | None = None
+    anchor_perm: torch.Tensor | None = None
+    anchor_cursor = 0
+    anchor_shards: list[Path] = []
+    anchor_shard_cursor = 0
+    anchor_max_ram_shards = max(1, max_ram_shards // 4) if max_ram_shards > 0 else 0
+    anchor_perm_gen = torch.Generator(device="cpu").manual_seed(rank_seed ^ 0x9E3779B9)
+    anchor_shard_rng = np.random.default_rng(rank_seed ^ 0x9E3779B9)
+    anchor_bs = (
+        max(1, min(batch_size - 1, int(round(batch_size * float(anchor_frac)))))
+        if (anchor_data_path is not None and float(anchor_frac) > 0.0 and batch_size >= 2)
+        else 0
+    )
+    main_bs = batch_size - anchor_bs
+
     active_keep_prob = float(decided_keep_prob)
     active_weight_boost = 1.0
+    active_unweighted_wdl = False
 
     def _load_next_window() -> None:
         nonlocal dataset, n_samples, perm, cursor, shard_cursor
@@ -1755,6 +2070,24 @@ def train_stage1(
             weight_boost=active_weight_boost,
         )
         cursor = 0
+
+    def _load_next_anchor_window() -> None:
+        nonlocal anchor_dataset, anchor_perm, anchor_cursor, anchor_shard_cursor
+        win_sz = anchor_max_ram_shards if anchor_max_ram_shards > 0 else len(anchor_shards)
+        if anchor_shard_cursor >= len(anchor_shards):
+            anchor_shard_rng.shuffle(anchor_shards)
+            anchor_shard_cursor = 0
+        window = anchor_shards[anchor_shard_cursor : anchor_shard_cursor + win_sz]
+        anchor_shard_cursor += len(window)
+        anchor_dataset = NpzShardDataset(window)
+        anchor_perm = _build_window_perm(
+            anchor_dataset,
+            anchor_perm_gen,
+            decided_keep_prob=1.0,
+            decided_q_thresh=decided_q_thresh,
+            weight_boost=1.0,
+        )
+        anchor_cursor = 0
 
     if not smoke and data_path is not None:
         all_shards = _discover_shards(data_path)
@@ -1782,6 +2115,35 @@ def train_stage1(
             )
             cursor = 0
 
+        if anchor_bs > 0 and anchor_data_path is not None:
+            found_anchor = _discover_shards(anchor_data_path)
+            if not found_anchor:
+                raise FileNotFoundError(
+                    f"no .npz or *_planes_bits.npy anchor shards found at {anchor_data_path}"
+                )
+            if ddp_active and len(found_anchor) >= world_size:
+                found_anchor = found_anchor[rank::world_size]
+            anchor_shards = list(found_anchor)
+            if anchor_max_ram_shards > 0 and len(anchor_shards) > anchor_max_ram_shards:
+                anchor_shard_rng.shuffle(anchor_shards)
+                _load_next_anchor_window()
+            else:
+                anchor_dataset = NpzShardDataset(anchor_shards)
+                anchor_perm = _build_window_perm(
+                    anchor_dataset,
+                    anchor_perm_gen,
+                    decided_keep_prob=1.0,
+                    decided_q_thresh=decided_q_thresh,
+                    weight_boost=1.0,
+                )
+                anchor_cursor = 0
+            if is_main:
+                print(
+                    f"anchor mixing enabled: {len(anchor_shards)} shard(s) from {anchor_data_path} "
+                    f"(anchor_frac={anchor_frac:.2f}, anchor_bs={anchor_bs}/{batch_size}).",
+                    flush=True,
+                )
+
     prefetcher: _CudaBatchPrefetcher | None = None
     if not smoke and device.type == "cuda" and dataset is not None and perm is not None and steps > 0:
         prefetcher = _CudaBatchPrefetcher(
@@ -1799,6 +2161,14 @@ def train_stage1(
             decided_keep_prob=active_keep_prob,
             decided_q_thresh=decided_q_thresh,
             weight_boost=active_weight_boost,
+            anchor_shards=anchor_shards,
+            anchor_max_ram_shards=anchor_max_ram_shards,
+            anchor_batch_size=anchor_bs,
+            initial_anchor_dataset=anchor_dataset,
+            initial_anchor_perm=anchor_perm,
+            anchor_shard_cursor=anchor_shard_cursor,
+            anchor_shard_rng=anchor_shard_rng,
+            anchor_perm_gen=anchor_perm_gen,
         )
 
     if decay_frac <= 0.0:
@@ -1860,7 +2230,15 @@ def train_stage1(
                         f"saved pre-decay checkpoint @ step {step}: {save_predecay_ckpt}",
                         flush=True,
                     )
-                if cooldown_decided_keep is not None or cooldown_weight_boost > 1.0:
+                cooldown_sampling_active = (
+                    cooldown_decided_keep is not None or cooldown_weight_boost > 1.0
+                )
+                active_unweighted_wdl = (
+                    cooldown_sampling_active
+                    if cooldown_unweighted_wdl is None
+                    else bool(cooldown_unweighted_wdl)
+                )
+                if cooldown_sampling_active:
                     if cooldown_decided_keep is not None:
                         active_keep_prob = float(cooldown_decided_keep)
                     active_weight_boost = float(cooldown_weight_boost)
@@ -1881,9 +2259,15 @@ def train_stage1(
                     if is_main:
                         print(
                             f"wsd cooldown sampling active @ step {step + 1}: "
-                            f"decided_keep={active_keep_prob:.2f} weight_boost={active_weight_boost:.2f}",
+                            f"decided_keep={active_keep_prob:.2f} weight_boost={active_weight_boost:.2f} "
+                            f"unweighted_wdl={active_unweighted_wdl}",
                             flush=True,
                         )
+                elif active_unweighted_wdl and is_main:
+                    print(
+                        f"wsd cooldown unweighted_wdl=True active @ step {step + 1}",
+                        flush=True,
+                    )
                 if fp8_active and fp8_bf16_cooldown:
                     if fp8_mode == "native":
                         n_unwrapped = model.set_fp8(False)
@@ -1970,7 +2354,7 @@ def train_stage1(
             else:
                 assert dataset is not None and perm is not None
                 n_perm = int(perm.numel())
-                exhausted = cursor >= n_perm or (n_perm >= batch_size and cursor + batch_size > n_perm)
+                exhausted = cursor >= n_perm or (n_perm >= main_bs and cursor + main_bs > n_perm)
                 if exhausted:
                     if base_shards:
                         _load_next_window()
@@ -1985,12 +2369,46 @@ def train_stage1(
                         )
                         cursor = 0
                     n_perm = int(perm.numel())
-                end = min(n_perm, cursor + batch_size)
+                end = min(n_perm, cursor + main_bs)
                 idx = perm[cursor:end]
                 cursor = end
                 batch = dataset.fetch_batch(
                     idx, device, plane_dtype=plane_dtype, slot=cpu_fetch_slot
                 )
+                if anchor_bs > 0 and anchor_dataset is not None and anchor_perm is not None:
+                    a_n = int(anchor_perm.numel())
+                    a_exhausted = anchor_cursor >= a_n or (
+                        a_n >= anchor_bs and anchor_cursor + anchor_bs > a_n
+                    )
+                    if a_exhausted:
+                        if (
+                            anchor_shards
+                            and anchor_max_ram_shards > 0
+                            and len(anchor_shards) > anchor_max_ram_shards
+                        ):
+                            _load_next_anchor_window()
+                            assert anchor_dataset is not None and anchor_perm is not None
+                        else:
+                            anchor_perm = _build_window_perm(
+                                anchor_dataset,
+                                anchor_perm_gen,
+                                decided_keep_prob=1.0,
+                                decided_q_thresh=decided_q_thresh,
+                                weight_boost=1.0,
+                            )
+                            anchor_cursor = 0
+                        a_n = int(anchor_perm.numel())
+                    a_end = min(a_n, anchor_cursor + anchor_bs)
+                    a_idx = anchor_perm[anchor_cursor:a_end]
+                    anchor_cursor = a_end
+                    anchor_batch = anchor_dataset.fetch_batch(
+                        a_idx, device, plane_dtype=plane_dtype
+                    )
+                    batch = _concat_training_batches(
+                        batch,
+                        anchor_batch,
+                        cap_anchor_weight=(active_weight_boost > 1.0 + 1e-6),
+                    )
 
             optimizer.zero_grad(set_to_none=True)
             autocast_ctx = (
@@ -2013,16 +2431,27 @@ def train_stage1(
                     optimistic_policy_temp=optimistic_policy_temp,
                     tier2_amortize_weight=tier2_amortize_weight,
                     use_tier2=step_tier2,
+                    unweighted_wdl=active_unweighted_wdl,
+                    weight_boost=active_weight_boost,
                 )
                 if teacher_model is not None and distill_alpha > 0.0:
                     with torch.no_grad():
                         t_runner = _get_teacher_runner(step_tier2)
                         _, t_out2 = t_runner(batch.planes)
+                    d_sample_w, d_wdl_w = _resolve_loss_weights(
+                        batch.weight,
+                        unweighted_wdl=active_unweighted_wdl,
+                        weight_boost=active_weight_boost,
+                    )
+                    use_decoupled_wdl = (
+                        active_unweighted_wdl or active_weight_boost > 1.0 + 1e-6
+                    )
                     d_loss = compute_distill_loss_tensor(
                         out_t1,
                         t_out2,
                         temp=distill_temp,
-                        sample_w=batch.weight,
+                        sample_w=d_sample_w,
+                        wdl_w=d_wdl_w if use_decoupled_wdl else None,
                         student_mlh_scale=eff_mlh_scale,
                         teacher_mlh_scale=teacher_mlh_scale,
                     )
@@ -2033,7 +2462,8 @@ def train_stage1(
                                 out_t2,
                                 t_out2,
                                 temp=distill_temp,
-                                sample_w=batch.weight,
+                                sample_w=d_sample_w,
+                                wdl_w=d_wdl_w if use_decoupled_wdl else None,
                                 student_mlh_scale=eff_mlh_scale,
                                 teacher_mlh_scale=teacher_mlh_scale,
                             )
@@ -2227,10 +2657,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage-1 training for Finn LoopedSmolgenNet")
     parser.add_argument(
         "--config",
-        choices=("micro", "medium", "looped_deep", "mid60", "looped_mid60", "frontier"),
+        choices=("micro", "medium", "looped_deep", "looped_ld45m", "mid60", "looped_mid60", "frontier"),
         default="micro",
     )
+    parser.add_argument(
+        "--ffn-type",
+        choices=("swiglu", "sqrelu"),
+        default="swiglu",
+        help="FFN architecture: swiglu (FINNWT01 compatible) or 1.5x sqrelu (BT4/BT5 Squared-ReLU)",
+    )
+    parser.add_argument(
+        "--tier2-lora-rank",
+        type=int,
+        default=0,
+        help="Depth-aware LoRA rank applied on Tier-2 loops (k >= k_tier1); 0=disabled (FINNWT01 compatible)",
+    )
     parser.add_argument("--data-dir", type=Path, default=None, help="Directory or .npz shard path")
+    parser.add_argument(
+        "--anchor-data-dir",
+        type=Path,
+        default=None,
+        help="Optional prior-gen anchor shard directory mixed into every batch to prevent cooldown drift",
+    )
+    parser.add_argument(
+        "--anchor-frac",
+        type=float,
+        default=None,
+        help="Fraction [0, 1) of each batch drawn from --anchor-data-dir (defaults to 0.25 when set, 0.0 when unset)",
+    )
     parser.add_argument("--smoke", action="store_true", help="Run synthetic smoke training")
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -2291,6 +2745,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=1.0,
         help="Sampling multiplier for weight > 1 high-signal positions during WSD decay",
+    )
+    parser.add_argument(
+        "--cooldown-unweighted-wdl",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep WDL loss strictly unweighted (1.0x) during WSD cooldown (defaults to True when cooldown sampling is active)",
+    )
+    parser.add_argument(
+        "--volatility-aux",
+        action="store_true",
+        help="Use Huberized Beta-NLL + volatility log-variance loss for smoother hit.sigma calibration",
     )
     parser.add_argument(
         "--hard-mine-gamma",
@@ -2423,8 +2888,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional frozen teacher checkpoint path for online soft-target distillation",
     )
     parser.add_argument(
+        "--teacher-finn",
+        type=Path,
+        default=None,
+        help="Optional frozen FINNWT01 .finn binary teacher for online soft-target KL distillation",
+    )
+    parser.add_argument(
         "--teacher-config",
-        choices=("micro", "medium", "looped_deep", "mid60", "looped_mid60", "frontier"),
+        choices=("micro", "medium", "looped_deep", "looped_ld45m", "mid60", "looped_mid60", "frontier"),
         default="frontier",
         help="Architecture config for --teacher-ckpt",
     )
@@ -2443,7 +2914,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    cfg = _config_from_name(args.config)
+    cfg = _config_from_name(
+        args.config,
+        ffn_type=args.ffn_type,
+        tier2_lora_rank=args.tier2_lora_rank,
+    )
+    anchor_frac = (
+        float(args.anchor_frac)
+        if args.anchor_frac is not None
+        else (0.25 if args.anchor_data_dir is not None else 0.0)
+    )
+    if not (0.0 <= anchor_frac < 1.0):
+        parser.error(f"--anchor-frac must be in [0, 1), got {anchor_frac}")
     mlh_scale = float(args.mlh_norm_scale)
     if mlh_scale <= 0.0:
         parser.error(f"--mlh-norm-scale must be positive, got {mlh_scale}")
@@ -2458,11 +2940,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         tier1_mlh_weight=mlh_w,
         huber_delta=0.25 if normalized_mlh else 10.0,
         mlh_norm_scale=mlh_scale,
+        volatility_aux=bool(args.volatility_aux),
     )
 
     stats = train_stage1(
         cfg,
         data_path=args.data_dir,
+        anchor_data_path=args.anchor_data_dir,
+        anchor_frac=anchor_frac,
         smoke=args.smoke,
         steps=args.steps,
         batch_size=args.batch_size,
@@ -2479,6 +2964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         decided_q_thresh=args.decided_q_thresh,
         cooldown_decided_keep=args.cooldown_decided_keep,
         cooldown_weight_boost=args.cooldown_weight_boost,
+        cooldown_unweighted_wdl=args.cooldown_unweighted_wdl,
         hard_mine_gamma=args.hard_mine_gamma,
         qat_start_step=args.qat_start_step,
         loss_cfg=loss_cfg,
@@ -2508,6 +2994,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         optimistic_policy_temp=args.optimistic_policy_temp,
         tier2_amortize_weight=args.tier2_amortize_weight,
         teacher_ckpt=args.teacher_ckpt,
+        teacher_finn=args.teacher_finn,
         teacher_config=args.teacher_config,
         distill_alpha=args.distill_alpha,
         distill_temp=args.distill_temp,

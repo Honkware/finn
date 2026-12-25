@@ -53,6 +53,8 @@ class LoopedSmolgenConfig:
     input_planes: int = 112
     policy_size: int = POLICY_SIZE
     dropout: float = 0.0
+    ffn_type: str = "swiglu"
+    tier2_lora_rank: int = 0
 
     def __post_init__(self) -> None:
         if self.d_model <= 0 or self.n_heads <= 0 or self.d_model % self.n_heads != 0:
@@ -63,6 +65,10 @@ class LoopedSmolgenConfig:
             raise ValueError(f"invalid loop counts: k_tier1={self.k_tier1}, k_tier2={self.k_tier2}")
         if self.policy_size != POLICY_SIZE:
             raise ValueError(f"policy_size must be {POLICY_SIZE}, got {self.policy_size}")
+        if self.ffn_type not in ("swiglu", "sqrelu"):
+            raise ValueError(f"unsupported ffn_type {self.ffn_type!r}; choose 'swiglu' or 'sqrelu'")
+        if self.tier2_lora_rank < 0:
+            raise ValueError(f"tier2_lora_rank must be non-negative, got {self.tier2_lora_rank}")
 
     @classmethod
     def frontier(cls) -> LoopedSmolgenConfig:
@@ -100,6 +106,22 @@ class LoopedSmolgenConfig:
     def looped_mid60(cls) -> LoopedSmolgenConfig:
         """Alias for mid60 (~58.7M unique parameters, d=640, h=20, ff=1920)."""
         return cls.mid60()
+
+    @classmethod
+    def looped_ld45m(cls) -> LoopedSmolgenConfig:
+        """~41M unique parameters: d=512, h=16, ff=1536, 6 loop blocks (20 layers Tier-1, 32 Tier-2)."""
+        return cls(
+            d_model=512,
+            n_heads=16,
+            d_ff=1536,
+            n_prelude=1,
+            n_loop_layers=6,
+            k_tier1=3,
+            k_tier2=5,
+            n_coda=1,
+            smolgen_hidden=256,
+            smolgen_gen_sz=256,
+        )
 
     @classmethod
     def looped_deep(cls) -> LoopedSmolgenConfig:
@@ -310,7 +332,12 @@ class SmolgenAttention(nn.Module):
             qat_enabled=qat_enabled,
         )
 
-    def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        smolgen_weight_gen: torch.Tensor,
+        qkv_delta: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         bsz = x.shape[0]
         comp = self.smolgen_compress(x).reshape(bsz, BOARD_SQUARES * SMOLGEN_COMPRESS_DIM)
         mid = F.silu(self.smolgen_norm(self.smolgen_fc1(comp)))
@@ -325,11 +352,14 @@ class SmolgenAttention(nn.Module):
         )
 
         if self.use_fp8_linear and not self.qkv.qat_enabled:
-            qkv = _linear_op(x, self.qkv.weight, None, True).view(
-                bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head
-            )
+            qkv_proj = _linear_op(x, self.qkv.weight, None, True)
         else:
-            qkv = self.qkv(x).view(bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head)
+            qkv_proj = self.qkv(x)
+        if qkv_delta is not None:
+            qkv_proj = qkv_proj + (
+                qkv_delta if qkv_delta.dtype == qkv_proj.dtype else qkv_delta.to(dtype=qkv_proj.dtype)
+            )
+        qkv = qkv_proj.view(bsz, BOARD_SQUARES, 3, self.n_heads, self.d_head)
         q, k, v = qkv.unbind(dim=2)
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
@@ -371,6 +401,39 @@ class SmolgenAttention(nn.Module):
         return self.out_proj(merged)
 
 
+class Tier2BlockLoRA(nn.Module):
+    """Depth-specific low-rank QKV and FFN adapters applied only on Tier-2 loop iterations."""
+
+    def __init__(self, d_model: int, rank: int, alpha: float | None = None) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        self.scale = float(rank if alpha is None else alpha) / float(rank)
+        self.qkv_a = nn.Linear(d_model, rank, bias=False)
+        self.qkv_b = nn.Linear(rank, 3 * d_model, bias=False)
+        self.ffn_a = nn.Linear(d_model, rank, bias=False)
+        self.ffn_b = nn.Linear(rank, d_model, bias=False)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        if self.qkv_a.weight.device.type == "meta":
+            return
+        nn.init.kaiming_uniform_(self.qkv_a.weight, a=math.sqrt(5.0))
+        nn.init.zeros_(self.qkv_b.weight)
+        nn.init.kaiming_uniform_(self.ffn_a.weight, a=math.sqrt(5.0))
+        nn.init.zeros_(self.ffn_b.weight)
+
+    @staticmethod
+    def _proj(x: torch.Tensor, layer: nn.Linear) -> torch.Tensor:
+        w = layer.weight if layer.weight.dtype == x.dtype else layer.weight.to(dtype=x.dtype)
+        return F.linear(x, w, None)
+
+    def qkv_delta(self, h: torch.Tensor) -> torch.Tensor:
+        return self._proj(self._proj(h, self.qkv_a), self.qkv_b) * self.scale
+
+    def ffn_delta(self, h: torch.Tensor) -> torch.Tensor:
+        return self._proj(self._proj(h, self.ffn_a), self.ffn_b) * self.scale
+
+
 def _fuse_legacy_gate_up_hook(
     state_dict: dict[str, torch.Tensor],
     prefix: str,
@@ -390,31 +453,55 @@ def _fuse_legacy_gate_up_hook(
 
 
 class TransformerBlock(nn.Module):
-    """Pre-RMSNorm Smolgen attention block paired with a fused Pre-RMSNorm SwiGLU FFN."""
+    """Pre-RMSNorm Smolgen attention block paired with SwiGLU or 1.5x SqReLU FFN."""
 
     def __init__(self, cfg: LoopedSmolgenConfig, qat_enabled: bool = False) -> None:
         super().__init__()
         self.qat_enabled = qat_enabled
         self.use_fp8_linear = False
+        self.ffn_type = cfg.ffn_type
         self.norm_attn = RMSNorm(cfg.d_model)
         self.attn = SmolgenAttention(cfg, qat_enabled=qat_enabled)
         self.norm_ffn = RMSNorm(cfg.d_model)
-        self.w_gate_up = QatLinear(cfg.d_model, 2 * cfg.d_ff, bias=False, qat_enabled=qat_enabled)
-        self.w_down = QatLinear(cfg.d_ff, cfg.d_model, bias=False, qat_enabled=qat_enabled)
-        self.resid_drop = nn.Dropout(cfg.dropout) if cfg.dropout > 0.0 else nn.Identity()
-        self._register_load_state_dict_pre_hook(_fuse_legacy_gate_up_hook)
-
-    def forward(self, x: torch.Tensor, smolgen_weight_gen: torch.Tensor) -> torch.Tensor:
-        x = x + self.resid_drop(self.attn(self.norm_attn(x), smolgen_weight_gen))
-        h = self.norm_ffn(x)
-        if self.use_fp8_linear and not self.qat_enabled:
-            gu = _linear_op(h, self.w_gate_up.weight, None, True)
-            gate, up = gu.chunk(2, dim=-1)
-            ffn = _linear_op(F.silu(gate) * up, self.w_down.weight, None, True)
+        if cfg.ffn_type == "sqrelu":
+            # 1.5x hidden width preserves exact 3 * d_model * d_ff parameter budget vs SwiGLU.
+            d_ff_sq = int(round(1.5 * cfg.d_ff))
+            self.w_up = QatLinear(cfg.d_model, d_ff_sq, bias=False, qat_enabled=qat_enabled)
+            self.w_down = QatLinear(d_ff_sq, cfg.d_model, bias=False, qat_enabled=qat_enabled)
         else:
-            gu = self.w_gate_up(h)
-            gate, up = gu.chunk(2, dim=-1)
-            ffn = self.w_down(F.silu(gate) * up)
+            self.w_gate_up = QatLinear(cfg.d_model, 2 * cfg.d_ff, bias=False, qat_enabled=qat_enabled)
+            self.w_down = QatLinear(cfg.d_ff, cfg.d_model, bias=False, qat_enabled=qat_enabled)
+            self._register_load_state_dict_pre_hook(_fuse_legacy_gate_up_hook)
+        self.resid_drop = nn.Dropout(cfg.dropout) if cfg.dropout > 0.0 else nn.Identity()
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        smolgen_weight_gen: torch.Tensor,
+        tier2_lora: Tier2BlockLoRA | None = None,
+    ) -> torch.Tensor:
+        h_attn = self.norm_attn(x)
+        qkv_delta = tier2_lora.qkv_delta(h_attn) if tier2_lora is not None else None
+        x = x + self.resid_drop(self.attn(h_attn, smolgen_weight_gen, qkv_delta=qkv_delta))
+        h = self.norm_ffn(x)
+        if self.ffn_type == "sqrelu":
+            if self.use_fp8_linear and not self.qat_enabled:
+                up = _linear_op(h, self.w_up.weight, None, True)
+                ffn = _linear_op(F.relu(up).square(), self.w_down.weight, None, True)
+            else:
+                ffn = self.w_down(F.relu(self.w_up(h)).square())
+        else:
+            if self.use_fp8_linear and not self.qat_enabled:
+                gu = _linear_op(h, self.w_gate_up.weight, None, True)
+                gate, up = gu.chunk(2, dim=-1)
+                ffn = _linear_op(F.silu(gate) * up, self.w_down.weight, None, True)
+            else:
+                gu = self.w_gate_up(h)
+                gate, up = gu.chunk(2, dim=-1)
+                ffn = self.w_down(F.silu(gate) * up)
+        if tier2_lora is not None:
+            delta_ffn = tier2_lora.ffn_delta(h)
+            ffn = ffn + (delta_ffn if delta_ffn.dtype == ffn.dtype else delta_ffn.to(dtype=ffn.dtype))
         return x + self.resid_drop(ffn)
 
 
@@ -492,6 +579,21 @@ class LoopedSmolgenNet(nn.Module):
         self.loop_blocks = nn.ModuleList(
             [TransformerBlock(cfg, qat_enabled=qat_enabled) for _ in range(cfg.n_loop_layers)]
         )
+        n_tier2_steps = cfg.k_tier2 - cfg.k_tier1
+        if cfg.tier2_lora_rank > 0 and n_tier2_steps > 0:
+            self.tier2_lora: nn.ModuleList | None = nn.ModuleList(
+                [
+                    nn.ModuleList(
+                        [
+                            Tier2BlockLoRA(cfg.d_model, cfg.tier2_lora_rank)
+                            for _ in range(cfg.n_loop_layers)
+                        ]
+                    )
+                    for _ in range(n_tier2_steps)
+                ]
+            )
+        else:
+            self.tier2_lora = None
         self.loop_step_embed = nn.Parameter(torch.empty(cfg.k_tier2, 1, cfg.d_model))
         self.coda = nn.ModuleList(
             [TransformerBlock(cfg, qat_enabled=qat_enabled) for _ in range(cfg.n_coda)]
@@ -504,6 +606,11 @@ class LoopedSmolgenNet(nn.Module):
         self.policy_head = PolicyHead(cfg, qat_enabled=qat_enabled)
 
         self._reset_parameters()
+
+    def tier2_lora_param_count(self) -> int:
+        if self.tier2_lora is None:
+            return 0
+        return sum(p.numel() for p in self.tier2_lora.parameters())
 
     def _reset_parameters(self) -> None:
         if self.pos_embed.device.type == "meta":
@@ -523,6 +630,11 @@ class LoopedSmolgenNet(nn.Module):
         for block in (*self.prelude, *self.loop_blocks, *self.coda):
             nn.init.normal_(block.attn.out_proj.weight, mean=0.0, std=0.02 * depth_scale)
             nn.init.normal_(block.w_down.weight, mean=0.0, std=0.02 * depth_scale)
+        # Re-zero LoRA B matrices after global Linear init so step-0 Tier-2 matches base trunk.
+        if self.tier2_lora is not None:
+            for mod in self.tier2_lora.modules():
+                if isinstance(mod, Tier2BlockLoRA):
+                    mod.reset_parameters()
 
     def set_qat(self, enabled: bool) -> None:
         for mod in self.modules():
@@ -568,8 +680,14 @@ class LoopedSmolgenNet(nn.Module):
             if step_emb.dtype != x.dtype:
                 step_emb = step_emb.to(dtype=x.dtype)
             x = x + step_emb
-            for block in self.loop_blocks:
-                x = block(x, self.smolgen_weight_gen)
+            step_loras = (
+                self.tier2_lora[step_idx - self.cfg.k_tier1]
+                if self.tier2_lora is not None and step_idx >= self.cfg.k_tier1
+                else None
+            )
+            for b_idx, block in enumerate(self.loop_blocks):
+                lora = step_loras[b_idx] if step_loras is not None else None
+                x = block(x, self.smolgen_weight_gen, tier2_lora=lora)
         return x
 
     def _run_coda_and_heads(self, state: torch.Tensor) -> ModelOutput:
@@ -690,12 +808,51 @@ def _export_tensor_name(raw_name: str) -> str:
     return raw_name
 
 
+def read_finn_header_config(input_path: Path) -> LoopedSmolgenConfig:
+    """Parse a 64-byte FINNWT01 v1 header into a LoopedSmolgenConfig."""
+    with input_path.open("rb") as fh:
+        raw = fh.read(FINN_HEADER_SIZE)
+    if len(raw) < FINN_HEADER_SIZE or raw[:8] != FINN_MAGIC:
+        raise ValueError(f"invalid FINNWT01 header in {input_path}")
+    (
+        version,
+        d_model,
+        n_heads,
+        d_ff,
+        n_prelude,
+        n_loop_layers,
+        k_tier1,
+        k_tier2,
+        n_coda,
+        smolgen_hidden,
+        smolgen_gen_sz,
+        _quant_mode_id,
+        _reserved,
+        _n_records,
+    ) = struct.unpack("<14I", raw[8:FINN_HEADER_SIZE])
+    if version != FINN_FORMAT_VERSION:
+        raise ValueError(f"unsupported FINNWT01 version {version} in {input_path}")
+    return LoopedSmolgenConfig(
+        d_model=d_model,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        n_prelude=n_prelude,
+        n_loop_layers=n_loop_layers,
+        k_tier1=k_tier1,
+        k_tier2=k_tier2,
+        n_coda=n_coda,
+        smolgen_hidden=smolgen_hidden,
+        smolgen_gen_sz=smolgen_gen_sz,
+    )
+
+
 def export_finn_weights(
     model: LoopedSmolgenNet,
     output_path: Path,
     quant_mode: str = "int8",
     *,
     mlh_norm_scale: float | None = None,
+    allow_drop_tier2_lora: bool = False,
 ) -> dict[str, int]:
     """Serialize LoopedSmolgenNet state_dict into 64-byte-aligned CRC32 FINNWT01 v1 binary format."""
     if quant_mode not in QUANT_MODE_IDS:
@@ -708,6 +865,19 @@ def export_finn_weights(
         raise ValueError(f"mlh_norm_scale must be positive, got {eff_mlh_scale}")
 
     cfg = model.cfg
+    if cfg.ffn_type != "swiglu":
+        raise ValueError(
+            f"FINNWT01 v1 export requires ffn_type='swiglu' for finn-gpu compatibility, "
+            f"got {cfg.ffn_type!r}"
+        )
+    if cfg.tier2_lora_rank > 0 and not allow_drop_tier2_lora:
+        raise ValueError(
+            f"FINNWT01 v1 does not serialize depth-specific tier2_lora tensors "
+            f"(tier2_lora_rank={cfg.tier2_lora_rank}); train with tier2_lora_rank=0, "
+            f"distill into a rank-0 student, or pass allow_drop_tier2_lora=True to export "
+            f"the shared trunk only"
+        )
+
     records: list[tuple[str, int, tuple[int, ...], bytes]] = []
     quantized_count = 0
 
@@ -715,6 +885,10 @@ def export_finn_weights(
         raw_state = model.state_dict()
         state: dict[str, torch.Tensor] = {}
         for raw_name, raw_tensor in raw_state.items():
+            if raw_name.startswith("tier2_lora."):
+                if not allow_drop_tier2_lora:
+                    raise ValueError(f"unexpected tier2_lora tensor {raw_name!r} during FINNWT01 export")
+                continue
             if raw_name.endswith(".w_gate_up.weight"):
                 w_gate, w_up = raw_tensor.chunk(2, dim=0)
                 prefix = raw_name[: -len("w_gate_up.weight")]
@@ -853,6 +1027,10 @@ def load_finn_weights(
     )
     if eff_mlh_scale <= 0.0:
         raise ValueError(f"mlh_norm_scale must be positive, got {eff_mlh_scale}")
+    if model.cfg.ffn_type != "swiglu":
+        raise ValueError(
+            f"FINNWT01 v1 weights require ffn_type='swiglu', got {model.cfg.ffn_type!r}"
+        )
 
     raw = input_path.read_bytes()
     if len(raw) < FINN_HEADER_SIZE or raw[:8] != FINN_MAGIC:
@@ -984,7 +1162,16 @@ def load_finn_weights(
                 state[key] = state[key].clone()
                 state[key][4].mul_(inv_scale)
 
-    model.load_state_dict(state, strict=True)
+    if model.cfg.tier2_lora_rank > 0:
+        incompat = model.load_state_dict(state, strict=False)
+        bad_missing = [k for k in incompat.missing_keys if not k.startswith("tier2_lora.")]
+        if bad_missing or incompat.unexpected_keys:
+            raise RuntimeError(
+                f"FINNWT01 state mismatch for tier2_lora model: "
+                f"missing={bad_missing} unexpected={incompat.unexpected_keys}"
+            )
+    else:
+        model.load_state_dict(state, strict=True)
     return {
         "tensors": len(state),
         "dequantized_tensors": dequantized,
