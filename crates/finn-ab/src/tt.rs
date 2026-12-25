@@ -271,15 +271,21 @@ impl TranspositionTable {
                     mv_to_store = Move((old_data & 0xFFFF) as u16);
                 }
                 let age_dist = age.wrapping_sub(old_age) & 0x1F;
-                let replace = if depth <= 1 {
-                    old_depth <= depth
-                        || (old_depth as i32) <= (depth as i32) + 4 * (age_dist as i32) - 4
-                } else {
-                    bound == ProbeBound::Exact
-                        || (had_oracle && !old_had_oracle)
-                        || (depth as i32 + 4 + 2 * i32::from(was_pv)
-                            > old_depth as i32 + 2 * i32::from(old_was_pv) - 4 * (age_dist as i32))
-                };
+                let exact_protected = old_bound == ProbeBound::Exact as u8
+                    && bound != ProbeBound::Exact
+                    && depth < old_depth
+                    && !(had_oracle && !old_had_oracle);
+                let replace = !exact_protected
+                    && if depth <= 1 {
+                        old_depth <= depth
+                            || (old_depth as i32) <= (depth as i32) + 4 * (age_dist as i32) - 4
+                    } else {
+                        bound == ProbeBound::Exact
+                            || (had_oracle && !old_had_oracle)
+                            || (depth as i32 + 4 + 2 * i32::from(was_pv)
+                                > old_depth as i32 + 2 * i32::from(old_was_pv)
+                                    - 4 * (age_dist as i32))
+                    };
                 if !replace {
                     let old_mv = Move((old_data & 0xFFFF) as u16);
                     if old_mv == Move::NONE && best_move != Move::NONE {
@@ -472,6 +478,28 @@ mod tests {
         assert_eq!(entry.bound, ProbeBound::Exact);
         assert_eq!(entry.best_move, Move(555));
         assert!(entry.was_pv);
+    }
+
+    #[test]
+    fn tt_preserves_exact_over_shallower_pv_bound() {
+        let tt = TranspositionTable::new(1);
+        let h = 0xDEAD_BEEF_CAFE_0001u64;
+        tt.store(h, Move(111), 85, 10, ProbeBound::Exact, 40, true);
+        // Shallower PV bound previously passed the +4/+2 depth bonus gate and clobbered Exact.
+        tt.store(h, Move(222), 140, 8, ProbeBound::Lower, 40, true);
+        let kept = tt.probe(h).expect("exact entry preserved");
+        assert_eq!(kept.depth, 10);
+        assert_eq!(kept.score, 85);
+        assert_eq!(kept.bound, ProbeBound::Exact);
+        assert_eq!(kept.best_move, Move(111));
+
+        // Same or deeper bound is permitted to replace Exact.
+        tt.store(h, Move(333), 95, 10, ProbeBound::Lower, 40, true);
+        let replaced = tt.probe(h).expect("same-depth bound replaces exact");
+        assert_eq!(replaced.depth, 10);
+        assert_eq!(replaced.score, 95);
+        assert_eq!(replaced.bound, ProbeBound::Lower);
+        assert_eq!(replaced.best_move, Move(333));
     }
 }
 

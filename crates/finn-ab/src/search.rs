@@ -15,22 +15,30 @@ pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
 pub const TB_WIN_SCORE: i32 = 20_000;
 pub const MAX_PLY: usize = 96;
-const MAX_QS_PLY: u8 = 12;
+const MAX_QS_PLY: u8 = 24;
 const TACTICAL_SPIKE_CP: i32 = 150;
 const PAWN_CORR_SIZE: usize = 16_384;
 const PAWN_HIST_LEN: usize = 512 * 12 * 64;
 const PAWN_CORR_LEN: usize = 2 * 2 * PAWN_CORR_SIZE;
+const NON_PAWN_CORR_LEN: usize = 2 * 2 * PAWN_CORR_SIZE;
+const MAJOR_CORR_LEN: usize = 2 * PAWN_CORR_SIZE;
+const MINOR_CORR_LEN: usize = 2 * PAWN_CORR_SIZE;
+const CONT_CORR_LEN: usize = 12 * 64;
 const CONT_HIST_LEN: usize = 12 * 64 * 6 * 64;
 const HIST_MAX: i32 = 16_384;
 const EVAL_NONE: i32 = 32_001;
 const NO_PREV_PIECE: u8 = 255;
 const HIGH_PRIOR_THRESHOLD: f32 = 0.15;
 
-/// Lock-free atomic pawn history & pawn correction tables shared across Lazy SMP threads
-/// (Pawnocchio c8b8e60f: +7.45 Elo at 32T).
+/// Lock-free atomic pawn history and correction history tables shared across Lazy SMP threads.
 pub struct SharedHistory {
     pawn_hist: Box<[AtomicI16]>,
     pawn_corr: Box<[AtomicI16]>,
+    non_pawn_corr: Box<[AtomicI16]>,
+    major_corr: Box<[AtomicI16]>,
+    minor_corr: Box<[AtomicI16]>,
+    cont_corr: Box<[AtomicI16]>,
+    cont_corr_pair: Box<[AtomicI16]>,
 }
 
 impl Default for SharedHistory {
@@ -39,22 +47,44 @@ impl Default for SharedHistory {
     }
 }
 
+#[inline]
+fn update_atomic_gravity(slot: &AtomicI16, bonus: i32) {
+    let clamped = bonus.clamp(-HIST_MAX, HIST_MAX);
+    let cur = slot.load(Ordering::Relaxed) as i32;
+    let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
+        .clamp(-HIST_MAX, HIST_MAX) as i16;
+    slot.store(next, Ordering::Relaxed);
+}
+
 impl SharedHistory {
     pub fn new() -> Self {
-        let pawn_hist: Vec<AtomicI16> = (0..PAWN_HIST_LEN).map(|_| AtomicI16::new(0)).collect();
-        let pawn_corr: Vec<AtomicI16> = (0..PAWN_CORR_LEN).map(|_| AtomicI16::new(0)).collect();
+        let alloc = |n: usize| -> Box<[AtomicI16]> {
+            (0..n).map(|_| AtomicI16::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        };
         Self {
-            pawn_hist: pawn_hist.into_boxed_slice(),
-            pawn_corr: pawn_corr.into_boxed_slice(),
+            pawn_hist: alloc(PAWN_HIST_LEN),
+            pawn_corr: alloc(PAWN_CORR_LEN),
+            non_pawn_corr: alloc(NON_PAWN_CORR_LEN),
+            major_corr: alloc(MAJOR_CORR_LEN),
+            minor_corr: alloc(MINOR_CORR_LEN),
+            cont_corr: alloc(CONT_CORR_LEN),
+            cont_corr_pair: alloc(CONT_HIST_LEN),
         }
     }
 
     pub fn clear(&self) {
-        for v in self.pawn_hist.iter() {
-            v.store(0, Ordering::Relaxed);
-        }
-        for v in self.pawn_corr.iter() {
-            v.store(0, Ordering::Relaxed);
+        for table in [
+            &self.pawn_hist,
+            &self.pawn_corr,
+            &self.non_pawn_corr,
+            &self.major_corr,
+            &self.minor_corr,
+            &self.cont_corr,
+            &self.cont_corr_pair,
+        ] {
+            for v in table.iter() {
+                v.store(0, Ordering::Relaxed);
+            }
         }
     }
 
@@ -65,11 +95,7 @@ impl SharedHistory {
 
     #[inline]
     pub fn update_pawn_hist(&self, idx: usize, bonus: i32) {
-        let clamped = bonus.clamp(-HIST_MAX, HIST_MAX);
-        let cur = self.pawn_hist[idx].load(Ordering::Relaxed) as i32;
-        let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
-            .clamp(-HIST_MAX, HIST_MAX) as i16;
-        self.pawn_hist[idx].store(next, Ordering::Relaxed);
+        update_atomic_gravity(&self.pawn_hist[idx], bonus);
     }
 
     #[inline]
@@ -92,11 +118,85 @@ impl SharedHistory {
         bonus: i32,
     ) {
         let idx = Self::pawn_corr_idx(side, has_queens, pawn_idx);
-        let clamped = bonus.clamp(-HIST_MAX, HIST_MAX);
-        let cur = self.pawn_corr[idx].load(Ordering::Relaxed) as i32;
-        let next = (cur + clamped - (cur * clamped.abs()) / HIST_MAX)
-            .clamp(-HIST_MAX, HIST_MAX) as i16;
-        self.pawn_corr[idx].store(next, Ordering::Relaxed);
+        update_atomic_gravity(&self.pawn_corr[idx], bonus);
+    }
+
+    #[inline]
+    fn non_pawn_idx(side: usize, piece_color: usize, hash_idx: usize) -> usize {
+        ((side * 2 + piece_color) * PAWN_CORR_SIZE) + hash_idx
+    }
+
+    #[inline]
+    pub fn load_non_pawn_corr(&self, side: usize, piece_color: usize, hash_idx: usize) -> i32 {
+        self.non_pawn_corr[Self::non_pawn_idx(side, piece_color, hash_idx)]
+            .load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_non_pawn_corr(
+        &self,
+        side: usize,
+        piece_color: usize,
+        hash_idx: usize,
+        bonus: i32,
+    ) {
+        let idx = Self::non_pawn_idx(side, piece_color, hash_idx);
+        update_atomic_gravity(&self.non_pawn_corr[idx], bonus);
+    }
+
+    #[inline]
+    pub fn load_major_corr(&self, side: usize, hash_idx: usize) -> i32 {
+        self.major_corr[side * PAWN_CORR_SIZE + hash_idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_major_corr(&self, side: usize, hash_idx: usize, bonus: i32) {
+        update_atomic_gravity(&self.major_corr[side * PAWN_CORR_SIZE + hash_idx], bonus);
+    }
+
+    #[inline]
+    pub fn load_minor_corr(&self, side: usize, hash_idx: usize) -> i32 {
+        self.minor_corr[side * PAWN_CORR_SIZE + hash_idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_minor_corr(&self, side: usize, hash_idx: usize, bonus: i32) {
+        update_atomic_gravity(&self.minor_corr[side * PAWN_CORR_SIZE + hash_idx], bonus);
+    }
+
+    #[inline]
+    pub fn load_cont_corr(&self, prev_pc12: usize, prev_to: usize) -> i32 {
+        self.cont_corr[prev_pc12 * 64 + prev_to].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_cont_corr(&self, prev_pc12: usize, prev_to: usize, bonus: i32) {
+        update_atomic_gravity(&self.cont_corr[prev_pc12 * 64 + prev_to], bonus);
+    }
+
+    #[inline]
+    pub fn load_cont_corr_pair(
+        &self,
+        prev2_pc12: usize,
+        prev2_to: usize,
+        prev1_p6: usize,
+        prev1_to: usize,
+    ) -> i32 {
+        let idx = cont_hist_idx(prev2_pc12, prev2_to, prev1_p6, prev1_to);
+        self.cont_corr_pair[idx].load(Ordering::Relaxed) as i32
+    }
+
+    #[inline]
+    pub fn update_cont_corr_pair(
+        &self,
+        prev2_pc12: usize,
+        prev2_to: usize,
+        prev1_p6: usize,
+        prev1_to: usize,
+        bonus: i32,
+    ) {
+        let idx = cont_hist_idx(prev2_pc12, prev2_to, prev1_p6, prev1_to);
+        update_atomic_gravity(&self.cont_corr_pair[idx], bonus);
     }
 }
 
@@ -107,70 +207,127 @@ struct SearchParams {
     rfp_ow: i32,
     razor_d: i32,
     nmp_div: i32,
+    nmp_near_miss: i32,
     probcut_m: i32,
     lmr_base_100: i32,
     lmr_div_100: i32,
     lmr_hist_div: i32,
     lmr_cut: i32,
     lmr_noimp: i32,
+    lmr_fds_thresh: i32,
+    lmr_deeper: i32,
+    lmr_ttpv: i32,
     fp_base: i32,
     fp_d: i32,
     hist_prune_m: i32,
+    hist_bonus_slope: i32,
     see_quiet_m: i32,
     see_cap_m: i32,
+    qs_see_base: i32,
+    se_margin_mult: i32,
+    opt_scale: i32,
     small_thresh: i32,
+    corr_w_pawn: i32,
+    corr_w_np_stm: i32,
+    corr_w_np_ntm: i32,
+    corr_w_major: i32,
+    corr_w_minor: i32,
+    corr_w_cont1: i32,
+    corr_w_cont2: i32,
 }
 
-impl SearchParams {
-    fn from_env() -> Self {
-        let mut p = Self {
+impl Default for SearchParams {
+    fn default() -> Self {
+        Self {
             rfp_d: 72,
             rfp_imp: 52,
             rfp_ow: 18,
             razor_d: 220,
             nmp_div: 200,
+            nmp_near_miss: 60,
             probcut_m: 200,
             lmr_base_100: 80,
             lmr_div_100: 235,
             lmr_hist_div: 16_000,
             lmr_cut: 1024,
             lmr_noimp: 1024,
+            lmr_fds_thresh: 3072,
+            lmr_deeper: 35,
+            lmr_ttpv: 1024,
             fp_base: 115,
             fp_d: 85,
             hist_prune_m: 2_800,
+            hist_bonus_slope: 240,
             see_quiet_m: 25,
             see_cap_m: 95,
+            qs_see_base: 0,
+            se_margin_mult: 150,
+            opt_scale: 120,
             small_thresh: 960,
-        };
-        if let Ok(raw) = std::env::var("FINN_TUNE_PARAMS") {
-            for item in raw.split(',') {
-                if let Some((k, v)) = item.trim().split_once('=')
-                    && let Ok(val) = v.trim().parse::<i32>()
-                {
-                    match k.trim() {
-                        "rfp_d" => p.rfp_d = val.clamp(35, 130),
-                        "rfp_imp" => p.rfp_imp = val.clamp(10, 100),
-                        "rfp_ow" => p.rfp_ow = val.clamp(0, 60),
-                        "razor_d" => p.razor_d = val.clamp(100, 400),
-                        "nmp_div" => p.nmp_div = val.clamp(100, 360),
-                        "probcut_m" => p.probcut_m = val.clamp(100, 360),
-                        "lmr_base_100" => p.lmr_base_100 = val.clamp(40, 140),
-                        "lmr_div_100" => p.lmr_div_100 = val.clamp(160, 320),
-                        "lmr_hist_div" => p.lmr_hist_div = val.clamp(4_000, 32_000),
-                        "lmr_cut" => p.lmr_cut = val.clamp(256, 3072),
-                        "lmr_noimp" => p.lmr_noimp = val.clamp(128, 2048),
-                        "fp_base" => p.fp_base = val.clamp(40, 260),
-                        "fp_d" => p.fp_d = val.clamp(35, 160),
-                        "hist_prune_m" => p.hist_prune_m = val.clamp(800, 5_000),
-                        "see_quiet_m" => p.see_quiet_m = val.clamp(5, 60),
-                        "see_cap_m" => p.see_cap_m = val.clamp(35, 170),
-                        "small_thresh" => p.small_thresh = val.clamp(0, 2_000),
-                        _ => {}
-                    }
+            // Centipawn weight at full HIST_MAX (16_384) saturation (~1.8x-2.0x stronger than /256..448).
+            corr_w_pawn: 128,
+            corr_w_np_stm: 96,
+            corr_w_np_ntm: 96,
+            corr_w_major: 80,
+            corr_w_minor: 80,
+            corr_w_cont1: 80,
+            corr_w_cont2: 80,
+        }
+    }
+}
+
+impl SearchParams {
+    fn parse_str(raw: &str) -> Self {
+        let mut p = Self::default();
+        for item in raw.split(',') {
+            if let Some((k, v)) = item.trim().split_once('=')
+                && let Ok(val) = v.trim().parse::<i32>()
+            {
+                match k.trim() {
+                    "rfp_d" => p.rfp_d = val.clamp(35, 130),
+                    "rfp_imp" => p.rfp_imp = val.clamp(10, 100),
+                    "rfp_ow" => p.rfp_ow = val.clamp(0, 60),
+                    "razor_d" => p.razor_d = val.clamp(100, 400),
+                    "nmp_div" => p.nmp_div = val.clamp(100, 360),
+                    "nmp_near_miss" => p.nmp_near_miss = val.clamp(0, 200),
+                    "probcut_m" => p.probcut_m = val.clamp(100, 360),
+                    "lmr_base_100" => p.lmr_base_100 = val.clamp(40, 140),
+                    "lmr_div_100" => p.lmr_div_100 = val.clamp(160, 320),
+                    "lmr_hist_div" => p.lmr_hist_div = val.clamp(4_000, 32_000),
+                    "lmr_cut" => p.lmr_cut = val.clamp(256, 3072),
+                    "lmr_noimp" => p.lmr_noimp = val.clamp(128, 2048),
+                    "lmr_fds_thresh" => p.lmr_fds_thresh = val.clamp(1024, 6144),
+                    "lmr_deeper" => p.lmr_deeper = val.clamp(10, 120),
+                    "lmr_ttpv" => p.lmr_ttpv = val.clamp(256, 2048),
+                    "fp_base" => p.fp_base = val.clamp(40, 260),
+                    "fp_d" => p.fp_d = val.clamp(35, 160),
+                    "hist_prune_m" => p.hist_prune_m = val.clamp(800, 5_000),
+                    "hist_bonus_slope" => p.hist_bonus_slope = val.clamp(100, 420),
+                    "see_quiet_m" => p.see_quiet_m = val.clamp(5, 60),
+                    "see_cap_m" => p.see_cap_m = val.clamp(35, 170),
+                    "qs_see_base" => p.qs_see_base = val.clamp(-150, 100),
+                    "se_margin_mult" => p.se_margin_mult = val.clamp(80, 300),
+                    "opt_scale" => p.opt_scale = val.clamp(0, 250),
+                    "small_thresh" => p.small_thresh = val.clamp(0, 2_000),
+                    "corr_w_pawn" => p.corr_w_pawn = val.clamp(0, 512),
+                    "corr_w_np_stm" => p.corr_w_np_stm = val.clamp(0, 512),
+                    "corr_w_np_ntm" => p.corr_w_np_ntm = val.clamp(0, 512),
+                    "corr_w_major" => p.corr_w_major = val.clamp(0, 512),
+                    "corr_w_minor" => p.corr_w_minor = val.clamp(0, 512),
+                    "corr_w_cont1" => p.corr_w_cont1 = val.clamp(0, 512),
+                    "corr_w_cont2" => p.corr_w_cont2 = val.clamp(0, 512),
+                    _ => {}
                 }
             }
         }
         p
+    }
+
+    fn from_env() -> Self {
+        match std::env::var("FINN_TUNE_PARAMS") {
+            Ok(raw) => Self::parse_str(&raw),
+            Err(_) => Self::default(),
+        }
     }
 }
 
@@ -294,11 +451,6 @@ pub struct TacticalSearcher {
     cont_hist4: Box<[i16]>,
     cont_hist6: Box<[i16]>,
     low_ply_hist: Box<[[[i16; 64]; 64]; 4]>,
-    non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]>,
-    major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
-    minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]>,
-    cont_corr: Box<[[i16; 64]; 12]>,
-    cont_corr2: Box<[[i16; 64]; 12]>,
     static_evals: [i32; MAX_PLY + 4],
     double_exts: [u8; MAX_PLY + 4],
     cutoff_cnt: [u8; MAX_PLY + 4],
@@ -348,27 +500,6 @@ impl TacticalSearcher {
             .into_boxed_slice()
             .try_into()
             .expect("low_ply_hist ply count");
-        let non_pawn_corr: Box<[[[i16; PAWN_CORR_SIZE]; 2]; 2]> =
-            vec![[[0i16; PAWN_CORR_SIZE]; 2]; 2]
-                .into_boxed_slice()
-                .try_into()
-                .expect("non_pawn_corr side count");
-        let major_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("major_corr side count");
-        let minor_corr: Box<[[i16; PAWN_CORR_SIZE]; 2]> = vec![[0i16; PAWN_CORR_SIZE]; 2]
-            .into_boxed_slice()
-            .try_into()
-            .expect("minor_corr side count");
-        let cont_corr: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
-            .into_boxed_slice()
-            .try_into()
-            .expect("cont_corr piece count");
-        let cont_corr2: Box<[[i16; 64]; 12]> = vec![[0i16; 64]; 12]
-            .into_boxed_slice()
-            .try_into()
-            .expect("cont_corr2 piece count");
         let capture_hist: Box<[[[[i16; 6]; 2]; 64]; 12]> =
             vec![[[[0i16; 6]; 2]; 64]; 12]
                 .into_boxed_slice()
@@ -411,11 +542,6 @@ impl TacticalSearcher {
             cont_hist4: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             cont_hist6: vec![0i16; CONT_HIST_LEN].into_boxed_slice(),
             low_ply_hist,
-            non_pawn_corr,
-            major_corr,
-            minor_corr,
-            cont_corr,
-            cont_corr2,
             static_evals: [EVAL_NONE; MAX_PLY + 4],
             double_exts: [0; MAX_PLY + 4],
             cutoff_cnt: [0; MAX_PLY + 4],
@@ -722,23 +848,57 @@ impl TacticalSearcher {
         }
         self.cont_hist4.fill(0);
         self.cont_hist6.fill(0);
-        for s in self.non_pawn_corr.iter_mut() {
-            for c in s.iter_mut() {
-                c.fill(0);
-            }
+        if Arc::strong_count(&self.shared_hist) == 1 {
+            self.shared_hist.clear();
         }
-        for s in self.major_corr.iter_mut() {
-            s.fill(0);
-        }
-        for s in self.minor_corr.iter_mut() {
-            s.fill(0);
-        }
-        for r in self.cont_corr.iter_mut() {
-            r.fill(0);
-        }
-        for r in self.cont_corr2.iter_mut() {
-            r.fill(0);
-        }
+    }
+
+    #[inline]
+    fn eval_corrhist(&self, pos: &Position, ply: usize) -> i32 {
+        let side_i = pos.side.index();
+        let has_queens = usize::from(pos.piece_bb[Piece::Queen.index()] != 0);
+        let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
+        let np_stm_idx = (pos.non_pawn_hash[side_i] as usize) & (PAWN_CORR_SIZE - 1);
+        let np_ntm_idx = (pos.non_pawn_hash[1 - side_i] as usize) & (PAWN_CORR_SIZE - 1);
+        let major_idx = (pos.major_hash as usize) & (PAWN_CORR_SIZE - 1);
+        let minor_idx = (pos.minor_hash as usize) & (PAWN_CORR_SIZE - 1);
+
+        let p = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx);
+        let np_stm = self
+            .shared_hist
+            .load_non_pawn_corr(side_i, side_i, np_stm_idx);
+        let np_ntm = self
+            .shared_hist
+            .load_non_pawn_corr(side_i, 1 - side_i, np_ntm_idx);
+        let maj = self.shared_hist.load_major_corr(side_i, major_idx);
+        let min = self.shared_hist.load_minor_corr(side_i, minor_idx);
+        let prev_pc = self.move_piece12[ply];
+        let (c1, c2) = if prev_pc < 12 {
+            let prev_to = self.move_to[ply] as usize;
+            let c1 = self.shared_hist.load_cont_corr(prev_pc as usize, prev_to);
+            let c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
+                self.shared_hist.load_cont_corr_pair(
+                    self.move_piece12[ply - 1] as usize,
+                    self.move_to[ply - 1] as usize,
+                    (prev_pc % 6) as usize,
+                    prev_to,
+                )
+            } else {
+                0
+            };
+            (c1, c2)
+        } else {
+            (0, 0)
+        };
+
+        (self.params.corr_w_pawn * p
+            + self.params.corr_w_np_stm * np_stm
+            + self.params.corr_w_np_ntm * np_ntm
+            + self.params.corr_w_major * maj
+            + self.params.corr_w_minor * min
+            + self.params.corr_w_cont1 * c1
+            + self.params.corr_w_cont2 * c2)
+            / HIST_MAX
     }
 
     /// Returns up to `k` top root moves sorted by root subtree node share from the last probe.
@@ -1009,11 +1169,7 @@ impl TacticalSearcher {
                 for t in f.iter_mut() {
                     for ft in t.iter_mut() {
                         for e in ft.iter_mut() {
-                            if self.sota.hist {
-                                *e /= 2;
-                            } else {
-                                *e >>= 1;
-                            }
+                            *e /= 2;
                         }
                     }
                 }
@@ -1023,11 +1179,7 @@ impl TacticalSearcher {
             for b in a.iter_mut() {
                 for c in b.iter_mut() {
                     for e in c.iter_mut() {
-                        if self.sota.hist {
-                            *e /= 2;
-                        } else {
-                            *e >>= 1;
-                        }
+                        *e /= 2;
                     }
                 }
             }
@@ -1510,7 +1662,11 @@ impl TacticalSearcher {
         self.acc_valid[0] = true;
         self.small_acc_valid[0] = false;
 
-        let min_d = start_depth.max(1);
+        let min_d = if self.smp_thread_idx > 0 {
+            1
+        } else {
+            start_depth.max(1)
+        };
         let target_depth = max_depth.clamp(min_d, (MAX_PLY - 4) as u8);
         let mut best_score = 0i32;
         let mut avg_score = 0i32;
@@ -1538,8 +1694,8 @@ impl TacticalSearcher {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            // Lazy SMP helper depth skipping spreads concurrent threads across distinct depths.
-            if self.smp_thread_idx > 0 && cur_depth > min_d && cur_depth < target_depth {
+            // Lazy SMP helper depth skipping spreads concurrent threads across distinct depths after warmup.
+            if self.smp_thread_idx > 0 && cur_depth >= 6 && cur_depth < target_depth {
                 let s_idx = (self.smp_thread_idx - 1) % SKIP_SIZE.len();
                 if ((cur_depth as usize + SKIP_PHASE[s_idx]) / SKIP_SIZE[s_idx]) % 2 == 1 {
                     continue;
@@ -1553,7 +1709,7 @@ impl TacticalSearcher {
             let clamped_avg = avg_score.clamp(-1500, 1500);
             let init_window = base_window + (clamped_avg * clamped_avg) / 13_000;
             let (mut alpha, mut beta) =
-                if completed_depth >= 3 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
+                if completed_depth >= 2 && cur_depth >= 4 && best_score.abs() < MATE_THRESHOLD {
                     (
                         (best_score - init_window).max(-MATE_SCORE),
                         (best_score + init_window).min(MATE_SCORE),
@@ -1615,7 +1771,7 @@ impl TacticalSearcher {
                 (avg_score + iter_score) / 2
             };
             let opt_a = avg_score.clamp(-1000, 1000);
-            let opt = (120 * opt_a) / (opt_a.abs() + 100);
+            let opt = (self.params.opt_scale * opt_a) / (opt_a.abs() + 100);
             let rs = board.side.index();
             self.optimism[rs] = opt;
             self.optimism[1 - rs] = -opt;
@@ -1817,11 +1973,7 @@ impl TacticalSearcher {
                 for to in from.iter_mut() {
                     for ft in to.iter_mut() {
                         for entry in ft.iter_mut() {
-                            if self.sota.hist {
-                                *entry /= 2;
-                            } else {
-                                *entry >>= 1;
-                            }
+                            *entry /= 2;
                         }
                     }
                 }
@@ -1829,13 +1981,27 @@ impl TacticalSearcher {
         }
         for ply_t in self.low_ply_hist.iter_mut() {
             for from_t in ply_t.iter_mut() {
-                for entry in from_t.iter_mut() {
-                    if self.sota.hist {
-                        *entry /= 2;
-                    } else {
-                        *entry >>= 1;
+                from_t.fill(0);
+            }
+        }
+        for a in self.capture_hist.iter_mut() {
+            for b in a.iter_mut() {
+                for c in b.iter_mut() {
+                    for entry in c.iter_mut() {
+                        *entry = ((*entry as i32) * 7 / 8) as i16;
                     }
                 }
+            }
+        }
+        for table in [
+            &mut self.cont_hist,
+            &mut self.cont_hist2,
+            &mut self.cont_hist3,
+            &mut self.cont_hist4,
+            &mut self.cont_hist6,
+        ] {
+            for entry in table.iter_mut() {
+                *entry = ((*entry as i32) * 7 / 8) as i16;
             }
         }
     }
@@ -1982,22 +2148,24 @@ impl TacticalSearcher {
             tt_hit = Some(entry);
             if ply > 0 && !is_pv && pos.halfmove < 90 && entry.depth >= depth.saturating_add(1) {
                 let tt_score = score_from_tt(entry.score, ply);
-                let cutoff = match entry.bound {
-                    ProbeBound::Exact => true,
-                    ProbeBound::Lower => tt_score >= beta,
-                    ProbeBound::Upper => tt_score <= alpha,
-                };
+                let halfmove_safe = pos.halfmove < 50 || tt_score.abs() >= MATE_THRESHOLD;
+                let cutoff = halfmove_safe
+                    && match entry.bound {
+                        ProbeBound::Exact => true,
+                        ProbeBound::Lower => tt_score >= beta,
+                        ProbeBound::Upper => tt_score <= alpha,
+                    };
                 if cutoff {
                     if !in_check
                         && !entry.had_oracle
                         && depth >= self.oracle_cfg.min_depth
-                        && ply <= 10
+                        && ply <= 6
                         && tt_score.abs() < 1200
                         && let Some(ref oracle) = self.oracle
                     {
                         match oracle.probe(pos.hash) {
                             Some(hit) => {
-                                if (hit.v_cp as i32 - tt_score).abs() >= 60 {
+                                if (hit.v_cp as i32 - tt_score).abs() >= 120 {
                                     skip_stale_tt = true;
                                 }
                             }
@@ -2020,8 +2188,7 @@ impl TacticalSearcher {
                         }
                     }
                     if !skip_stale_tt {
-                        if self.sota.hist
-                            && tt_score >= beta
+                        if tt_score >= beta
                             && depth >= 4
                             && tt_move != Move::NONE
                             && !tt_move.is_capture()
@@ -2037,7 +2204,10 @@ impl TacticalSearcher {
                                 .map_or(Piece::Pawn.index(), |(_, p)| p.index());
                             let mv_pc12 = tt_side * 6 + mv_p6;
                             let mv_to = tt_move.to().index();
-                            let bonus = ((240 * (depth as i32) - 140).clamp(64, 2_048)) / 2;
+                            let bonus =
+                                ((self.params.hist_bonus_slope * (depth as i32) - 140)
+                                    .clamp(64, 2_048))
+                                    / 2;
                             update_hist_i16(
                                 &mut self.threat_hist[tt_side][tt_move.from().index()][mv_to][ft]
                                     [tt_flag],
@@ -2156,10 +2326,10 @@ impl TacticalSearcher {
             (
                 usize::from(pos.piece_bb[Piece::Queen.index()] != 0),
                 (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1),
-                non_pawn_corr_idx(pos, Color::White),
-                non_pawn_corr_idx(pos, Color::Black),
-                major_corr_idx(pos, pos.side),
-                minor_corr_idx(pos, pos.side),
+                (pos.non_pawn_hash[0] as usize) & (PAWN_CORR_SIZE - 1),
+                (pos.non_pawn_hash[1] as usize) & (PAWN_CORR_SIZE - 1),
+                (pos.major_hash as usize) & (PAWN_CORR_SIZE - 1),
+                (pos.minor_hash as usize) & (PAWN_CORR_SIZE - 1),
             )
         };
         let raw_static_eval = if in_check {
@@ -2183,26 +2353,7 @@ impl TacticalSearcher {
         let mut corrected_eval = if in_check {
             EVAL_NONE
         } else {
-            let prev_pc_here = self.move_piece12[ply];
-            let cont_c = if prev_pc_here < 12 {
-                (self.cont_corr[prev_pc_here as usize][self.move_to[ply] as usize] as i32) / 384
-            } else {
-                0
-            };
-            let cont_c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
-                (self.cont_corr2[self.move_piece12[ply - 1] as usize]
-                    [self.move_to[ply - 1] as usize] as i32)
-                    / 448
-            } else {
-                0
-            };
-            let corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
-                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
-                + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384
-                + cont_c
-                + cont_c2;
+            let corr = self.eval_corrhist(pos, ply);
             corr_abs = corr.abs();
             (scaled_static + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
         };
@@ -2215,12 +2366,16 @@ impl TacticalSearcher {
             && excluded == Move::NONE
             && let Some(ref oracle) = self.oracle
         {
-            if ply == 0 || (depth >= self.oracle_cfg.min_depth && ply <= self.oracle_cfg.max_probe_ply)
-            {
+            let eff_probe_min = if is_pv {
+                self.oracle_cfg.min_depth
+            } else {
+                self.oracle_cfg.min_depth.max(5)
+            };
+            if ply == 0 || (depth >= eff_probe_min && ply <= self.oracle_cfg.max_probe_ply) {
                 let eff_min_depth = self.effective_oracle_min_depth(oracle);
                 let floor_min_depth = self.oracle_min_depth_floor(oracle);
                 if self.oracle_cfg.prefetch_max_ply > 0
-                    && (is_pv || (tt_pv && ply <= 4))
+                    && (is_pv || (tt_pv && ply <= 4 && depth >= 5))
                     && ply <= self.oracle_cfg.prefetch_max_ply.min(6)
                     && depth >= eff_min_depth
                     && tt_move != Move::NONE
@@ -2368,6 +2523,7 @@ impl TacticalSearcher {
 
         if !in_check
             && !skip_stale_tt
+            && pos.halfmove < 50
             && let Some(entry) = tt_hit
         {
             let tt_score = score_from_tt(entry.score, ply);
@@ -2500,6 +2656,12 @@ impl TacticalSearcher {
                 if verified {
                     return if score >= MATE_THRESHOLD { beta } else { score };
                 }
+            } else if depth >= 2
+                && score < beta
+                && score > -MATE_THRESHOLD
+                && score >= beta - self.params.nmp_near_miss
+            {
+                depth = depth.saturating_sub(1);
             }
         }
 
@@ -2515,7 +2677,7 @@ impl TacticalSearcher {
                 .min(MATE_THRESHOLD - 1);
             let pc_depth = depth - 4;
             if self.sota.probcut
-                && pos.halfmove < 90
+                && pos.halfmove < 50
                 && let Some(entry) = tt_hit
                 && entry.depth >= pc_depth.saturating_add(1)
                 && matches!(entry.bound, ProbeBound::Lower | ProbeBound::Exact)
@@ -3037,9 +3199,25 @@ impl TacticalSearcher {
                             {
                                 continue;
                             }
-                            if oracle_hit.is_none() {
-                                picked_quiet_score = Some(sc);
-                            }
+                            let policy_bonus = if let Some(ref hit) = oracle_hit
+                                && self.oracle_cfg.policy_order_scale > 0.0
+                            {
+                                let scale = self.oracle_cfg.policy_order_scale;
+                                if self.sota.softq_policy {
+                                    if hit.count > 0 {
+                                        let r = hit.relative_move_prior(candidate, pos.side);
+                                        if r > 0.05 { (r * scale) as i32 } else { 0 }
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    let p = hit.move_prior(candidate, pos.side);
+                                    if p > 0.01 { (p * scale) as i32 } else { 0 }
+                                }
+                            } else {
+                                0
+                            };
+                            picked_quiet_score = Some(sc - policy_bonus);
                             candidate
                         }
                     }
@@ -3191,7 +3369,9 @@ impl TacticalSearcher {
             {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
-                    let singular_margin = (depth as i32) * (if tt_pv { 3 } else { 4 }) / 2;
+                    let singular_margin =
+                        (depth as i32) * (self.params.se_margin_mult + if tt_pv { 0 } else { 50 })
+                            / 100;
                     let singular_beta =
                         (tt_score - singular_margin).max(-MATE_THRESHOLD + 1);
                     let singular_depth = (depth - 1) / 2;
@@ -3252,15 +3432,15 @@ impl TacticalSearcher {
             if can_prune && !is_tactical {
                 let base_lmp =
                     (3 + (depth as usize) * (depth as usize)) / if improving { 1 } else { 2 };
-                let lmp_limit = if self.sota.pv_prune {
-                    let pv_pad = if is_pv { depth as i32 } else { 0 };
-                    let hist_adj = (hist_score / 4_096).clamp(-2, 4);
-                    (base_lmp as i32 + pv_pad + hist_adj).max(2) as usize
+                let pv_pad = if self.sota.pv_prune && is_pv {
+                    depth as i32
                 } else {
-                    base_lmp
+                    0
                 };
+                let hist_adj = (hist_score / 4_096).clamp(-2, 4);
+                let lmp_limit = (base_lmp as i32 + pv_pad + hist_adj).max(2) as usize;
                 if moves_searched >= lmp_limit {
-                    if !self.sota.pv_prune || hist_score <= 0 {
+                    if hist_score <= 0 {
                         skip_quiets = true;
                     }
                     let gc = gives_check_opt.unwrap_or_else(|| {
@@ -3354,7 +3534,7 @@ impl TacticalSearcher {
                 };
                 let r_1024 = if !is_tactical {
                     base_r_1024
-                        - if tt_pv { 1024 } else { 0 }
+                        - if tt_pv { self.params.lmr_ttpv } else { 0 }
                         - if is_pv { 512 } else { 0 }
                         + if tt_pv_fail_low { 1024 } else { 0 }
                         + if !is_pv {
@@ -3368,7 +3548,6 @@ impl TacticalSearcher {
                         } else {
                             0
                         }
-                        + if !is_pv && tt_move == Move::NONE { 768 } else { 0 }
                         - if opponent_worsening { 256 } else { 0 }
                         - if is_killer_or_cm { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
@@ -3379,7 +3558,11 @@ impl TacticalSearcher {
                             0
                         }
                         - if ply == 0 { 512 } else { 0 }
-                        + if corr_abs < 60 && !tt_pv { 512 } else { 0 }
+                        + if !tt_pv {
+                            ((24 - corr_abs) * 6).clamp(-512, 144)
+                        } else {
+                            0
+                        }
                         + if self.cutoff_cnt[ply + 1] > 3 { 1024 } else { 0 }
                         + self.neural_lmr_bias_1024
                         + smp_lmr_offset
@@ -3397,7 +3580,6 @@ impl TacticalSearcher {
                         - if tt_pv { 768 } else { 0 }
                         + if cut_node { 1024 } else { 0 }
                         + if !improving && ply >= 2 { 512 } else { 0 }
-                        + if !is_pv && tt_move == Move::NONE { 512 } else { 0 }
                         - if gives_check { 1024 } else { 0 }
                         - if in_check { 512 } else { 0 }
                         - (cap_h * 1024 / self.params.lmr_hist_div).clamp(-1536, 1536)
@@ -3426,6 +3608,10 @@ impl TacticalSearcher {
                 } else {
                     reduction = signed_r.clamp(0, max_r) as i8;
                     raw_reduction = reduction as i32;
+                }
+                // High-LMR full-depth search reduction when clamping leaves reduction == 0 on a high r_1024 move.
+                if reduction == 0 && new_depth >= 1 && r_1024 > self.params.lmr_fds_thresh {
+                    reduction = 1;
                 }
             }
             let lmr_depth: u8 = ((new_depth as i32) - (reduction as i32)).clamp(0, 120) as u8;
@@ -3461,12 +3647,9 @@ impl TacticalSearcher {
                             }
                             continue;
                         }
-                        let quiet_see_thresh = if self.sota.pv_prune {
-                            -self.params.see_quiet_m * d_nonneg * d_nonneg
-                                - (hist_score / 128).clamp(-250, 250)
-                        } else {
-                            -self.params.see_quiet_m * d_nonneg * d_nonneg
-                        };
+                        let quiet_see_thresh = (-self.params.see_quiet_m * d_nonneg * d_nonneg
+                            - (hist_score / 128).clamp(-250, 250))
+                        .min(0);
                         if lmr_depth_prune <= 8 && !see_ge(pos, mv, quiet_see_thresh) {
                             continue;
                         }
@@ -3561,7 +3744,8 @@ impl TacticalSearcher {
                     self.last_reduction[ply + 1] = 0;
                     let base_cmp = best_score.max(alpha);
                     let research_depth = if self.sota.signed_lmr {
-                        let do_deeper = score > base_cmp + 35 + 2 * (new_depth as i32);
+                        let do_deeper =
+                            score > base_cmp + self.params.lmr_deeper + 2 * (new_depth as i32);
                         let do_even_deeper = do_deeper
                             && reduction >= 5
                             && score > base_cmp + 120 + 2 * (new_depth as i32)
@@ -3672,7 +3856,13 @@ impl TacticalSearcher {
                         let hist_d = (depth as i32)
                             + i32::from(!in_check && static_eval_here <= orig_alpha)
                             + i32::from(score > beta + 80);
-                        let bonus = (240 * hist_d - 140).clamp(64, 2_048);
+                        let base_bonus =
+                            (self.params.hist_bonus_slope * hist_d - 140).clamp(64, 2_048);
+                        let bonus = if !is_pv {
+                            ((base_bonus * 9) / 8).min(2_048)
+                        } else {
+                            base_bonus
+                        };
                         let malus = (260 * hist_d - 140).clamp(64, 2_304);
                         if !is_tactical {
                             if self.killers[ply][0] != mv {
@@ -3894,7 +4084,7 @@ impl TacticalSearcher {
             && excluded == Move::NONE
         {
             let hist_d = (depth as i32) + i32::from(!in_check && static_eval_here <= orig_alpha);
-            let bonus = (240 * hist_d - 140).clamp(64, 2_048);
+            let bonus = (self.params.hist_bonus_slope * hist_d - 140).clamp(64, 2_048);
             let malus = (260 * hist_d - 140).clamp(64, 2_304);
             let best_is_tac = best_move.is_capture() || best_move.is_promotion();
             let (bm_p6, bm_ft, bm_tt, bm_vic) = best_meta;
@@ -4054,48 +4244,46 @@ impl TacticalSearcher {
                     let idx = cont_hist_idx(prev2_pc12 as usize, prev2_to, prev_p6, prev_to);
                     update_hist_i16(&mut self.cont_hist[idx], fl_bonus);
                 }
-                if self.sota.hist {
-                    let sub_bonus = fl_bonus / 2;
-                    if ply >= 3 && self.move_piece12[ply - 2] < 12 {
-                        let idx2 = cont_hist_idx(
-                            self.move_piece12[ply - 2] as usize,
-                            self.move_to[ply - 2] as usize,
-                            prev_p6,
-                            prev_to,
-                        );
-                        update_hist_i16(&mut self.cont_hist2[idx2], sub_bonus);
-                    }
-                    if self.sota.cont_hist
-                        && !self.cont_hist3.is_empty()
-                        && ply >= 4
-                        && self.move_piece12[ply - 3] < 12
-                    {
-                        let idx3 = cont_hist_idx(
-                            self.move_piece12[ply - 3] as usize,
-                            self.move_to[ply - 3] as usize,
-                            prev_p6,
-                            prev_to,
-                        );
-                        update_hist_i16(&mut self.cont_hist3[idx3], sub_bonus);
-                    }
-                    if ply >= 5 && self.move_piece12[ply - 4] < 12 {
-                        let idx4 = cont_hist_idx(
-                            self.move_piece12[ply - 4] as usize,
-                            self.move_to[ply - 4] as usize,
-                            prev_p6,
-                            prev_to,
-                        );
-                        update_hist_i16(&mut self.cont_hist4[idx4], sub_bonus);
-                    }
-                    if ply >= 7 && self.move_piece12[ply - 6] < 12 {
-                        let idx6 = cont_hist_idx(
-                            self.move_piece12[ply - 6] as usize,
-                            self.move_to[ply - 6] as usize,
-                            prev_p6,
-                            prev_to,
-                        );
-                        update_hist_i16(&mut self.cont_hist6[idx6], sub_bonus / 2);
-                    }
+                let sub_bonus = fl_bonus / 2;
+                if ply >= 3 && self.move_piece12[ply - 2] < 12 {
+                    let idx2 = cont_hist_idx(
+                        self.move_piece12[ply - 2] as usize,
+                        self.move_to[ply - 2] as usize,
+                        prev_p6,
+                        prev_to,
+                    );
+                    update_hist_i16(&mut self.cont_hist2[idx2], sub_bonus);
+                }
+                if self.sota.cont_hist
+                    && !self.cont_hist3.is_empty()
+                    && ply >= 4
+                    && self.move_piece12[ply - 3] < 12
+                {
+                    let idx3 = cont_hist_idx(
+                        self.move_piece12[ply - 3] as usize,
+                        self.move_to[ply - 3] as usize,
+                        prev_p6,
+                        prev_to,
+                    );
+                    update_hist_i16(&mut self.cont_hist3[idx3], sub_bonus);
+                }
+                if ply >= 5 && self.move_piece12[ply - 4] < 12 {
+                    let idx4 = cont_hist_idx(
+                        self.move_piece12[ply - 4] as usize,
+                        self.move_to[ply - 4] as usize,
+                        prev_p6,
+                        prev_to,
+                    );
+                    update_hist_i16(&mut self.cont_hist4[idx4], sub_bonus);
+                }
+                if ply >= 7 && self.move_piece12[ply - 6] < 12 {
+                    let idx6 = cont_hist_idx(
+                        self.move_piece12[ply - 6] as usize,
+                        self.move_to[ply - 6] as usize,
+                        prev_p6,
+                        prev_to,
+                    );
+                    update_hist_i16(&mut self.cont_hist6[idx6], sub_bonus / 2);
                 }
             }
         }
@@ -4123,21 +4311,26 @@ impl TacticalSearcher {
                 self.shared_hist
                     .update_pawn_corr(side_i, has_queens, pawn_idx, corr_bonus);
                 let np_bonus = (corr_bonus * 3) / 4;
-                update_corr_entry(&mut self.non_pawn_corr[side_i][0][np_w_idx], np_bonus);
-                update_corr_entry(&mut self.non_pawn_corr[side_i][1][np_b_idx], np_bonus);
-                update_corr_entry(&mut self.major_corr[side_i][major_idx], np_bonus);
-                update_corr_entry(&mut self.minor_corr[side_i][minor_idx], np_bonus);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 0, np_w_idx, np_bonus);
+                self.shared_hist
+                    .update_non_pawn_corr(side_i, 1, np_b_idx, np_bonus);
+                self.shared_hist
+                    .update_major_corr(side_i, major_idx, np_bonus);
+                self.shared_hist
+                    .update_minor_corr(side_i, minor_idx, np_bonus);
                 if prev_pc12 < 12 {
-                    update_corr_entry(
-                        &mut self.cont_corr[prev_pc12 as usize][prev_to],
-                        corr_bonus / 2,
-                    );
-                }
-                if prev2_pc12 < 12 {
-                    update_corr_entry(
-                        &mut self.cont_corr2[prev2_pc12 as usize][prev2_to],
-                        (corr_bonus * 3) / 8,
-                    );
+                    self.shared_hist
+                        .update_cont_corr(prev_pc12 as usize, prev_to, corr_bonus / 2);
+                    if prev2_pc12 < 12 {
+                        self.shared_hist.update_cont_corr_pair(
+                            prev2_pc12 as usize,
+                            prev2_to,
+                            (prev_pc12 % 6) as usize,
+                            prev_to,
+                            (corr_bonus * 5) / 8,
+                        );
+                    }
                 }
             }
 
@@ -4211,13 +4404,15 @@ impl TacticalSearcher {
         {
             tt_move = entry.best_move;
             tt_hit = Some(entry);
-            if !is_pv && entry.depth >= qs_depth {
+            if !is_pv && pos.halfmove < 90 && entry.depth >= qs_depth {
                 let tt_score = score_from_tt(entry.score, ply);
-                match entry.bound {
-                    ProbeBound::Exact => return tt_score,
-                    ProbeBound::Lower if tt_score >= beta => return tt_score,
-                    ProbeBound::Upper if tt_score <= alpha => return tt_score,
-                    _ => {}
+                if pos.halfmove < 50 || tt_score.abs() >= MATE_THRESHOLD {
+                    match entry.bound {
+                        ProbeBound::Exact => return tt_score,
+                        ProbeBound::Lower if tt_score >= beta => return tt_score,
+                        ProbeBound::Upper if tt_score <= alpha => return tt_score,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -4245,43 +4440,20 @@ impl TacticalSearcher {
                 self.evaluate_ply(pos, ply)
             };
             let side_i = pos.side.index();
-            let has_queens = usize::from(pos.piece_bb[Piece::Queen.index()] != 0);
-            let pawn_idx = (pos.pawn_hash as usize) & (PAWN_CORR_SIZE - 1);
-            let np_w_idx = non_pawn_corr_idx(pos, Color::White);
-            let np_b_idx = non_pawn_corr_idx(pos, Color::Black);
-            let major_idx = major_corr_idx(pos, pos.side);
-            let minor_idx = minor_corr_idx(pos, pos.side);
             let mat_u = material_units(pos);
             let mat_scaled = (raw_stand_pat * (224 + mat_u)) / 280
                 + (self.optimism[side_i] * (64 + mat_u)) / 256;
             let scaled = (mat_scaled * (200 - (pos.halfmove as i32).min(100))) / 200;
-            let cont_c = if self.move_piece12[ply] < 12 {
-                (self.cont_corr[self.move_piece12[ply] as usize][self.move_to[ply] as usize] as i32)
-                    / 384
-            } else {
-                0
-            };
-            let cont_c2 = if ply >= 2 && self.move_piece12[ply - 1] < 12 {
-                (self.cont_corr2[self.move_piece12[ply - 1] as usize]
-                    [self.move_to[ply - 1] as usize] as i32)
-                    / 448
-            } else {
-                0
-            };
-            let full_corr = self.shared_hist.load_pawn_corr(side_i, has_queens, pawn_idx) / 256
-                + (self.non_pawn_corr[side_i][0][np_w_idx] as i32) / 320
-                + (self.non_pawn_corr[side_i][1][np_b_idx] as i32) / 320
-                + (self.major_corr[side_i][major_idx] as i32) / 384
-                + (self.minor_corr[side_i][minor_idx] as i32) / 384
-                + cont_c
-                + cont_c2;
+            let full_corr = self.eval_corrhist(pos, ply);
             stand_pat = (scaled + full_corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             if self.oracle_bias_white[ply] != 0 && stand_pat.abs() < 900 {
                 let side_sign = if pos.side == Color::White { 1 } else { -1 };
                 stand_pat = (stand_pat + side_sign * self.oracle_bias_white[ply])
                     .clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
             }
-            if let Some(entry) = tt_hit {
+            if pos.halfmove < 50
+                && let Some(entry) = tt_hit
+            {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
                     let use_tt = match entry.bound {
@@ -4407,6 +4579,14 @@ impl TacticalSearcher {
             let mv = list.as_slice()[move_idx];
 
             if !in_check {
+                if !is_pv
+                    && qs_ply > 0
+                    && best_score > -MATE_THRESHOLD
+                    && seen_moves >= 3
+                    && !pos.move_gives_check(mv)
+                {
+                    continue;
+                }
                 let is_cap_or_promo = mv.is_capture() || mv.is_promotion();
                 // Allow quiet checks only at the first QS ply to detect mate-in-1 without loops.
                 if !is_cap_or_promo && qs_ply > 0 {
@@ -4420,7 +4600,18 @@ impl TacticalSearcher {
                         }
                         continue;
                     }
-                    if !see_ge(pos, mv, 0) {
+                    let cap_h = pos.piece_on(mv.from()).map_or(0, |(_, mover)| {
+                        let victim_p6 = if mv.kind() == MoveKind::EnPassant {
+                            Piece::Pawn.index()
+                        } else {
+                            pos.piece_on(mv.to()).map_or(0, |(_, p)| p.index())
+                        };
+                        let t_thr = usize::from((opp_threats & mv.to().bit()) != 0);
+                        self.capture_hist[side_i * 6 + mover.index()][mv.to().index()][t_thr]
+                            [victim_p6] as i32
+                    });
+                    let qs_see_thresh = (self.params.qs_see_base - cap_h / 64).clamp(-150, 50);
+                    if !see_ge(pos, mv, qs_see_thresh) {
                         continue;
                     }
                 } else if !is_cap_or_promo && !see_ge(pos, mv, 0) {
@@ -4488,11 +4679,6 @@ impl TacticalSearcher {
                         break;
                     }
                 }
-            }
-
-            // Cap searched noisy moves on non-PV interior QS nodes without truncating PV captures or ply-0 checks.
-            if !is_pv && !in_check && qs_ply > 0 && best_score > -MATE_THRESHOLD && seen_moves >= 3 {
-                break;
             }
         }
 
@@ -5201,65 +5387,6 @@ pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
     res
 }
 
-#[inline]
-fn non_pawn_corr_idx(pos: &Position, color: Color) -> usize {
-    let cbb = pos.color_bb[color.index()];
-    let n = cbb & pos.piece_bb[Piece::Knight.index()];
-    let b = cbb & pos.piece_bb[Piece::Bishop.index()];
-    let r = cbb & pos.piece_bb[Piece::Rook.index()];
-    let q = cbb & pos.piece_bb[Piece::Queen.index()];
-    let k = cbb & pos.piece_bb[Piece::King.index()];
-    let mut h = n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ r.wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ q.wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ k.wrapping_mul(0xA5A3_564E_27F8_862D);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
-}
-
-#[inline]
-fn major_corr_idx(pos: &Position, color: Color) -> usize {
-    let us = pos.color_bb[color.index()];
-    let them = pos.color_bb[color.flip().index()];
-    let r_bb = pos.piece_bb[Piece::Rook.index()];
-    let q_bb = pos.piece_bb[Piece::Queen.index()];
-    let k_bb = pos.piece_bb[Piece::King.index()];
-    let mut h = (us & r_bb).wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ (us & q_bb).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ (us & k_bb).wrapping_mul(0xA5A3_564E_27F8_862D)
-        ^ (them & r_bb).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (them & q_bb).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (them & k_bb).wrapping_mul(0x517C_C1B7_2722_0A95);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
-}
-
-#[inline]
-fn minor_corr_idx(pos: &Position, color: Color) -> usize {
-    let us = pos.color_bb[color.index()];
-    let them = pos.color_bb[color.flip().index()];
-    let n_bb = pos.piece_bb[Piece::Knight.index()];
-    let b_bb = pos.piece_bb[Piece::Bishop.index()];
-    let k_bb = pos.piece_bb[Piece::King.index()];
-    let mut h = (us & n_bb).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (us & b_bb).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ (us & k_bb).wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ (them & n_bb).wrapping_mul(0xD6E8_FEB8_6659_FD93)
-        ^ (them & b_bb).wrapping_mul(0xA5A3_564E_27F8_862D)
-        ^ (them & k_bb).wrapping_mul(0x517C_C1B7_2722_0A95);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    ((h ^ (h >> 27)) as usize) & (PAWN_CORR_SIZE - 1)
-}
-
-#[inline]
-fn update_corr_entry(entry: &mut i16, bonus: i32) {
-    update_hist_i16(entry, bonus);
-}
-
 #[cfg(test)]
 mod smp_tests {
     use super::*;
@@ -5273,18 +5400,19 @@ mod smp_tests {
 
         let mut d0 = Vec::new();
         let mut s0 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(0);
-        s0.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d0.push(p.depth));
-        assert_eq!(d0, vec![1, 2, 3, 4, 5, 6]);
+        s0.iterative_deepen_root(&pos, &[], 1, 8, &stop, &[], |p| d0.push(p.depth));
+        assert_eq!(d0, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 
+        // Helpers warm up from depth 1..=5 even if start_depth > 1, then skip complementary depths >= 6.
         let mut d1 = Vec::new();
         let mut s1 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(1);
-        s1.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d1.push(p.depth));
-        assert_eq!(d1, vec![1, 2, 4, 6]);
+        s1.iterative_deepen_root(&pos, &[], 3, 8, &stop, &[], |p| d1.push(p.depth));
+        assert_eq!(d1, vec![1, 2, 3, 4, 5, 6, 8]);
 
         let mut d2 = Vec::new();
         let mut s2 = TacticalSearcher::new(Arc::clone(&weights), Arc::clone(&tt)).with_thread_idx(2);
-        s2.iterative_deepen_root(&pos, &[], 1, 6, &stop, &[], |p| d2.push(p.depth));
-        assert_eq!(d2, vec![1, 3, 5, 6]);
+        s2.iterative_deepen_root(&pos, &[], 2, 8, &stop, &[], |p| d2.push(p.depth));
+        assert_eq!(d2, vec![1, 2, 3, 4, 5, 7, 8]);
     }
 
     #[test]
@@ -5309,7 +5437,7 @@ mod smp_tests {
             let residual = 120 - cur_cp;
             let bonus = (residual * 9 * 4).clamp(-4_096, 4_096);
             sh.update_pawn_corr(0, 1, 7, bonus);
-            update_corr_entry(&mut entry, bonus);
+            update_hist_i16(&mut entry, bonus);
             let now = sh.load_pawn_corr(0, 1, 7);
             assert_eq!(now, entry as i32, "shared and local corrhist gravity must match");
             assert!(now >= prev, "corrhist regressed from {prev} to {now}");
@@ -5317,7 +5445,7 @@ mod smp_tests {
         }
         assert!(prev > 8_000, "expected strong convergence, got {prev}");
         sh.update_pawn_corr(0, 1, 7, 0);
-        update_corr_entry(&mut entry, 0);
+        update_hist_i16(&mut entry, 0);
         assert_eq!(sh.load_pawn_corr(0, 1, 7), prev);
         assert_eq!(entry as i32, prev);
     }
@@ -5590,23 +5718,113 @@ mod smp_tests {
     }
 
     #[test]
-    fn sota_hist_fixes_asymmetric_negative_decay() {
+    fn decay_history_truncates_toward_zero_clears_low_ply_and_scales_cont_cap() {
         let weights = Arc::new(NnueWeights::bootstrap());
         let tt = Arc::new(TranspositionTable::new(1));
         let mut s = TacticalSearcher::new(weights, tt);
         s.threat_hist[0][1][2][0][0] = -1;
+        s.threat_hist[0][1][3][0][0] = -5;
         s.low_ply_hist[0][1][2] = -3;
-        s.sota.hist = false;
-        s.decay_history();
-        assert_eq!(s.threat_hist[0][1][2][0][0], -1);
-        assert_eq!(s.low_ply_hist[0][1][2], -2);
+        s.capture_hist[0][10][0][1] = 800;
+        s.cont_hist[42] = -800;
+        s.cont_hist2[42] = 160;
+        s.cont_hist3[42] = -160;
+        s.cont_hist4[42] = 80;
+        s.cont_hist6[42] = -80;
 
-        s.threat_hist[0][1][2][0][0] = -1;
-        s.low_ply_hist[0][1][2] = -3;
-        s.sota.hist = true;
         s.decay_history();
+
         assert_eq!(s.threat_hist[0][1][2][0][0], 0);
-        assert_eq!(s.low_ply_hist[0][1][2], -1);
+        assert_eq!(s.threat_hist[0][1][3][0][0], -2);
+        assert_eq!(s.low_ply_hist[0][1][2], 0);
+        assert_eq!(s.capture_hist[0][10][0][1], 700);
+        assert_eq!(s.cont_hist[42], -700);
+        assert_eq!(s.cont_hist2[42], 140);
+        assert_eq!(s.cont_hist3[42], -140);
+        assert_eq!(s.cont_hist4[42], 70);
+        assert_eq!(s.cont_hist6[42], -70);
+    }
+
+    #[test]
+    fn search_params_parse_all_32_tune_params() {
+        let raw = "rfp_d=80,rfp_imp=48,rfp_ow=22,razor_d=210,nmp_div=190,nmp_near_miss=75,\
+            probcut_m=220,lmr_base_100=78,lmr_div_100=240,lmr_hist_div=14000,lmr_cut=900,\
+            lmr_noimp=800,lmr_fds_thresh=2800,lmr_deeper=42,lmr_ttpv=960,fp_base=120,fp_d=90,\
+            hist_prune_m=2600,hist_bonus_slope=250,see_quiet_m=28,see_cap_m=100,qs_see_base=-30,\
+            se_margin_mult=160,opt_scale=110,small_thresh=900,corr_w_pawn=140,corr_w_np_stm=104,\
+            corr_w_np_ntm=88,corr_w_major=84,corr_w_minor=76,corr_w_cont1=72,corr_w_cont2=92";
+        let p = SearchParams::parse_str(raw);
+        assert_eq!(p.rfp_d, 80);
+        assert_eq!(p.nmp_near_miss, 75);
+        assert_eq!(p.lmr_fds_thresh, 2800);
+        assert_eq!(p.lmr_deeper, 42);
+        assert_eq!(p.lmr_ttpv, 960);
+        assert_eq!(p.hist_bonus_slope, 250);
+        assert_eq!(p.qs_see_base, -30);
+        assert_eq!(p.se_margin_mult, 160);
+        assert_eq!(p.opt_scale, 110);
+        assert_eq!(p.corr_w_pawn, 140);
+        assert_eq!(p.corr_w_np_stm, 104);
+        assert_eq!(p.corr_w_np_ntm, 88);
+        assert_eq!(p.corr_w_major, 84);
+        assert_eq!(p.corr_w_minor, 76);
+        assert_eq!(p.corr_w_cont1, 72);
+        assert_eq!(p.corr_w_cont2, 92);
+    }
+
+    #[test]
+    fn shared_corrhist_2d_cont_pair_and_weights_roundtrip() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let tt = Arc::new(TranspositionTable::new(1));
+        let sh = Arc::new(SharedHistory::new());
+        let mut s = TacticalSearcher::new(weights, tt).with_shared_history(Arc::clone(&sh));
+        let pos = Position::startpos();
+
+        // Populate 2D continuation pair (prev2=White Knight to f3, prev1=Black Pawn to e5).
+        let prev2_pc12 = Piece::Knight.index();
+        let prev2_to = Square::from_algebraic("f3").expect("f3").index();
+        let prev1_pc12 = 6 + Piece::Pawn.index();
+        let prev1_to = Square::from_algebraic("e5").expect("e5").index();
+
+        s.move_piece12[1] = prev2_pc12 as u8;
+        s.move_to[1] = prev2_to as u8;
+        s.move_piece12[2] = prev1_pc12 as u8;
+        s.move_to[2] = prev1_to as u8;
+
+        sh.update_cont_corr_pair(prev2_pc12, prev2_to, Piece::Pawn.index(), prev1_to, 8_192);
+        let corr_hit = s.eval_corrhist(&pos, 2);
+        assert!(corr_hit > 0, "expected positive 2D cont_corr_pair contribution, got {corr_hit}");
+
+        // Different previous-2 move must not alias the same 2D slot.
+        s.move_to[1] = Square::from_algebraic("c3").expect("c3").index() as u8;
+        assert_eq!(s.eval_corrhist(&pos, 2), 0);
+    }
+
+    #[test]
+    fn stale_tt_does_not_freeze_high_halfmove_fortress() {
+        let weights = Arc::new(NnueWeights::bootstrap());
+        let tt = Arc::new(TranspositionTable::new(1));
+        // Opposite-colored bishop fortress at halfmove = 60 where stale TT claims +218 cp.
+        let pos = Position::from_fen("8/8/3k4/3p4/3P4/3K4/3B4/2b5 w - - 60 60").expect("fortress fen");
+        let mv = Move::from_uci(&pos, "d3e3").expect("d3e3");
+        let mut child = pos;
+        child.make_move(mv);
+        assert!(!child.is_insufficient_material());
+        // Poison child's TT slot with an un-decayed stale +218 cp depth-14 Exact entry.
+        tt.store(child.hash, Move::NONE, 218, 14, ProbeBound::Exact, 218, false);
+
+        let mut s = TacticalSearcher::new(weights, tt);
+        child.ensure_all_threats();
+        s.acc_stack[1].refresh_cached(&child, &s.weights, &mut s.finny);
+        s.acc_step_pos[1] = child;
+        s.acc_valid[1] = true;
+        let stop = AtomicBool::new(false);
+        let score = s.pvs(&mut child, 1, 2, 100, 101, true, false, &stop);
+        assert!(
+            score < 200,
+            "stale TT entry at halfmove={} must not return frozen +218 cp cutoff (got {score})",
+            child.halfmove
+        );
     }
 
     #[test]

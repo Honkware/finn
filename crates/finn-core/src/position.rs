@@ -120,6 +120,11 @@ pub(crate) const fn zobrist_side() -> u64 {
     ZOBRIST.side
 }
 
+const IS_PAWN_MASK: [u64; 6] = [!0, 0, 0, 0, 0, 0];
+const IS_NON_PAWN_MASK: [u64; 6] = [0, !0, !0, !0, !0, !0];
+const IS_MAJOR_MASK: [u64; 6] = [0, 0, 0, !0, !0, !0];
+const IS_MINOR_MASK: [u64; 6] = [0, !0, !0, 0, 0, !0];
+
 /// Precomputed per-node opponent-king check geometry for O(1) direct and discovered check tests.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckInfo {
@@ -137,6 +142,9 @@ pub struct UndoInfo {
     pub threats_valid: u8,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub major_hash: u64,
+    pub minor_hash: u64,
     pub checkers: u64,
     pub pinned: u64,
     pub threats: [u64; 2],
@@ -153,6 +161,9 @@ pub struct Position {
     pub threats: [u64; 2],
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub major_hash: u64,
+    pub minor_hash: u64,
     pub checkers: u64,
     pub pinned: u64,
     pub side: Color,
@@ -164,7 +175,7 @@ pub struct Position {
     pub board: [u8; 64],
 }
 
-const _: () = assert!(std::mem::size_of::<Position>() == 192);
+const _: () = assert!(std::mem::size_of::<Position>() == 256);
 
 impl Position {
     pub const STARTPOS_FEN: &'static str =
@@ -186,6 +197,9 @@ impl Position {
             threats: [0; 2],
             hash: 0,
             pawn_hash: 0,
+            non_pawn_hash: [0; 2],
+            major_hash: 0,
+            minor_hash: 0,
             checkers: 0,
             pinned: 0,
             side: Color::White,
@@ -283,6 +297,9 @@ impl Position {
         pos.refresh_checkers_and_pins();
         pos.hash = pos.compute_zobrist_from_scratch();
         pos.pawn_hash = pos.compute_pawn_hash_from_scratch();
+        pos.non_pawn_hash = pos.compute_non_pawn_hash_from_scratch();
+        pos.major_hash = pos.compute_major_hash_from_scratch();
+        pos.minor_hash = pos.compute_minor_hash_from_scratch();
         Ok(pos)
     }
 
@@ -724,6 +741,53 @@ impl Position {
         h
     }
 
+    pub fn compute_non_pawn_hash_from_scratch(&self) -> [u64; 2] {
+        let mut out = [0u64; 2];
+        for c in 0..2 {
+            let mut h = 0u64;
+            for p in 1..6 {
+                let mut bb = self.color_bb[c] & self.piece_bb[p];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    h ^= ZOBRIST.piece[c][p][sq];
+                    bb &= bb - 1;
+                }
+            }
+            out[c] = h;
+        }
+        out
+    }
+
+    pub fn compute_major_hash_from_scratch(&self) -> u64 {
+        let mut h = 0u64;
+        for c in 0..2 {
+            for p in [Piece::Rook.index(), Piece::Queen.index(), Piece::King.index()] {
+                let mut bb = self.color_bb[c] & self.piece_bb[p];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    h ^= ZOBRIST.piece[c][p][sq];
+                    bb &= bb - 1;
+                }
+            }
+        }
+        h
+    }
+
+    pub fn compute_minor_hash_from_scratch(&self) -> u64 {
+        let mut h = 0u64;
+        for c in 0..2 {
+            for p in [Piece::Knight.index(), Piece::Bishop.index(), Piece::King.index()] {
+                let mut bb = self.color_bb[c] & self.piece_bb[p];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    h ^= ZOBRIST.piece[c][p][sq];
+                    bb &= bb - 1;
+                }
+            }
+        }
+        h
+    }
+
     #[inline]
     pub fn compute_side_threats(&self, color: Color) -> u64 {
         let c = color.index();
@@ -879,6 +943,9 @@ impl Position {
             threats_valid: self.threats_valid,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
+            major_hash: self.major_hash,
+            minor_hash: self.minor_hash,
             checkers: self.checkers,
             pinned: self.pinned,
             threats: self.threats,
@@ -890,13 +957,16 @@ impl Position {
         }
 
         // Remove mover from origin square.
+        let mover_i = mover.index();
         self.color_bb[us_i] ^= from_bit;
-        self.piece_bb[mover.index()] ^= from_bit;
+        self.piece_bb[mover_i] ^= from_bit;
         self.board[from.index()] = EMPTY_SQ;
-        self.hash ^= ZOBRIST.piece[us_i][mover.index()][from.index()];
-        if mover == Piece::Pawn {
-            self.pawn_hash ^= ZOBRIST.piece[us_i][Piece::Pawn.index()][from.index()];
-        }
+        let mover_k = ZOBRIST.piece[us_i][mover_i][from.index()];
+        self.hash ^= mover_k;
+        self.pawn_hash ^= mover_k & IS_PAWN_MASK[mover_i];
+        self.non_pawn_hash[us_i] ^= mover_k & IS_NON_PAWN_MASK[mover_i];
+        self.major_hash ^= mover_k & IS_MAJOR_MASK[mover_i];
+        self.minor_hash ^= mover_k & IS_MINOR_MASK[mover_i];
 
         // Remove captured piece if any.
         if let Some(cap_piece) = captured {
@@ -909,25 +979,31 @@ impl Position {
             } else {
                 to
             };
+            let cap_i = cap_piece.index();
             let cap_bit = cap_sq.bit();
             self.color_bb[them_i] ^= cap_bit;
-            self.piece_bb[cap_piece.index()] ^= cap_bit;
+            self.piece_bb[cap_i] ^= cap_bit;
             self.board[cap_sq.index()] = EMPTY_SQ;
-            self.hash ^= ZOBRIST.piece[them_i][cap_piece.index()][cap_sq.index()];
-            if cap_piece == Piece::Pawn {
-                self.pawn_hash ^= ZOBRIST.piece[them_i][Piece::Pawn.index()][cap_sq.index()];
-            }
+            let cap_k = ZOBRIST.piece[them_i][cap_i][cap_sq.index()];
+            self.hash ^= cap_k;
+            self.pawn_hash ^= cap_k & IS_PAWN_MASK[cap_i];
+            self.non_pawn_hash[them_i] ^= cap_k & IS_NON_PAWN_MASK[cap_i];
+            self.major_hash ^= cap_k & IS_MAJOR_MASK[cap_i];
+            self.minor_hash ^= cap_k & IS_MINOR_MASK[cap_i];
         }
 
         // Place destination piece (promoted or original mover).
         let placed = mv.promotion_piece().unwrap_or(mover);
+        let placed_i = placed.index();
         self.color_bb[us_i] |= to_bit;
-        self.piece_bb[placed.index()] |= to_bit;
-        self.board[to.index()] = (us_i * 6 + placed.index()) as u8;
-        self.hash ^= ZOBRIST.piece[us_i][placed.index()][to.index()];
-        if placed == Piece::Pawn {
-            self.pawn_hash ^= ZOBRIST.piece[us_i][Piece::Pawn.index()][to.index()];
-        }
+        self.piece_bb[placed_i] |= to_bit;
+        self.board[to.index()] = (us_i * 6 + placed_i) as u8;
+        let placed_k = ZOBRIST.piece[us_i][placed_i][to.index()];
+        self.hash ^= placed_k;
+        self.pawn_hash ^= placed_k & IS_PAWN_MASK[placed_i];
+        self.non_pawn_hash[us_i] ^= placed_k & IS_NON_PAWN_MASK[placed_i];
+        self.major_hash ^= placed_k & IS_MAJOR_MASK[placed_i];
+        self.minor_hash ^= placed_k & IS_MINOR_MASK[placed_i];
 
         // Special move side effects: double pawn EP square or castling rook shift.
         match kind {
@@ -946,8 +1022,11 @@ impl Position {
                 self.piece_bb[Piece::Rook.index()] ^= r_mask;
                 self.board[r_from] = EMPTY_SQ;
                 self.board[r_to] = (us_i * 6 + Piece::Rook.index()) as u8;
-                self.hash ^= ZOBRIST.piece[us_i][Piece::Rook.index()][r_from];
-                self.hash ^= ZOBRIST.piece[us_i][Piece::Rook.index()][r_to];
+                let rk = ZOBRIST.piece[us_i][Piece::Rook.index()][r_from]
+                    ^ ZOBRIST.piece[us_i][Piece::Rook.index()][r_to];
+                self.hash ^= rk;
+                self.non_pawn_hash[us_i] ^= rk;
+                self.major_hash ^= rk;
             }
             _ => {}
         }
@@ -1043,6 +1122,9 @@ impl Position {
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
+        self.major_hash = undo.major_hash;
+        self.minor_hash = undo.minor_hash;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
         self.threats = undo.threats;
@@ -1058,6 +1140,9 @@ impl Position {
             threats_valid: self.threats_valid,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
+            major_hash: self.major_hash,
+            minor_hash: self.minor_hash,
             checkers: self.checkers,
             pinned: self.pinned,
             threats: self.threats,
@@ -2200,3 +2285,151 @@ impl Position {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_hashes_match_oracle(pos: &Position, context: &str) {
+        assert_eq!(pos.hash, pos.compute_zobrist_from_scratch(), "hash mismatch ({context})");
+        assert_eq!(
+            pos.pawn_hash,
+            pos.compute_pawn_hash_from_scratch(),
+            "pawn_hash mismatch ({context})"
+        );
+        assert_eq!(
+            pos.non_pawn_hash,
+            pos.compute_non_pawn_hash_from_scratch(),
+            "non_pawn_hash mismatch ({context})"
+        );
+        assert_eq!(
+            pos.major_hash,
+            pos.compute_major_hash_from_scratch(),
+            "major_hash mismatch ({context})"
+        );
+        assert_eq!(
+            pos.minor_hash,
+            pos.compute_minor_hash_from_scratch(),
+            "minor_hash mismatch ({context})"
+        );
+    }
+
+    fn verify_perft_hashes(
+        pos: &mut Position,
+        depth: u8,
+        visited: &mut usize,
+        saw_castle: &mut bool,
+        saw_ep: &mut bool,
+        saw_promo: &mut bool,
+        saw_cap: &mut bool,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let mut moves = MoveList::new();
+        pos.generate_legal_moves(&mut moves);
+        for &mv in moves.as_slice() {
+            match mv.kind() {
+                MoveKind::CastleKing | MoveKind::CastleQueen => *saw_castle = true,
+                MoveKind::EnPassant => *saw_ep = true,
+                _ if mv.is_promotion() => *saw_promo = true,
+                _ => {}
+            }
+            if mv.is_capture() {
+                *saw_cap = true;
+            }
+            let undo = pos.make_move(mv);
+            *visited += 1;
+            assert_hashes_match_oracle(pos, "perft make_move");
+            verify_perft_hashes(pos, depth - 1, visited, saw_castle, saw_ep, saw_promo, saw_cap);
+            pos.unmake_move(mv, undo);
+            assert_hashes_match_oracle(pos, "perft unmake_move");
+        }
+    }
+
+    #[test]
+    fn oracle_incremental_corrhist_hashes_match_bruteforce() {
+        let fens = [
+            Position::STARTPOS_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+
+        let mut visited = 0usize;
+        let mut saw_castle = false;
+        let mut saw_ep = false;
+        let mut saw_promo = false;
+        let mut saw_cap = false;
+
+        for fen in fens {
+            let mut pos = Position::from_fen(fen).expect("valid test FEN");
+            assert_hashes_match_oracle(&pos, "from_fen");
+            verify_perft_hashes(
+                &mut pos,
+                2,
+                &mut visited,
+                &mut saw_castle,
+                &mut saw_ep,
+                &mut saw_promo,
+                &mut saw_cap,
+            );
+        }
+
+        // Seeded pseudo-random walk across all FENs exercising make/unmake and null moves.
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        for &fen in &fens {
+            for _ in 0..8 {
+                let mut pos = Position::from_fen(fen).expect("valid walk FEN");
+                for step in 0..100 {
+                    let mut moves = MoveList::new();
+                    pos.generate_legal_moves(&mut moves);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    if step % 17 == 0 && !pos.in_check() {
+                        let nu = pos.make_null_move();
+                        assert_hashes_match_oracle(&pos, "make_null_move");
+                        pos.unmake_null_move(nu);
+                        assert_hashes_match_oracle(&pos, "unmake_null_move");
+                    }
+                    let idx = (splitmix64_next(&mut rng) as usize) % moves.len();
+                    let mv = moves.as_slice()[idx];
+                    match mv.kind() {
+                        MoveKind::CastleKing | MoveKind::CastleQueen => saw_castle = true,
+                        MoveKind::EnPassant => saw_ep = true,
+                        _ if mv.is_promotion() => saw_promo = true,
+                        _ => {}
+                    }
+                    if mv.is_capture() {
+                        saw_cap = true;
+                    }
+                    let undo = pos.make_move(mv);
+                    visited += 1;
+                    assert_hashes_match_oracle(&pos, "walk make_move");
+                    if step % 11 == 0 {
+                        pos.unmake_move(mv, undo);
+                        assert_hashes_match_oracle(&pos, "walk unmake_move");
+                        let redo = pos.make_move(mv);
+                        assert_eq!(redo.hash, undo.hash);
+                        assert_eq!(redo.pawn_hash, undo.pawn_hash);
+                        assert_eq!(redo.non_pawn_hash, undo.non_pawn_hash);
+                        assert_eq!(redo.major_hash, undo.major_hash);
+                        assert_eq!(redo.minor_hash, undo.minor_hash);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            visited >= 5_000,
+            "expected >= 5,000 verified moves, only ran {visited}"
+        );
+        assert!(saw_castle, "parity test must exercise castling");
+        assert!(saw_ep, "parity test must exercise en passant");
+        assert!(saw_promo, "parity test must exercise promotions");
+        assert!(saw_cap, "parity test must exercise captures");
+    }
+}
+
