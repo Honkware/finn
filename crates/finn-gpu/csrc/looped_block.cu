@@ -393,6 +393,9 @@ __global__ void finn_rmsnorm_kernel(
 
 #if FINN_HAS_CUDA_FP8
     if (direct_fp8) {
+        if (d_amax_zero != nullptr && blockIdx.x == 0 && tid == 0) {
+            *d_amax_zero = 0.0f;
+        }
         return;
     }
 #endif
@@ -1671,9 +1674,11 @@ void run_transformer_block(
     const bool direct_fp8_gu =
         arena.use_fused_fp8 && use_fp8_gu && (arena.d_fp8_act != nullptr) &&
         (layer.ffn_gu_act_scale_fp8 != nullptr);
-    const bool direct_fp8_dn =
-        arena.use_fused_fp8 && use_fp8_dn && (arena.d_fp8_act != nullptr) &&
-        (layer.ffn_dn_act_scale_fp8 != nullptr);
+    // SwiGLU (silu(gate)*up) is quadratic with wide per-position outlier spikes; use fused
+    // single-pass dynamic amax from finn_swiglu_split_kernel instead of a static per-layer scale.
+    const bool direct_fp8_dn = false;
+    const bool fused_amax_dn =
+        !calib && arena.use_fused_fp8 && use_fp8_dn && (arena.d_act_amax != nullptr);
 
     // ln1 always emits FP16 d_norm for Smolgen; when fused FP8 is active it simultaneously emits d_fp8_act.
     launch_rmsnorm(
@@ -1925,7 +1930,7 @@ void run_transformer_block(
             d_model,
             stream,
             calib ? layer.ffn_gu_act_scale_fp8 : nullptr,
-            nullptr,
+            fused_amax_dn ? arena.d_act_amax : nullptr,
             direct_fp8_gu ? arena.d_fp8_act : nullptr,
             direct_fp8_gu ? layer.ffn_gu_act_scale_fp8 : nullptr
         );
@@ -1986,7 +1991,7 @@ void run_transformer_block(
             arena.d_ffn_gate_up,
             direct_fp8_dn ? nullptr : arena.d_ffn_buf,
             d_ff,
-            calib ? layer.ffn_dn_act_scale_fp8 : nullptr,
+            calib ? layer.ffn_dn_act_scale_fp8 : (fused_amax_dn ? arena.d_act_amax : nullptr),
             nullptr,
             direct_fp8_dn ? arena.d_fp8_act : nullptr,
             direct_fp8_dn ? layer.ffn_dn_act_scale_fp8 : nullptr
@@ -2027,7 +2032,7 @@ void run_transformer_block(
                 ffn_tokens,
                 d_ff,
                 true,
-                nullptr,
+                fused_amax_dn ? arena.d_act_amax : nullptr,
                 stream
             );
         } else {

@@ -966,7 +966,7 @@ bool init_fp8_resources(const FinnCudaConfig& cfg, GpuContext& ctx, size_t ws_by
         const float* b_qkv = use_fused ? qkv_act_sc : ctx.arena.d_act_scale;
         const float* b_out = use_fused ? out_act_sc : ctx.arena.d_act_scale;
         const float* b_gu = use_fused ? gu_act_sc : ctx.arena.d_act_scale;
-        const float* b_dn = use_fused ? dn_act_sc : ctx.arena.d_act_scale;
+        const float* b_dn = ctx.arena.d_act_scale;
 
         return create_fp8_layer_desc(&layer.qkv_desc, qkv_sc, b_qkv, fast_accum) &&
                create_fp8_layer_desc(&layer.out_desc, out_sc, b_out, fast_accum) &&
@@ -1858,11 +1858,9 @@ int finn_cuda_init(
                 if (b & 1) {
                     std::memset(bp + 108 * FINN_BOARD_SQUARES, 1, FINN_BOARD_SQUARES);
                 }
-                std::memset(
-                    bp + 109 * FINN_BOARD_SQUARES,
-                    static_cast<uint8_t>(b * 4),
-                    FINN_BOARD_SQUARES
-                );
+                if (b >= 4) {
+                    std::memset(bp + 109 * FINN_BOARD_SQUARES, 1, FINN_BOARD_SQUARES);
+                }
                 std::memset(bp + 111 * FINN_BOARD_SQUARES, 1, FINN_BOARD_SQUARES);
                 ctx.h_slots[0][b] = static_cast<uint32_t>(b);
             }
