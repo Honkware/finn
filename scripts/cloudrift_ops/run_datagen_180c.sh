@@ -18,6 +18,22 @@ SOFT_FAST_NODES="${SOFT_FAST_NODES:-6000}"
 DEEP_NODES="${DEEP_NODES:-30000}"
 SOFT_DEEP_NODES="${SOFT_DEEP_NODES:-18000}"
 POLICY_PROB_PCT="${POLICY_PROB_PCT:-40}"
+POLICY_DEEP_ONLY="${POLICY_DEEP_ONLY:-1}"
+CPU_OFFSET_BASE="${CPU_OFFSET_BASE:-0}"
+BOOK_EPD="${BOOK_EPD:-}"
+DFRC_PCT="${DFRC_PCT:-20}"
+RANDOM_PLIES="${RANDOM_PLIES:-6}"
+MAX_OPEN_CP="${MAX_OPEN_CP:-240}"
+ASYM_OPEN_PCT="${ASYM_OPEN_PCT:-45}"
+ASYM_MAX_CP="${ASYM_MAX_CP:-380}"
+ENDGAME_SEED_PCT="${ENDGAME_SEED_PCT:-8}"
+ROOT_SOFTMAX_PLIES="${ROOT_SOFTMAX_PLIES:-6}"
+ROOT_TEMP_CP="${ROOT_TEMP_CP:-40.0}"
+TD_LAMBDA="${TD_LAMBDA:-0.40}"
+TD_BLUNDER_CP="${TD_BLUNDER_CP:-150}"
+TD_SCALE_CP="${TD_SCALE_CP:-280.0}"
+NONQUIET_CAP_NODES="${NONQUIET_CAP_NODES:-1200}"
+MAX_SAVE_CP="${MAX_SAVE_CP:-1200}"
 RSYNC_DEST="${RSYNC_DEST:-}"
 RSYNC_SSH="${RSYNC_SSH:-ssh -o StrictHostKeyChecking=no}"
 FINN_TUNE_PARAMS="${FINN_TUNE_PARAMS:-}"
@@ -54,14 +70,20 @@ trap cleanup EXIT
 
 PIDS=()
 for (( w = 0; w < WORKERS; w++ )); do
-    CPU_OFF=$(( w * THREADS_PER_WORKER ))
+    CPU_OFF=$(( CPU_OFFSET_BASE + w * THREADS_PER_WORKER ))
     SEED=$(( SEED_BASE + w * 7919 ))
     EXTRA=()
     if [[ -n "${SMALL_NNUE_FILE}" && -f "${SMALL_NNUE_FILE}" ]]; then
         EXTRA+=(--small-nnue "${SMALL_NNUE_FILE}" --small-thresh "${SMALL_THRESH}")
     fi
+    if [[ -n "${BOOK_EPD}" && -f "${BOOK_EPD}" ]]; then
+        EXTRA+=(--book-epd "${BOOK_EPD}")
+    fi
     if [[ -n "${OUT_POL}" ]]; then
         EXTRA+=(--policy-npy-dir "${OUT_POL}" --policy-shard-size 262144 --policy-prob-pct "${POLICY_PROB_PCT}")
+        if [[ "${POLICY_DEEP_ONLY}" == "1" ]]; then
+            EXTRA+=(--policy-deep-only)
+        fi
     fi
     "${DATAGEN_BIN}" \
         --arch v6 \
@@ -77,10 +99,12 @@ for (( w = 0; w < WORKERS; w++ )); do
         --soft-fast-nodes "${SOFT_FAST_NODES}" --fast-nodes "${FAST_NODES}" \
         --soft-deep-nodes "${SOFT_DEEP_NODES}" --deep-nodes "${DEEP_NODES}" \
         --full-prob-pct 15 --surprise-cp 170 \
-        --save-fast --dfrc-pct 45 --random-plies 8 --max-open-cp 240 \
-        --asym-open-pct 30 --asym-max-cp 420 \
-        --root-softmax-plies 4 --root-temp-cp 40.0 \
-        --td-lambda 0.45 --td-blunder-cp 150 --td-scale-cp 175.0 \
+        --save-fast --dfrc-pct "${DFRC_PCT}" --random-plies "${RANDOM_PLIES}" --max-open-cp "${MAX_OPEN_CP}" \
+        --asym-open-pct "${ASYM_OPEN_PCT}" --asym-max-cp "${ASYM_MAX_CP}" \
+        --endgame-seed-pct "${ENDGAME_SEED_PCT}" \
+        --nonquiet-cap-nodes "${NONQUIET_CAP_NODES}" --max-save-cp "${MAX_SAVE_CP}" \
+        --root-softmax-plies "${ROOT_SOFTMAX_PLIES}" --root-temp-cp "${ROOT_TEMP_CP}" \
+        --td-lambda "${TD_LAMBDA}" --td-blunder-cp "${TD_BLUNDER_CP}" --td-scale-cp "${TD_SCALE_CP}" \
         --seed "${SEED}" \
         > "${OUT_NPY}/worker_${w}.log" 2>&1 &
     PIDS+=($!)

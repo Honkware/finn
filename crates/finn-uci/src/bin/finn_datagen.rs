@@ -101,6 +101,7 @@ struct Config {
     policy_npy_dir: Option<PathBuf>,
     reanalyze_fens: Option<PathBuf>,
     ingest_tsv: Option<PathBuf>,
+    book_epd: Option<PathBuf>,
     shard_prefix: String,
     use_v6: bool,
     nnue_mode: String,
@@ -113,6 +114,7 @@ struct Config {
     soft_fast_nodes: u64,
     deep_nodes: u64,
     soft_deep_nodes: u64,
+    nonquiet_cap_nodes: u64,
     full_prob_pct: u32,
     surprise_cp: i32,
     save_fast: bool,
@@ -125,7 +127,9 @@ struct Config {
     small_thresh: i32,
     random_plies: usize,
     dfrc_pct: u32,
+    endgame_seed_pct: u32,
     max_open_cp: i32,
+    max_save_cp: i32,
     asym_open_pct: u32,
     asym_max_cp: i32,
     root_softmax_plies: usize,
@@ -151,6 +155,7 @@ impl Default for Config {
             policy_npy_dir: None,
             reanalyze_fens: None,
             ingest_tsv: None,
+            book_epd: None,
             shard_prefix: String::new(),
             use_v6: false,
             nnue_mode: "bootstrap_fast".to_string(),
@@ -163,6 +168,7 @@ impl Default for Config {
             soft_fast_nodes: 1_000,
             deep_nodes: 7_500,
             soft_deep_nodes: 3_500,
+            nonquiet_cap_nodes: 1_200,
             full_prob_pct: 8,
             surprise_cp: 170,
             save_fast: true,
@@ -174,15 +180,17 @@ impl Default for Config {
             cpu_offset_set: false,
             small_thresh: 960,
             random_plies: 8,
-            dfrc_pct: 40,
+            dfrc_pct: 20,
+            endgame_seed_pct: 8,
             max_open_cp: 240,
-            asym_open_pct: 0,
-            asym_max_cp: 450,
+            max_save_cp: 1_200,
+            asym_open_pct: 45,
+            asym_max_cp: 380,
             root_softmax_plies: 0,
             root_temp_cp: 45.0,
             td_lambda: 0.0,
             td_blunder_cp: 150,
-            td_scale_cp: 175.0,
+            td_scale_cp: 280.0,
             oracle_blend: 0.0,
             oracle_max_sigma: 0.22,
             oracle_distill_only: false,
@@ -225,6 +233,7 @@ struct PendingSample {
     flags: u8,
     bucket: u8,
     was_deep: bool,
+    ply: u16,
     score_cp: i16,
     weight_q: u16,
     w_off: u32,
@@ -570,9 +579,11 @@ const POLICY_Q_WDL_SCALE_CP: f64 = 350.0;
 // Margin exceeds float16 ULP (~5e-4 at 0.5) so best_move stays strict argmax in trainer fp16 tensors.
 const POLICY_ARGMAX_EPS: f64 = 2e-3;
 const DRAW_ADJ_MAX_PIECES: u32 = 14;
-const DRAW_ADJ_MIN_PLY: usize = 80;
-const DRAW_ADJ_MAX_CP: i32 = 10;
-const DRAW_ADJ_STREAK: u8 = 8;
+const DRAW_ADJ_MIN_PLY: usize = 60;
+const DRAW_ADJ_MAX_CP: i32 = 20;
+const DRAW_ADJ_STREAK: u8 = 6;
+const FLAT_DRAW_THIN_MIN_PLY: usize = 70;
+const FLAT_DRAW_THIN_MAX_CP: i32 = 25;
 
 /// Calibrated Bradley-Terry-Davidson WDL distribution from centipawns.
 /// Guarantees strict positivity, exact W/L symmetry, and `draw(0) == draw_peak`.
@@ -623,6 +634,46 @@ fn update_draw_adjudication(
         *draw_streak = 0;
         false
     }
+}
+
+/// Filters opening-noise (`ply < 2`), mop-up (`|cp| > max_save_cp`), and thins late flat draws
+/// (keeps 1-in-3 quiet plies when `ply >= 70 && |cp| <= 25`).
+#[inline]
+fn should_keep_quiet_sample(
+    ply: usize,
+    abs_cp: i32,
+    max_save_cp: i32,
+    flat_draw_counter: &mut u32,
+) -> bool {
+    if ply < 2 || abs_cp > max_save_cp {
+        return false;
+    }
+    if ply >= FLAT_DRAW_THIN_MIN_PLY && abs_cp <= FLAT_DRAW_THIN_MAX_CP {
+        let c = *flat_draw_counter;
+        *flat_draw_counter = c.wrapping_add(1);
+        return c % 3 == 0;
+    }
+    true
+}
+
+/// Computes `(soft_nodes, hard_nodes)` for unsaved non-quiet plies.
+/// `nonquiet_cap_nodes == 0` preserves legacy uncapped budgets.
+#[inline]
+fn nonquiet_node_budget(
+    fast_nodes: u64,
+    soft_fast_nodes: u64,
+    nonquiet_cap_nodes: u64,
+) -> (u64, u64) {
+    if nonquiet_cap_nodes == 0 {
+        return (soft_fast_nodes, fast_nodes);
+    }
+    let hard = (fast_nodes / 4).min(nonquiet_cap_nodes).max(1);
+    let soft = if soft_fast_nodes == 0 {
+        0
+    } else {
+        soft_fast_nodes.min((hard * 2 / 3).max(1))
+    };
+    (soft, hard)
 }
 
 /// Packs up to `POL_TOP_K` root moves from node counts using temperature `tau = 0.75`
@@ -931,9 +982,22 @@ fn write_npy_f32_rows<'a>(
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::with_capacity(2 << 20, f);
     write_npy_header(&mut w, "<f4", shape)?;
-    for row in iter {
-        for &v in row {
-            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+    #[cfg(target_endian = "little")]
+    {
+        for row in iter {
+            // SAFETY: `[f32]` is initialized contiguous little-endian bytes of exact length `row.len() * 4`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), std::mem::size_of_val(row))
+            };
+            w.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for row in iter {
+            for &v in row {
+                w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
         }
     }
     w.flush().map_err(|e| e.to_string())
@@ -947,9 +1011,22 @@ fn write_npy_i16_rows<'a>(
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
     write_npy_header(&mut w, "<i2", shape)?;
-    for row in iter {
-        for &v in row {
-            w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+    #[cfg(target_endian = "little")]
+    {
+        for row in iter {
+            // SAFETY: `[i16]` is initialized contiguous little-endian bytes of exact length `row.len() * 2`.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), std::mem::size_of_val(row))
+            };
+            w.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for row in iter {
+            for &v in row {
+                w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
         }
     }
     w.flush().map_err(|e| e.to_string())
@@ -1119,6 +1196,11 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 cfg.ingest_tsv = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
                 i += 2;
             }
+            "--book-epd" => {
+                let v = next(i)?;
+                cfg.book_epd = if v.is_empty() { None } else { Some(PathBuf::from(v)) };
+                i += 2;
+            }
             "--shard-prefix" => {
                 cfg.shard_prefix = next(i)?.to_string();
                 i += 2;
@@ -1180,6 +1262,10 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 cfg.soft_deep_nodes = next(i)?.parse::<u64>().map_err(|e| e.to_string())?;
                 i += 2;
             }
+            "--nonquiet-cap-nodes" => {
+                cfg.nonquiet_cap_nodes = next(i)?.parse::<u64>().map_err(|e| e.to_string())?;
+                i += 2;
+            }
             "--full-prob-pct" => {
                 cfg.full_prob_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
                 i += 2;
@@ -1231,8 +1317,19 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 cfg.dfrc_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
                 i += 2;
             }
+            "--endgame-seed-pct" => {
+                cfg.endgame_seed_pct = next(i)?.parse::<u32>().map_err(|e| e.to_string())?.min(100);
+                i += 2;
+            }
             "--max-open-cp" => {
                 cfg.max_open_cp = next(i)?.parse::<i32>().map_err(|e| e.to_string())?.max(50);
+                i += 2;
+            }
+            "--max-save-cp" => {
+                cfg.max_save_cp = next(i)?
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?
+                    .clamp(100, 10_000);
                 i += 2;
             }
             "--asym-open-pct" => {
@@ -1328,15 +1425,15 @@ fn parse_args_from(args: &[String]) -> Result<Config, String> {
                 println!(
                     "finn-datagen [--npy-dir <dir>] [--policy-npy-dir <dir>] [--out <file.finndat>] \
                      [--policy-out <file.jsonl>] [--shard-prefix <str>] [--arch v5|v6] \
-                     [--reanalyze-fens <prior_policy.jsonl>] \
+                     [--reanalyze-fens <prior_policy.jsonl>] [--book-epd <path.epd>] \
                      [--nnue bootstrap_fast|bootstrap|<path.fnnue>] [--small-nnue <path.fnnue>] [--small-thresh 960] \
                      [--weights <path.finn>] [--syzygy <dir>] [--threads N] [--cpu-offset N] [--positions N] \
                      [--fast-nodes 1800] [--soft-fast-nodes 1000] [--deep-nodes|--full-nodes 7500] [--soft-deep-nodes 3500] \
-                     [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] \
+                     [--nonquiet-cap-nodes 1200] [--full-prob-pct 8] [--surprise-cp 170] [--save-fast|--no-save-fast] \
                      [--policy-prob-pct 100] [--policy-deep-only] [--policy-temp-cp 30.0] \
-                     [--no-pin] [--random-plies 8] [--dfrc-pct 40] [--max-open-cp 240] \
-                     [--asym-open-pct 0] [--asym-max-cp 450] [--root-softmax-plies 0] [--root-temp-cp 45.0] \
-                     [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 175.0] \
+                     [--no-pin] [--random-plies 8] [--dfrc-pct 20] [--endgame-seed-pct 8] [--max-open-cp 240] \
+                     [--max-save-cp 1200] [--asym-open-pct 45] [--asym-max-cp 380] [--root-softmax-plies 0] [--root-temp-cp 45.0] \
+                     [--td-lambda 0.0] [--td-blunder-cp 150] [--td-scale-cp 280.0] \
                      [--oracle-blend 0.0] [--oracle-max-sigma 0.22] [--oracle-distill-only] \
                      [--hash-kb 256|--hash-mb N] [--shard-size 524288] [--seed N]"
                 );
@@ -1369,7 +1466,7 @@ fn wdl_to_cp(v: f32, scale_cp: f32) -> i16 {
     cp.round().clamp(-30_000.0, 30_000.0) as i16
 }
 
-/// Zero-allocation O(T) blunder-gated, depth-anchored TD(lambda) backward pass in WDL space.
+/// Zero-allocation O(T) blunder-gated, ply-gap-decayed, depth-anchored TD(lambda) backward pass in WDL space.
 fn apply_td_lambda_backup(
     samples: &mut [PendingSample],
     white_result: i8,
@@ -1382,6 +1479,7 @@ fn apply_td_lambda_backup(
     }
     let mut v_next = 0.5 * (f32::from(white_result) + 1.0);
     let mut next_white_cp: Option<i32> = None;
+    let mut next_ply: Option<u16> = None;
 
     for s in samples.iter_mut().rev() {
         let raw_white_cp = if s.stm == 0 {
@@ -1390,10 +1488,15 @@ fn apply_td_lambda_backup(
             -i32::from(s.score_cp)
         };
         let v_search = cp_to_wdl(raw_white_cp as f32, td_scale_cp);
+        let ply_gap = match next_ply {
+            Some(np) => np.saturating_sub(s.ply).max(1),
+            None => 1,
+        };
+        let lam_decay = td_lambda.powi(i32::from(ply_gap));
         let lam_base = if s.was_deep {
-            td_lambda * 0.75
+            lam_decay * 0.75
         } else {
-            td_lambda
+            lam_decay
         };
         let lam_eff = match next_white_cp {
             Some(ncp) => {
@@ -1422,6 +1525,7 @@ fn apply_td_lambda_backup(
         };
         v_next = v_td;
         next_white_cp = Some(raw_white_cp);
+        next_ply = Some(s.ply);
     }
 }
 
@@ -1444,7 +1548,7 @@ fn blend_oracle_score_cp(
     };
     if sigma > oracle_max_sigma
         || (search_cp - static_cp).abs() >= 80
-        || (search_cp - oracle_v_cp).abs() >= 250
+        || (search_cp - oracle_v_cp).abs() >= 450
     {
         return search_cp;
     }
@@ -1795,22 +1899,345 @@ fn start_oracle_feeder(
     Ok((oracle, handle))
 }
 
-/// 2-stage clean-room opening generator (40% castling-disabled DFRC + 60% startpos):
-/// Stage 1 accepts cleanly balanced (or UHO-asymmetric) positions in ~10us via 64-node QS
-/// and rejects blatant blunders immediately; Stage 2 shallow AB runs on borderline openings.
+/// Parses one EPD or FEN line, ignoring comments/opcodes and rejecting illegal or terminal positions.
+fn parse_epd_position(line: &str) -> Option<Position> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let head = trimmed.split(';').next()?.trim();
+    let parts: Vec<&str> = head.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let fen = if parts.len() >= 6
+        && parts[4].parse::<u8>().is_ok()
+        && parts[5].parse::<u16>().is_ok()
+    {
+        format!(
+            "{} {} {} {} {} {}",
+            parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+        )
+    } else {
+        format!("{} {} {} {}", parts[0], parts[1], parts[2], parts[3])
+    };
+    let pos = Position::from_fen(&fen).ok()?;
+    let opp_k = pos.color_bb[pos.side.flip().index()] & pos.piece_bb[Piece::King.index()];
+    if (pos.threats_of(pos.side) & opp_k) != 0 || pos.is_insufficient_material() {
+        return None;
+    }
+    let mut moves = MoveList::new();
+    pos.generate_legal_moves(&mut moves);
+    if moves.is_empty() {
+        return None;
+    }
+    Some(pos)
+}
+
+fn load_book_epd(path: &Path) -> Result<Vec<Position>, String> {
+    let f = File::open(path).map_err(|e| format!("open book epd {}: {e}", path.display()))?;
+    let reader = BufReader::new(f);
+    let mut positions = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read book epd {}: {e}", path.display()))?;
+        if let Some(pos) = parse_epd_position(&line) {
+            positions.push(pos);
+        }
+    }
+    if positions.is_empty() {
+        return Err(format!("book epd {} contained zero valid positions", path.display()));
+    }
+    Ok(positions)
+}
+
+/// Generates a legal 6-12 piece imbalanced/OCB/rook/fortress endgame starting position
+/// with non-adjacent kings, no rank-1/8 pawns, and no illegal checks.
+fn generate_endgame_seed(rng: &mut Rng) -> Option<Position> {
+    let mut moves = MoveList::new();
+    for _ in 0..32 {
+        let mut board = [0u8; 64];
+        let wk = rng.gen_range(64);
+        board[wk] = b'K';
+        let wk_f = wk & 7;
+        let wk_r = wk >> 3;
+
+        let mut bk_cands = [0usize; 64];
+        let mut bk_len = 0usize;
+        for sq in 0..64usize {
+            let f = sq & 7;
+            let r = sq >> 3;
+            if f.abs_diff(wk_f).max(r.abs_diff(wk_r)) >= 2 {
+                bk_cands[bk_len] = sq;
+                bk_len += 1;
+            }
+        }
+        let bk = bk_cands[rng.gen_range(bk_len)];
+        board[bk] = b'k';
+
+        // Stack spec: (piece_ascii, is_pawn, optional_square_color_parity).
+        let mut specs = [(0u8, false, None::<u8>); 10];
+        let mut n_specs = 0usize;
+        let white_strong = (rng.next_u64() & 1) == 0;
+        let ch = |upper: u8, strong: bool| -> u8 {
+            if strong == white_strong { upper } else { upper + 32 }
+        };
+        let mut add = |piece: u8, is_pawn: bool, parity: Option<u8>, count: usize| {
+            for _ in 0..count {
+                if n_specs < specs.len() {
+                    specs[n_specs] = (piece, is_pawn, parity);
+                    n_specs += 1;
+                }
+            }
+        };
+        let rand_minor = |r: &mut Rng| -> u8 {
+            if (r.next_u64() & 1) == 0 { b'B' } else { b'N' }
+        };
+
+        match rng.gen_range(5) {
+            0 => {
+                // Opposite-colored bishops (optionally with rooks) + pawns.
+                let p_strong = (rng.next_u64() & 1) as u8;
+                add(ch(b'B', true), false, Some(p_strong), 1);
+                add(ch(b'B', false), false, Some(1 - p_strong), 1);
+                if (rng.next_u64() & 1) == 0 {
+                    add(ch(b'R', true), false, None, 1);
+                    add(ch(b'R', false), false, None, 1);
+                    add(ch(b'P', true), true, None, 2 + rng.gen_range(2));
+                    add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                } else {
+                    add(ch(b'P', true), true, None, 1 + rng.gen_range(4));
+                    add(ch(b'P', false), true, None, 1 + rng.gen_range(4));
+                }
+            }
+            1 => {
+                // Rook endgames and exchange imbalances.
+                let roll = rng.gen_range(100);
+                if roll < 60 {
+                    add(ch(b'R', true), false, None, 1);
+                    add(ch(b'R', false), false, None, 1);
+                    add(ch(b'P', true), true, None, 1 + rng.gen_range(4));
+                    add(ch(b'P', false), true, None, 1 + rng.gen_range(4));
+                } else if roll < 85 {
+                    add(ch(b'R', true), false, None, 2);
+                    add(ch(b'R', false), false, None, 2);
+                    add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                    add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                } else {
+                    add(ch(b'R', true), false, None, 1);
+                    add(ch(rand_minor(rng), false), false, None, 1);
+                    add(ch(b'P', true), true, None, 2 + rng.gen_range(3));
+                    add(ch(b'P', false), true, None, 2 + rng.gen_range(3));
+                }
+            }
+            2 => {
+                // Classic fortress and material imbalances.
+                match rng.gen_range(4) {
+                    0 => {
+                        add(ch(b'Q', true), false, None, 1);
+                        add(ch(b'R', false), false, None, 1);
+                        add(ch(rand_minor(rng), false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 2 + rng.gen_range(3));
+                    }
+                    1 => {
+                        add(ch(b'Q', true), false, None, 1);
+                        add(ch(b'R', false), false, None, 2);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                    }
+                    2 => {
+                        add(ch(b'B', true), false, Some(0), 1);
+                        add(ch(b'B', true), false, Some(1), 1);
+                        add(ch(rand_minor(rng), false), false, None, 1);
+                        add(ch(b'N', false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                    }
+                    _ => {
+                        add(ch(b'R', true), false, None, 1);
+                        add(ch(b'B', true), false, None, 1);
+                        add(ch(b'R', false), false, None, 1);
+                        add(ch(b'N', false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                    }
+                }
+            }
+            3 => {
+                // Minor-piece and pure king+pawn conversion endgames.
+                match rng.gen_range(3) {
+                    0 => {
+                        add(ch(b'B', true), false, None, 1);
+                        add(ch(b'N', false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(4));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(4));
+                    }
+                    1 => {
+                        add(ch(b'P', true), true, None, 2 + rng.gen_range(4));
+                        add(ch(b'P', false), true, None, 2 + rng.gen_range(3));
+                    }
+                    _ => {
+                        let parity = (rng.next_u64() & 1) as u8;
+                        add(ch(b'B', true), false, Some(parity), 1);
+                        add(ch(b'B', false), false, Some(parity), 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(4));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(4));
+                    }
+                }
+            }
+            _ => {
+                // Queen endgames and rook vs two minors.
+                match rng.gen_range(3) {
+                    0 => {
+                        add(ch(b'Q', true), false, None, 1);
+                        add(ch(b'Q', false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(4));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(4));
+                    }
+                    1 => {
+                        add(ch(b'R', true), false, None, 1);
+                        add(ch(rand_minor(rng), false), false, None, 1);
+                        add(ch(rand_minor(rng), false), false, None, 1);
+                        add(ch(b'P', true), true, None, 2 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                    }
+                    _ => {
+                        add(ch(b'Q', true), false, None, 1);
+                        add(ch(rand_minor(rng), true), false, None, 1);
+                        add(ch(b'Q', false), false, None, 1);
+                        add(ch(rand_minor(rng), false), false, None, 1);
+                        add(ch(b'P', true), true, None, 1 + rng.gen_range(3));
+                        add(ch(b'P', false), true, None, 1 + rng.gen_range(3));
+                    }
+                }
+            }
+        }
+
+        let mut placed_ok = true;
+        let mut eligible = [0usize; 64];
+        for &(piece, is_pawn, parity) in &specs[..n_specs] {
+            let r_lo = if is_pawn { 1 } else { 0 };
+            let r_hi = if is_pawn { 6 } else { 7 };
+            let mut n_el = 0usize;
+            for r in r_lo..=r_hi {
+                for f in 0..8 {
+                    let sq = (r << 3) | f;
+                    if board[sq] != 0 {
+                        continue;
+                    }
+                    if let Some(p) = parity
+                        && ((f + r) & 1) as u8 != p
+                    {
+                        continue;
+                    }
+                    eligible[n_el] = sq;
+                    n_el += 1;
+                }
+            }
+            if n_el == 0 {
+                placed_ok = false;
+                break;
+            }
+            let sq = eligible[rng.gen_range(n_el)];
+            board[sq] = piece;
+        }
+        if !placed_ok {
+            continue;
+        }
+
+        let mut fen = String::with_capacity(80);
+        for r in (0..8).rev() {
+            if r < 7 {
+                fen.push('/');
+            }
+            let mut empty = 0u8;
+            for f in 0..8 {
+                let c = board[(r << 3) | f];
+                if c == 0 {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        fen.push((b'0' + empty) as char);
+                        empty = 0;
+                    }
+                    fen.push(c as char);
+                }
+            }
+            if empty > 0 {
+                fen.push((b'0' + empty) as char);
+            }
+        }
+        fen.push_str(if (rng.next_u64() & 1) == 0 {
+            " w - - 0 1"
+        } else {
+            " b - - 0 1"
+        });
+
+        let Ok(pos) = Position::from_fen(&fen) else {
+            continue;
+        };
+        let n_pieces = pos.occupancy().count_ones();
+        if !(6..=12).contains(&n_pieces) || pos.is_insufficient_material() || pos.in_check() {
+            continue;
+        }
+        let opp_k = pos.color_bb[pos.side.flip().index()] & pos.piece_bb[Piece::King.index()];
+        if (pos.threats_of(pos.side) & opp_k) != 0 {
+            continue;
+        }
+        moves.clear();
+        pos.generate_legal_moves(&mut moves);
+        if moves.is_empty() {
+            continue;
+        }
+        return Some(pos);
+    }
+    None
+}
+
+/// Opening & endgame seeder: optionally samples synthetic 6-12 piece endgames or book EPDs,
+/// otherwise runs the 2-stage DFRC/startpos opening generator with QS + shallow-AB gating.
 #[allow(clippy::too_many_arguments)]
 fn generate_opening(
     searcher: &mut TacticalSearcher,
     rng: &mut Rng,
     random_plies: usize,
     dfrc_pct: u32,
+    endgame_seed_pct: u32,
     max_open_cp: i32,
     asym_open_pct: u32,
     asym_max_cp: i32,
+    book: &[Position],
     moves: &mut MoveList,
     hashes: &mut Vec<u64>,
     stop: &AtomicBool,
 ) -> Option<Position> {
+    if endgame_seed_pct > 0 && (rng.next_u64() % 100) < u64::from(endgame_seed_pct) {
+        let mut fallback: Option<Position> = None;
+        for _ in 0..16 {
+            if let Some(pos) = generate_endgame_seed(rng) {
+                fallback = Some(pos);
+                let qs = searcher.quiescence_filter(&pos, 64);
+                if !qs.tactical_spike && qs.qs_cp.abs() <= 650 {
+                    hashes.clear();
+                    hashes.push(pos.hash);
+                    return Some(pos);
+                }
+            }
+        }
+        if let Some(pos) = fallback {
+            hashes.clear();
+            hashes.push(pos.hash);
+            return Some(pos);
+        }
+    }
+
+    if !book.is_empty() {
+        let pos = book[rng.gen_range(book.len())];
+        hashes.clear();
+        hashes.push(pos.hash);
+        return Some(pos);
+    }
+
     let is_asym = asym_open_pct > 0 && (rng.next_u64() % 100) < u64::from(asym_open_pct);
     let limit_cp = if is_asym {
         asym_max_cp.max(max_open_cp)
@@ -2109,6 +2536,7 @@ fn run_reanalyze_mode(
                         flags,
                         bucket: output_bucket_u8(pos.occupancy().count_ones()),
                         was_deep: true,
+                        ply: 0,
                         score_cp: sample_cp.clamp(-30_000, 30_000) as i16,
                         weight_q,
                         w_off,
@@ -2521,6 +2949,11 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
+    let book_positions: Arc<Vec<Position>> = match &cfg.book_epd {
+        Some(p) => Arc::new(load_book_epd(p)?),
+        None => Arc::new(Vec::new()),
+    };
+
     let saved_positions = Arc::new(AtomicU64::new(0));
     let saved_pol_positions = Arc::new(AtomicU64::new(0));
     let surprise_positions = Arc::new(AtomicU64::new(0));
@@ -2535,7 +2968,7 @@ fn main() -> Result<(), String> {
 
     let should_pin = cfg.pin_threads && (cfg.threads >= 4 || cfg.cpu_offset_set);
     eprintln!(
-        "finn-datagen: threads={} cpu_offset={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} full_pct={} save_fast={} pol_pct={} pol_deep_only={} pol_temp_cp={:.1} dfrc_pct={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
+        "finn-datagen: threads={} cpu_offset={} target={} nnue={} (L1={}) hash_kb={} fast={}/{} deep={}/{} nq_cap={} full_pct={} save_fast={} max_save_cp={} pol_pct={} pol_deep_only={} pol_temp_cp={:.1} dfrc_pct={} endgame_pct={} book={} asym={}%/{}cp softmax={}/{:.0}cp td_lam={:.2} td_scale={:.0} oracle_blend={:.2} surprise_cp={} pin={} oracle={} distill_only={} tb={} npy={}",
         cfg.threads,
         cfg.cpu_offset,
         cfg.target_positions,
@@ -2546,17 +2979,22 @@ fn main() -> Result<(), String> {
         cfg.fast_nodes,
         cfg.soft_deep_nodes,
         cfg.deep_nodes,
+        cfg.nonquiet_cap_nodes,
         cfg.full_prob_pct,
         cfg.save_fast,
+        cfg.max_save_cp,
         cfg.policy_prob_pct,
         cfg.policy_deep_only,
         cfg.policy_temp_cp,
         cfg.dfrc_pct,
+        cfg.endgame_seed_pct,
+        book_positions.len(),
         cfg.asym_open_pct,
         cfg.asym_max_cp,
         cfg.root_softmax_plies,
         cfg.root_temp_cp,
         cfg.td_lambda,
+        cfg.td_scale_cp,
         cfg.oracle_blend,
         cfg.surprise_cp,
         should_pin,
@@ -2573,6 +3011,7 @@ fn main() -> Result<(), String> {
         let small_weights = small_weights.clone();
         let tb = Arc::clone(&tb);
         let oracle = oracle.clone();
+        let book_positions = Arc::clone(&book_positions);
         let stop = Arc::clone(&stop);
         let io_tx = io_tx.clone();
         let saved_positions = Arc::clone(&saved_positions);
@@ -2629,9 +3068,11 @@ fn main() -> Result<(), String> {
                     &mut rng,
                     cfg.random_plies,
                     cfg.dfrc_pct,
+                    cfg.endgame_seed_pct,
                     cfg.max_open_cp,
                     cfg.asym_open_pct,
                     cfg.asym_max_cp,
+                    &book_positions,
                     &mut open_moves,
                     &mut hashes,
                     &stop,
@@ -2649,6 +3090,7 @@ fn main() -> Result<(), String> {
                 let mut win_streak = 0u8;
                 let mut win_sign = 0i8;
                 let mut draw_streak = 0u8;
+                let mut flat_draw_counter = 0u32;
                 let mut white_result: i8 = 0;
                 let mut game_end_ply: usize = 0;
                 let mut game_finished = false;
@@ -2695,23 +3137,65 @@ fn main() -> Result<(), String> {
                         (false, 0.0f32, None)
                     };
                     let is_full = (rng.next_u64() % 100) < u64::from(cfg.full_prob_pct);
+                    let force_deep = is_full || oracle_disagree;
                     let want_pol = (emit_policy || emit_pol_npy)
-                        && (cfg.policy_deep_only
-                            || cfg.policy_prob_pct >= 100
-                            || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct));
+                        && if cfg.policy_deep_only {
+                            force_deep
+                        } else {
+                            cfg.policy_prob_pct >= 100
+                                || (rng.next_u64() % 100) < u64::from(cfg.policy_prob_pct)
+                        };
                     let want_softmax = cfg.root_softmax_plies > 0 && ply < cfg.root_softmax_plies;
+                    let track_root_nodes = (!in_check && want_pol) || want_softmax;
+
+                    let tt_mv = if cfg.nonquiet_cap_nodes > 0 && !in_check {
+                        searcher.tt_best_move(pos.hash)
+                    } else {
+                        Move::NONE
+                    };
+                    let tt_nonquiet =
+                        tt_mv != Move::NONE && (tt_mv.is_capture() || tt_mv.is_promotion());
+                    let cap_nonquiet = cfg.nonquiet_cap_nodes > 0
+                        && !want_softmax
+                        && (in_check || (tt_nonquiet && !want_pol && !force_deep));
+                    let (
+                        ply_soft_fast,
+                        ply_fast_hard,
+                        ply_soft_deep,
+                        ply_deep_hard,
+                        ply_force_deep,
+                    ) = if cap_nonquiet {
+                        let (nq_soft, nq_hard) = nonquiet_node_budget(
+                            cfg.fast_nodes,
+                            cfg.soft_fast_nodes,
+                            cfg.nonquiet_cap_nodes,
+                        );
+                        if in_check {
+                            (nq_soft, nq_hard, nq_soft, nq_hard, false)
+                        } else {
+                            (nq_soft, nq_hard, cfg.soft_deep_nodes, cfg.deep_nodes, false)
+                        }
+                    } else {
+                        (
+                            cfg.soft_fast_nodes,
+                            cfg.fast_nodes,
+                            cfg.soft_deep_nodes,
+                            cfg.deep_nodes,
+                            force_deep,
+                        )
+                    };
 
                     let adaptive = searcher.probe_tactical_adaptive(
                         &pos,
                         &hashes,
                         28,
-                        cfg.soft_fast_nodes,
-                        cfg.fast_nodes,
-                        cfg.soft_deep_nodes,
-                        cfg.deep_nodes,
+                        ply_soft_fast,
+                        ply_fast_hard,
+                        ply_soft_deep,
+                        ply_deep_hard,
                         cfg.surprise_cp,
-                        is_full || oracle_disagree,
-                        want_pol || want_softmax,
+                        ply_force_deep,
+                        track_root_nodes,
                         &stop,
                     );
                     let probe = adaptive.probe;
@@ -2745,10 +3229,18 @@ fn main() -> Result<(), String> {
                     let is_surprise = adaptive.is_surprise || cross_disagree;
                     let was_deep = is_full || is_surprise;
                     let sample_eligible = (cfg.save_fast || is_full || is_surprise)
+                        && ply >= 2
                         && !in_check
                         && !probe.is_mate
-                        && probe.score_cp.abs() < 2_500;
-                    let should_save = sample_eligible && is_quiet;
+                        && probe.score_cp.abs() <= cfg.max_save_cp;
+                    let should_save = sample_eligible
+                        && is_quiet
+                        && should_keep_quiet_sample(
+                            ply,
+                            probe.score_cp.abs(),
+                            cfg.max_save_cp,
+                            &mut flat_draw_counter,
+                        );
                     let emit_pol_this_ply = if cfg.policy_deep_only {
                         was_deep
                     } else {
@@ -2871,6 +3363,7 @@ fn main() -> Result<(), String> {
                                         score_cp: i32,
                                         fl: u8,
                                         deep: bool,
+                                        sample_ply: u16,
                                         wq: u16,
                                         bm: Option<Move>,
                                         tm: Vec<(String, f32)>,
@@ -2891,6 +3384,7 @@ fn main() -> Result<(), String> {
                                 flags: fl | if stm_king_mirrored(p) { FLAG_STM_MIRRORED } else { 0 },
                                 bucket: output_bucket_u8(p.occupancy().count_ones()),
                                 was_deep: deep,
+                                ply: sample_ply,
                                 score_cp: score_cp.clamp(-30_000, 30_000) as i16,
                                 weight_q: wq,
                                 w_off,
@@ -2908,6 +3402,7 @@ fn main() -> Result<(), String> {
                             sample_cp,
                             flags,
                             was_deep,
+                            ply as u16,
                             weight_q,
                             if emit_policy && emit_pol_this_ply { Some(mv) } else { None },
                             top_moves,
@@ -2936,6 +3431,7 @@ fn main() -> Result<(), String> {
                                         -sample_cp,
                                         flags,
                                         was_deep,
+                                        (ply + 1) as u16,
                                         weight_q.min(1_600),
                                         None,
                                         Vec::new(),
@@ -3203,6 +3699,7 @@ mod tests {
             flags: FLAG_SURPRISE,
             bucket: output_bucket_u8(32),
             was_deep: false,
+            ply: 0,
             score_cp: 42,
             weight_q: 1600,
             w_off,
@@ -3383,12 +3880,13 @@ mod tests {
         assert!(res.probe.nodes >= 20);
     }
 
-    fn make_dummy_sample(stm: u8, score_cp: i16, was_deep: bool) -> PendingSample {
+    fn make_dummy_sample_ply(ply: u16, stm: u8, score_cp: i16, was_deep: bool) -> PendingSample {
         PendingSample {
             stm,
             flags: 0,
             bucket: 4,
             was_deep,
+            ply,
             score_cp,
             weight_q: 1_000,
             w_off: 0,
@@ -3399,6 +3897,10 @@ mod tests {
             best_move_uci: None,
             top_moves: Vec::new(),
         }
+    }
+
+    fn make_dummy_sample(stm: u8, score_cp: i16, was_deep: bool) -> PendingSample {
+        make_dummy_sample_ply(0, stm, score_cp, was_deep)
     }
 
     #[test]
@@ -3457,7 +3959,8 @@ mod tests {
         for white_res in [-1i8, 0i8, 1i8] {
             let mut samples: Vec<PendingSample> = traj
                 .iter()
-                .map(|&(stm, cp, deep)| make_dummy_sample(stm, cp, deep))
+                .enumerate()
+                .map(|(i, &(stm, cp, deep))| make_dummy_sample_ply(i as u16, stm, cp, deep))
                 .collect();
             apply_td_lambda_backup(&mut samples, white_res, 0.75, 150, 320.0);
             let expected = naive_td_ref(&traj, white_res, 0.75, 150, 320.0);
@@ -3467,12 +3970,12 @@ mod tests {
 
         // 2. Verify blunder gate isolates pre-blunder ply from downstream collapse.
         let mut gated = vec![
-            make_dummy_sample(0, 120, false),
-            make_dummy_sample(1, 600, false), // white_cp = -600 (720cp drop)
+            make_dummy_sample_ply(0, 0, 120, false),
+            make_dummy_sample_ply(1, 1, 600, false), // white_cp = -600 (720cp drop)
         ];
         let mut ungated = vec![
-            make_dummy_sample(0, 120, false),
-            make_dummy_sample(1, 600, false),
+            make_dummy_sample_ply(0, 0, 120, false),
+            make_dummy_sample_ply(1, 1, 600, false),
         ];
         apply_td_lambda_backup(&mut gated, -1, 0.75, 150, 320.0);
         apply_td_lambda_backup(&mut ungated, -1, 0.75, 10_000, 320.0);
@@ -3493,7 +3996,8 @@ mod tests {
         // 4. Verify lambda == 0.0 is an exact bit-for-bit identity.
         let mut id_samples: Vec<PendingSample> = traj
             .iter()
-            .map(|&(stm, cp, deep)| make_dummy_sample(stm, cp, deep))
+            .enumerate()
+            .map(|(i, &(stm, cp, deep))| make_dummy_sample_ply(i as u16, stm, cp, deep))
             .collect();
         apply_td_lambda_backup(&mut id_samples, 1, 0.0, 150, 320.0);
         for (s, &(_, orig_cp, _)) in id_samples.iter().zip(traj.iter()) {
@@ -3517,9 +4021,22 @@ mod tests {
             blend_oracle_score_cp(100, 20, true, Some((0.05, 200)), blend, max_sigma, scale),
             100
         );
-        // Large search-vs-oracle disagreement (|search - oracle| >= 250) rejected.
+        // Strategic disagreement in [250, 450) now blends when confidence is high.
+        let mid_disagree =
+            blend_oracle_score_cp(100, 95, true, Some((0.05, 350)), blend, max_sigma, scale);
+        assert!(
+            mid_disagree > 100 && mid_disagree < 350,
+            "expected 250cp low-sigma disagreement to blend, got {mid_disagree}"
+        );
+        let edge_under =
+            blend_oracle_score_cp(100, 95, true, Some((0.05, 549)), blend, max_sigma, scale);
+        assert!(
+            edge_under > 100 && edge_under < 549,
+            "expected 449cp low-sigma disagreement to blend, got {edge_under}"
+        );
+        // Large search-vs-oracle disagreement (|search - oracle| >= 450) rejected.
         assert_eq!(
-            blend_oracle_score_cp(100, 95, true, Some((0.05, 350)), blend, max_sigma, scale),
+            blend_oracle_score_cp(100, 95, true, Some((0.05, 550)), blend, max_sigma, scale),
             100
         );
         // Non-quiet position rejected.
@@ -3544,6 +4061,7 @@ mod tests {
             (-120, -100, 0.11, -240),
             (0, 15, 0.05, 140),
             (210, 180, 0.18, 90),
+            (50, 35, 0.04, 420),
         ] {
             let got = blend_oracle_score_cp(
                 s_cp,
@@ -4101,38 +4619,38 @@ mod tests {
 
     #[test]
     fn tightened_draw_adjudication_boundaries() {
-        // pieces=15, ply=70 must NOT adjudicate even after 12 consecutive plies at 0cp.
+        // pieces=15, ply=59 must NOT adjudicate even after 12 consecutive plies at 0cp.
         let mut streak = 0u8;
         for _ in 0..12 {
-            assert!(!update_draw_adjudication(15, 70, 0, &mut streak));
+            assert!(!update_draw_adjudication(15, 59, 0, &mut streak));
         }
         assert_eq!(streak, 0);
 
-        // pieces=14, ply=80 with |cp|<=10: 7 plies must NOT adjudicate, 8th ply MUST adjudicate.
+        // pieces=14, ply=60 with |cp|<=20: 5 plies must NOT adjudicate, 6th ply MUST adjudicate.
         streak = 0;
-        for ply_i in 0..7 {
+        for ply_i in 0..5 {
             assert!(
-                !update_draw_adjudication(14, 80 + ply_i, 10, &mut streak),
+                !update_draw_adjudication(14, 60 + ply_i, 20, &mut streak),
                 "premature draw at streak step {}",
                 ply_i + 1
             );
         }
-        assert!(update_draw_adjudication(14, 87, 10, &mut streak));
+        assert!(update_draw_adjudication(14, 65, 20, &mut streak));
 
-        // pieces=14 alone (ply=50) adjudicates at 8 plies; |cp|=11 resets streak.
+        // pieces=14 alone (ply=40) tracks streak up to 5; |cp|=21 resets streak.
         streak = 0;
-        for _ in 0..7 {
-            assert!(!update_draw_adjudication(14, 50, 9, &mut streak));
+        for _ in 0..5 {
+            assert!(!update_draw_adjudication(14, 40, 20, &mut streak));
         }
-        assert!(!update_draw_adjudication(14, 50, 11, &mut streak));
+        assert!(!update_draw_adjudication(14, 40, 21, &mut streak));
         assert_eq!(streak, 0);
 
-        // ply=80 alone (pieces=20) adjudicates at 8 plies with |cp|<=10.
+        // ply=60 alone (pieces=20) adjudicates at 6 plies with |cp|<=20.
         streak = 0;
-        for _ in 0..7 {
-            assert!(!update_draw_adjudication(20, 80, 10, &mut streak));
+        for _ in 0..5 {
+            assert!(!update_draw_adjudication(20, 60, 19, &mut streak));
         }
-        assert!(update_draw_adjudication(20, 87, 0, &mut streak));
+        assert!(update_draw_adjudication(20, 65, 0, &mut streak));
     }
 
     #[test]
@@ -4186,5 +4704,351 @@ mod tests {
         assert!(cfg.policy_deep_only);
         assert!((cfg.policy_temp_cp - 25.0).abs() < 1e-6);
         assert_eq!(cfg.threads, 3);
+    }
+
+    #[test]
+    fn oracle_td_lambda_ply_gap_decay_parity() {
+        let naive_gap_ref = |traj: &[(u16, u8, i16, bool)],
+                             white_result: i8,
+                             td_lambda: f32,
+                             td_blunder_cp: i32,
+                             td_scale_cp: f32|
+         -> Vec<i16> {
+            let raw_white: Vec<i32> = traj
+                .iter()
+                .map(|&(_, stm, cp, _)| if stm == 0 { i32::from(cp) } else { -i32::from(cp) })
+                .collect();
+            let mut out = vec![0i16; traj.len()];
+            let mut v_next = 0.5f32 * (f32::from(white_result) + 1.0);
+            for t in (0..traj.len()).rev() {
+                let (ply, stm, _, was_deep) = traj[t];
+                let v_s = 1.0f32
+                    / (1.0 + (-(raw_white[t] as f32 / td_scale_cp).clamp(-40.0, 40.0)).exp());
+                let gap = if t + 1 < traj.len() {
+                    traj[t + 1].0.saturating_sub(ply).max(1)
+                } else {
+                    1
+                };
+                let lam_decay = td_lambda.powi(i32::from(gap));
+                let lam_base = if was_deep { lam_decay * 0.75 } else { lam_decay };
+                let lam_eff = if t + 1 < traj.len() {
+                    let jump = (raw_white[t] - raw_white[t + 1]).abs();
+                    if jump > td_blunder_cp {
+                        lam_base * (-((jump - td_blunder_cp) as f32) / 150.0).exp()
+                    } else {
+                        lam_base
+                    }
+                } else {
+                    let res_cp = f32::from(white_result) * 800.0;
+                    if raw_white[t].abs() < 400 && (raw_white[t] as f32 - res_cp).abs() > 400.0 {
+                        lam_base * 0.5
+                    } else {
+                        lam_base
+                    }
+                };
+                let v_td = (1.0 - lam_eff) * v_s + lam_eff * v_next;
+                let vc = v_td.clamp(1e-5, 1.0 - 1e-5);
+                let w_cp = ((vc / (1.0 - vc)).ln() * td_scale_cp)
+                    .round()
+                    .clamp(-30_000.0, 30_000.0) as i16;
+                out[t] = if stm == 0 { w_cp } else { w_cp.saturating_neg() };
+                v_next = v_td;
+            }
+            out
+        };
+
+        // Multi-ply tactical gaps (gaps of 1, 5, 1, 7, 0-clamped-to-1, 6).
+        let traj = [
+            (2u16, 0u8, 30i16, false),
+            (3u16, 1u8, -45i16, false),
+            (8u16, 0u8, 90i16, true),
+            (9u16, 1u8, -110i16, false),
+            (16u16, 0u8, 160i16, false),
+            (16u16, 1u8, -155i16, true),
+            (22u16, 0u8, 220i16, false),
+        ];
+        for white_res in [-1i8, 0, 1] {
+            let mut samples: Vec<PendingSample> = traj
+                .iter()
+                .map(|&(ply, stm, cp, deep)| make_dummy_sample_ply(ply, stm, cp, deep))
+                .collect();
+            apply_td_lambda_backup(&mut samples, white_res, 0.75, 150, 280.0);
+            let expected = naive_gap_ref(&traj, white_res, 0.75, 150, 280.0);
+            let got: Vec<i16> = samples.iter().map(|s| s.score_cp).collect();
+            assert_eq!(got, expected, "ply-gap TD mismatch for res={white_res}");
+        }
+
+        // Wider ply gap must strictly attenuate pull toward downstream v_next.
+        let mut gap1 = vec![
+            make_dummy_sample_ply(10, 0, 0, false),
+            make_dummy_sample_ply(11, 0, 140, false),
+        ];
+        let mut gap6 = vec![
+            make_dummy_sample_ply(10, 0, 0, false),
+            make_dummy_sample_ply(16, 0, 140, false),
+        ];
+        apply_td_lambda_backup(&mut gap1, 1, 0.75, 150, 280.0);
+        apply_td_lambda_backup(&mut gap6, 1, 0.75, 150, 280.0);
+        assert!(
+            gap6[0].score_cp < gap1[0].score_cp && gap6[0].score_cp > 0,
+            "gap6 ({}) must be strictly pulled less than gap1 ({})",
+            gap6[0].score_cp,
+            gap1[0].score_cp
+        );
+
+        let def = Config::default();
+        assert!((def.td_scale_cp - 280.0).abs() < 1e-6);
+        assert_eq!(def.dfrc_pct, 20);
+        assert_eq!(def.asym_open_pct, 45);
+        assert_eq!(def.asym_max_cp, 380);
+        assert_eq!(def.endgame_seed_pct, 8);
+        assert_eq!(def.max_save_cp, 1_200);
+        assert_eq!(def.nonquiet_cap_nodes, 1_200);
+    }
+
+    #[test]
+    fn endgame_seed_legality_diversity_and_book_epd() {
+        let mut rng = Rng::new(20_261_225);
+        let mut seen_ocb = 0usize;
+        let mut seen_rook = 0usize;
+        let mut seen_kp = 0usize;
+        let mut seen_queen = 0usize;
+        let mut moves = MoveList::new();
+
+        for i in 0..400 {
+            let pos = generate_endgame_seed(&mut rng)
+                .unwrap_or_else(|| panic!("endgame seed failed at iter {i}"));
+            let pieces = pos.occupancy().count_ones();
+            assert!((6..=12).contains(&pieces), "piece count {pieces} out of 6..=12");
+
+            let wk_bb = pos.color_bb[Color::White.index()] & pos.piece_bb[Piece::King.index()];
+            let bk_bb = pos.color_bb[Color::Black.index()] & pos.piece_bb[Piece::King.index()];
+            assert_eq!(wk_bb.count_ones(), 1);
+            assert_eq!(bk_bb.count_ones(), 1);
+            let wk = wk_bb.trailing_zeros() as usize;
+            let bk = bk_bb.trailing_zeros() as usize;
+            assert!(
+                (wk & 7).abs_diff(bk & 7).max((wk >> 3).abs_diff(bk >> 3)) >= 2,
+                "adjacent kings in {}",
+                pos.to_fen()
+            );
+
+            let pawns = pos.piece_bb[Piece::Pawn.index()];
+            assert_eq!(
+                pawns & 0xFF00_0000_0000_00FF,
+                0,
+                "pawn on rank 1 or 8 in {}",
+                pos.to_fen()
+            );
+
+            assert!(!pos.in_check(), "seed started in check: {}", pos.to_fen());
+            let opp_k = pos.color_bb[pos.side.flip().index()] & pos.piece_bb[Piece::King.index()];
+            assert_eq!(
+                pos.threats_of(pos.side) & opp_k,
+                0,
+                "illegal opponent check in {}",
+                pos.to_fen()
+            );
+            assert!(!pos.is_insufficient_material());
+
+            let rt = Position::from_fen(&pos.to_fen()).expect("FEN roundtrip must succeed");
+            assert_eq!(rt.hash, pos.hash);
+
+            moves.clear();
+            pos.generate_legal_moves(&mut moves);
+            assert!(!moves.is_empty());
+            let mut next = pos;
+            next.make_move(moves.as_slice()[0]);
+            let moved_k =
+                next.color_bb[pos.side.index()] & next.piece_bb[Piece::King.index()];
+            assert_eq!(
+                next.threats_of(next.side) & moved_k,
+                0,
+                "first legal move left king in check"
+            );
+
+            let wb = pos.color_bb[0] & pos.piece_bb[Piece::Bishop.index()];
+            let bb = pos.color_bb[1] & pos.piece_bb[Piece::Bishop.index()];
+            if wb.count_ones() == 1 && bb.count_ones() == 1 {
+                let ws = wb.trailing_zeros() as usize;
+                let bs = bb.trailing_zeros() as usize;
+                if ((ws & 7) + (ws >> 3)) % 2 != ((bs & 7) + (bs >> 3)) % 2 {
+                    seen_ocb += 1;
+                }
+            }
+            if pos.piece_bb[Piece::Rook.index()] != 0 {
+                seen_rook += 1;
+            }
+            if pos.piece_bb[Piece::Queen.index()] != 0 {
+                seen_queen += 1;
+            }
+            if (pos.piece_bb[Piece::Knight.index()]
+                | pos.piece_bb[Piece::Bishop.index()]
+                | pos.piece_bb[Piece::Rook.index()]
+                | pos.piece_bb[Piece::Queen.index()])
+                == 0
+            {
+                seen_kp += 1;
+            }
+        }
+        assert!(seen_ocb >= 10, "expected OCB endgames, saw {seen_ocb}");
+        assert!(seen_rook >= 40, "expected rook endgames, saw {seen_rook}");
+        assert!(seen_queen >= 20, "expected queen/fortress endgames, saw {seen_queen}");
+        assert!(seen_kp >= 5, "expected pure K+P endgames, saw {seen_kp}");
+
+        // EPD parser accepts 4-field EPD + opcodes and 6-field FEN, rejects illegal checks.
+        assert!(
+            parse_epd_position("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -; bm c5; ce 25;")
+                .is_some()
+        );
+        assert!(
+            parse_epd_position("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")
+                .is_some()
+        );
+        assert!(parse_epd_position("# comment line").is_none());
+        // Illegal: White to move with White queen already attacking Black king on e8.
+        assert!(parse_epd_position("4k3/8/8/8/8/8/4Q3/4K3 w - -").is_none());
+
+        let tmp = std::env::temp_dir().join("finn_datagen_book_epd_test.epd");
+        fs::write(
+            &tmp,
+            "# test book\n\
+             rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -; bm c5;\n\
+             4k3/8/8/8/8/8/4Q3/4K3 w - -\n\
+             r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\n",
+        )
+        .unwrap();
+        let loaded = load_book_epd(&tmp).expect("valid epd book should load");
+        assert_eq!(loaded.len(), 2);
+        fs::remove_file(&tmp).expect("cleanup book epd test file");
+    }
+
+    #[test]
+    fn max_save_cp_draw_thinning_and_nonquiet_cap_filters() {
+        let mut flat_ctr = 0u32;
+        // Skip ply < 2 regardless of cp.
+        assert!(!should_keep_quiet_sample(0, 0, 1_200, &mut flat_ctr));
+        assert!(!should_keep_quiet_sample(1, 15, 1_200, &mut flat_ctr));
+        assert_eq!(flat_ctr, 0);
+
+        // Mop-up boundary: |cp| <= max_save_cp kept, |cp| > max_save_cp filtered.
+        assert!(should_keep_quiet_sample(2, 1_200, 1_200, &mut flat_ctr));
+        assert!(!should_keep_quiet_sample(2, 1_201, 1_200, &mut flat_ctr));
+        assert!(!should_keep_quiet_sample(80, 1_500, 1_200, &mut flat_ctr));
+
+        // Pre-70 or |cp| > 25 is never thinned and does not advance flat_ctr.
+        assert!(should_keep_quiet_sample(69, 0, 1_200, &mut flat_ctr));
+        assert!(should_keep_quiet_sample(85, 26, 1_200, &mut flat_ctr));
+        assert_eq!(flat_ctr, 0);
+
+        // Late flat draws (ply >= 70 && |cp| <= 25) keep exact 1-in-3 cadence.
+        let mut kept = Vec::new();
+        for i in 0..9usize {
+            kept.push(should_keep_quiet_sample(70 + i, (i % 25) as i32, 1_200, &mut flat_ctr));
+        }
+        assert_eq!(
+            kept,
+            vec![true, false, false, true, false, false, true, false, false]
+        );
+        assert_eq!(flat_ctr, 9);
+
+        // Non-quiet cap helper: 0 = legacy uncapped, otherwise min(fast_nodes / 4, cap).
+        assert_eq!(nonquiet_node_budget(1_800, 1_000, 0), (1_000, 1_800));
+        assert_eq!(nonquiet_node_budget(1_800, 1_000, 1_200), (300, 450));
+        assert_eq!(nonquiet_node_budget(8_000, 4_000, 1_200), (800, 1_200));
+
+        // CLI parsing for all cured-curriculum flags.
+        let argv: Vec<String> = [
+            "--book-epd",
+            "/tmp/openings.epd",
+            "--nonquiet-cap-nodes",
+            "0",
+            "--endgame-seed-pct",
+            "12",
+            "--max-save-cp",
+            "950",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let cfg = parse_args_from(&argv).expect("new cli flags should parse");
+        assert_eq!(cfg.book_epd, Some(PathBuf::from("/tmp/openings.epd")));
+        assert_eq!(cfg.nonquiet_cap_nodes, 0);
+        assert_eq!(cfg.endgame_seed_pct, 12);
+        assert_eq!(cfg.max_save_cp, 950);
+    }
+
+    #[test]
+    fn oracle_bulk_npy_f32_i16_rows_byte_exact_parity() {
+        let tmp = std::env::temp_dir().join("finn_datagen_bulk_npy_row_parity");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).expect("clean prior bulk npy test dir");
+        }
+        fs::create_dir_all(&tmp).unwrap();
+
+        let f32_rows: Vec<[f32; POL_TOP_K]> = vec![
+            [0.0, -0.0, 1.0, -1.5, 0.125, 1e-38, 123_456.75, f32::MIN_POSITIVE],
+            [0.7, 0.15, 0.08, 0.04, 0.02, 0.005, 0.003, 0.002],
+            [-3.25, 42.5, 0.0, 1e12, -1e-12, 0.5, 0.25, 0.75],
+        ];
+        let f32_path = tmp.join("bulk_f32.npy");
+        write_npy_f32_rows(
+            &f32_path,
+            &format!("({}, {POL_TOP_K})", f32_rows.len()),
+            f32_rows.iter().map(|r| r.as_slice()),
+        )
+        .unwrap();
+
+        // Scalar reference oracle for f32 file (header + per-element to_le_bytes).
+        let mut ref_f32 = Vec::new();
+        write_npy_header(
+            &mut ref_f32,
+            "<f4",
+            &format!("({}, {POL_TOP_K})", f32_rows.len()),
+        )
+        .unwrap();
+        for row in &f32_rows {
+            for &v in row {
+                ref_f32.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(fs::read(&f32_path).unwrap(), ref_f32);
+
+        let i16_rows: Vec<[i16; POL_TOP_K]> = vec![
+            [i16::MIN, -1024, -1, 0, 1, 42, 4095, i16::MAX],
+            [10, 20, 30, 40, -50, -60, 70, -80],
+            [0; POL_TOP_K],
+        ];
+        let i16_path = tmp.join("bulk_i16.npy");
+        write_npy_i16_rows(
+            &i16_path,
+            &format!("({}, {POL_TOP_K})", i16_rows.len()),
+            i16_rows.iter().map(|r| r.as_slice()),
+        )
+        .unwrap();
+
+        let mut ref_i16 = Vec::new();
+        write_npy_header(
+            &mut ref_i16,
+            "<i2",
+            &format!("({}, {POL_TOP_K})", i16_rows.len()),
+        )
+        .unwrap();
+        for row in &i16_rows {
+            for &v in row {
+                ref_i16.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(fs::read(&i16_path).unwrap(), ref_i16);
+
+        // Edge case: empty iterator produces header-only valid NPY.
+        let empty_path = tmp.join("empty_f32.npy");
+        let empty_rows: Vec<&[f32]> = Vec::new();
+        write_npy_f32_rows(&empty_path, "(0, 3)", empty_rows.into_iter()).unwrap();
+        let mut ref_empty = Vec::new();
+        write_npy_header(&mut ref_empty, "<f4", "(0, 3)").unwrap();
+        assert_eq!(fs::read(&empty_path).unwrap(), ref_empty);
+
+        fs::remove_dir_all(&tmp).expect("cleanup bulk npy test dir");
     }
 }
