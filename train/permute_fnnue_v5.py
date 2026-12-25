@@ -14,14 +14,17 @@ import numpy as np
 
 from train.train_nnue import (
     EVAL_SCALE,
+    FC1_IN_V7,
     HEADER_LEN,
     KING_BUCKETS_V5,
     KING_BUCKETS_V6,
     L1_MAX,
     L2_SIZE_V5,
+    L2_SIZE_V7,
     L3_SIZE_V5,
     MAGIC_V5,
     MAGIC_V6,
+    MAGIC_V7,
     NUM_FEATURES_V5,
     NUM_FEATURES_V6,
     OUTPUT_BUCKETS,
@@ -43,17 +46,19 @@ def _bit_popcount_rows(bits_u64: np.ndarray) -> np.ndarray:
 
 
 def load_fnnue_v5(path: Path) -> dict[str, object]:
-    """Load and CRC-verify an FNNUE005 or FNNUE006 binary weight file."""
+    """Load and CRC-verify an FNNUE005, FNNUE006, or FNNUE007 binary weight file."""
     raw = path.read_bytes()
     if len(raw) < HEADER_LEN + 4:
         raise ValueError(f"{path}: file too short ({len(raw)} bytes)")
     magic, num_feats, l1, qa, qb, scale, buckets = struct.unpack("<8sIIHHHH", raw[:HEADER_LEN])
     if magic == MAGIC_V5:
-        is_v6 = False
+        has_psqt = False
+        is_v7 = False
         expected_feats = NUM_FEATURES_V5
         king_buckets = KING_BUCKETS_V5
-    elif magic == MAGIC_V6:
-        is_v6 = True
+    elif magic in (MAGIC_V6, MAGIC_V7):
+        has_psqt = True
+        is_v7 = magic == MAGIC_V7
         if num_feats == NUM_FEATURES_V6:
             expected_feats = NUM_FEATURES_V6
             king_buckets = KING_BUCKETS_V6
@@ -61,9 +66,11 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
             expected_feats = NUM_FEATURES_V5
             king_buckets = KING_BUCKETS_V5
         else:
-            raise ValueError(f"{path}: unsupported FNNUE006 num_feats={num_feats}")
+            raise ValueError(f"{path}: unsupported {magic!r} num_feats={num_feats}")
     else:
-        raise ValueError(f"{path}: expected {MAGIC_V5!r} or {MAGIC_V6!r}, got {magic!r}")
+        raise ValueError(
+            f"{path}: expected {MAGIC_V5!r}, {MAGIC_V6!r}, or {MAGIC_V7!r}, got {magic!r}"
+        )
     if (
         num_feats != expected_feats
         or l1 < 64
@@ -75,19 +82,21 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
         or buckets != OUTPUT_BUCKETS
     ):
         raise ValueError(
-            f"{path}: incompatible FNNUE005/006 parameters "
+            f"{path}: incompatible FNNUE005/006/007 parameters "
             f"(feats={num_feats}, l1={l1}, qa={qa}, qb={qb}, scale={scale}, buckets={buckets})"
         )
 
+    l2_size = L2_SIZE_V7 if is_v7 else L2_SIZE_V5
+    fc1_cols = FC1_IN_V7 if is_v7 else 32
     per_bucket = (
-        l1 * L2_SIZE_V5
-        + L2_SIZE_V5 * 4
-        + L3_SIZE_V5 * 32
+        l1 * l2_size
+        + l2_size * 4
+        + L3_SIZE_V5 * fc1_cols
         + L3_SIZE_V5 * 4
         + L3_SIZE_V5
         + 4
     )
-    psqt_bytes = expected_feats * OUTPUT_BUCKETS * 4 if is_v6 else 0
+    psqt_bytes = expected_feats * OUTPUT_BUCKETS * 4 if has_psqt else 0
     expected_len = HEADER_LEN + l1 * 2 + expected_feats * l1 * 2 + psqt_bytes + OUTPUT_BUCKETS * per_bucket + 4
     if len(raw) != expected_len:
         raise ValueError(f"{path}: invalid file size {len(raw)} != {expected_len}")
@@ -107,7 +116,7 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
     )
     off += expected_feats * l1 * 2
     psqt_weights: np.ndarray | None = None
-    if is_v6:
+    if has_psqt:
         psqt_weights = (
             np.frombuffer(raw, dtype="<i4", count=expected_feats * OUTPUT_BUCKETS, offset=off)
             .reshape(expected_feats, OUTPUT_BUCKETS)
@@ -117,14 +126,14 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
 
     fc0_list = []
     bucket_tails: list[bytes] = []
-    tail_len = L2_SIZE_V5 * 4 + L3_SIZE_V5 * 32 + L3_SIZE_V5 * 4 + L3_SIZE_V5 + 4
-    fc0_bytes = l1 * L2_SIZE_V5
+    tail_len = l2_size * 4 + L3_SIZE_V5 * fc1_cols + L3_SIZE_V5 * 4 + L3_SIZE_V5 + 4
+    fc0_bytes = l1 * l2_size
     for _ in range(OUTPUT_BUCKETS):
         fc0_b = (
             np.frombuffer(raw, dtype="<i1", count=fc0_bytes, offset=off)
-            .reshape(l1 // 4, L2_SIZE_V5, 4)
+            .reshape(l1 // 4, l2_size, 4)
             .transpose(0, 2, 1)
-            .reshape(l1, L2_SIZE_V5)
+            .reshape(l1, l2_size)
             .copy()
         )
         fc0_list.append(fc0_b)
@@ -137,6 +146,9 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
         "num_feats": expected_feats,
         "king_buckets": king_buckets,
         "l1": l1,
+        "l2_size": l2_size,
+        "fc1_cols": fc1_cols,
+        "l3_screlu": is_v7,
         "ft_biases": ft_biases,
         "ft_weights": ft_weights,
         "psqt_weights": psqt_weights,
@@ -146,10 +158,11 @@ def load_fnnue_v5(path: Path) -> dict[str, object]:
 
 
 def save_fnnue_v5(path: Path, state: dict[str, object]) -> None:
-    """Serialize FNNUE005/FNNUE006 arrays in NNZ-SIMD order with IEEE CRC32."""
+    """Serialize FNNUE005/FNNUE006/FNNUE007 arrays in NNZ-SIMD order with IEEE CRC32."""
     magic: bytes = state.get("magic", MAGIC_V5)  # type: ignore[assignment]
     num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
     l1 = int(state["l1"])  # type: ignore[arg-type]
+    l2_size = int(state.get("l2_size", L2_SIZE_V7 if magic == MAGIC_V7 else L2_SIZE_V5))  # type: ignore[arg-type]
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
     ft_weights: np.ndarray = state["ft_weights"]  # type: ignore[assignment]
     psqt_weights: np.ndarray | None = state.get("psqt_weights")  # type: ignore[assignment]
@@ -159,13 +172,13 @@ def save_fnnue_v5(path: Path, state: dict[str, object]) -> None:
     header = struct.pack(
         "<8sIIHHHH", magic, num_feats, l1, QA, Q_L_V5, EVAL_SCALE, OUTPUT_BUCKETS
     )
-    fc0_simd = fc0_weights.reshape(OUTPUT_BUCKETS, l1 // 4, 4, L2_SIZE_V5).transpose(0, 1, 3, 2)
+    fc0_simd = fc0_weights.reshape(OUTPUT_BUCKETS, l1 // 4, 4, l2_size).transpose(0, 1, 3, 2)
     parts: list[bytes] = [
         header,
         ft_biases.astype("<i2", copy=False).tobytes(order="C"),
         ft_weights.astype("<i2", copy=False).tobytes(order="C"),
     ]
-    if magic == MAGIC_V6:
+    if magic in (MAGIC_V6, MAGIC_V7):
         pw = psqt_weights if psqt_weights is not None else np.zeros((num_feats, OUTPUT_BUCKETS), dtype="<i4")
         parts.append(pw.astype("<i4", copy=False).tobytes(order="C"))
     for b in range(OUTPUT_BUCKETS):
@@ -186,9 +199,13 @@ def _eval_v5_exact_cp_features(
     ntm_feats: Sequence[int] | np.ndarray,
     bucket: int | None = None,
 ) -> int:
+    magic: bytes = state.get("magic", MAGIC_V5)  # type: ignore[assignment]
     num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
     king_buckets = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
     l1 = int(state["l1"])  # type: ignore[arg-type]
+    l2_size = int(state.get("l2_size", L2_SIZE_V7 if magic == MAGIC_V7 else L2_SIZE_V5))  # type: ignore[arg-type]
+    fc1_cols = int(state.get("fc1_cols", FC1_IN_V7 if l2_size == L2_SIZE_V7 else 32))  # type: ignore[arg-type]
+    l3_screlu = bool(state.get("l3_screlu", l2_size == L2_SIZE_V7))
     half = l1 // 2
     ft_biases: np.ndarray = state["ft_biases"]  # type: ignore[assignment]
     ft_weights: np.ndarray = state["ft_weights"]  # type: ignore[assignment]
@@ -216,14 +233,14 @@ def _eval_v5_exact_cp_features(
 
     tail = bucket_tails[int(bucket)]
     off = 0
-    fc0_b = np.frombuffer(tail, dtype="<i4", count=L2_SIZE_V5, offset=off).astype(np.int64)
-    off += L2_SIZE_V5 * 4
+    fc0_b = np.frombuffer(tail, dtype="<i4", count=l2_size, offset=off).astype(np.int64)
+    off += l2_size * 4
     fc1_w = (
-        np.frombuffer(tail, dtype="<i1", count=L3_SIZE_V5 * 32, offset=off)
-        .reshape(L3_SIZE_V5, 32)
+        np.frombuffer(tail, dtype="<i1", count=L3_SIZE_V5 * fc1_cols, offset=off)
+        .reshape(L3_SIZE_V5, fc1_cols)
         .astype(np.int32)
     )
-    off += L3_SIZE_V5 * 32
+    off += L3_SIZE_V5 * fc1_cols
     fc1_b = np.frombuffer(tail, dtype="<i4", count=L3_SIZE_V5, offset=off).astype(np.int32)
     off += L3_SIZE_V5 * 4
     fc2_w = np.frombuffer(tail, dtype="<i1", count=L3_SIZE_V5, offset=off).astype(np.int32)
@@ -237,13 +254,18 @@ def _eval_v5_exact_cp_features(
             continue
         acc0 += (seg[:, None] * fc0_weights[int(bucket), c * 4 : (c + 1) * 4, :].astype(np.int64)).sum(axis=0)
 
-    skip = int(acc0[15])
-    h1 = np.zeros(32, dtype=np.int32)
-    t = np.clip((acc0[:15].astype(np.int32) + 32) >> 6, 0, Q_ACT_V5)
-    h1[:15] = t
-    h1[15:30] = (t * t + Q_ACT_V5 // 2) // Q_ACT_V5
+    l2_hidden = l2_size - 1
+    skip = int(acc0[l2_hidden])
+    h1 = np.zeros(fc1_cols, dtype=np.int32)
+    t = np.clip((acc0[:l2_hidden].astype(np.int32) + 32) >> 6, 0, Q_ACT_V5)
+    h1[:l2_hidden] = t
+    if l2_size == L2_SIZE_V7:
+        h1[32:63] = (t * t + Q_ACT_V5 // 2) // Q_ACT_V5
+    else:
+        h1[15:30] = (t * t + Q_ACT_V5 // 2) // Q_ACT_V5
     acc1 = fc1_b + (fc1_w @ h1)
-    h2 = np.clip((acc1 + 32) >> 6, 0, Q_ACT_V5)
+    t2 = np.clip((acc1 + 32) >> 6, 0, Q_ACT_V5)
+    h2 = (t2 * t2 + Q_ACT_V5 // 2) // Q_ACT_V5 if l3_screlu else t2
     fc2 = fc2_b + int((fc2_w * h2).sum())
 
     total = fc2 + skip
@@ -776,15 +798,18 @@ def permute_fnnue_v5_file(
     *,
     position_paths: Sequence[Path] = (),
     npy_dir: Path | None = None,
-    max_positions: int = 65536,
+    max_positions: int = 200000,
     verify_fens: int = 64,
     seed: int = 42,
 ) -> dict[str, float | int]:
-    """Losslessly permute FNNUE005 FT neuron pairs to maximize all-zero 4-byte SIMD chunks."""
+    """Losslessly permute FNNUE005/006/007 FT neuron pairs to maximize all-zero 4-byte SIMD chunks."""
     state = load_fnnue_v5(input_path)
     l1 = int(state["l1"])  # type: ignore[arg-type]
     num_feats = int(state.get("num_feats", NUM_FEATURES_V5))  # type: ignore[arg-type]
     king_buckets = int(state.get("king_buckets", KING_BUCKETS_V5))  # type: ignore[arg-type]
+    l2_size = int(state.get("l2_size", L2_SIZE_V5))  # type: ignore[arg-type]
+    fc1_cols = int(state.get("fc1_cols", FC1_IN_V7 if l2_size == L2_SIZE_V7 else 32))  # type: ignore[arg-type]
+    l3_screlu = bool(state.get("l3_screlu", l2_size == L2_SIZE_V7))
     half = l1 // 2
 
     all_inputs = list(position_paths)
@@ -832,6 +857,9 @@ def permute_fnnue_v5_file(
         "num_feats": num_feats,
         "king_buckets": king_buckets,
         "l1": l1,
+        "l2_size": l2_size,
+        "fc1_cols": fc1_cols,
+        "l3_screlu": l3_screlu,
         "ft_biases": state["ft_biases"][full_perm].copy(),  # type: ignore[index]
         "ft_weights": state["ft_weights"][:, full_perm].copy(),  # type: ignore[index]
         "psqt_weights": psqt_w.copy() if psqt_w is not None else None,
@@ -878,7 +906,7 @@ def permute_fnnue_v5_file(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Losslessly permute FNNUE005 FT neurons for sparse SIMD skipping.")
+    ap = argparse.ArgumentParser(description="Losslessly permute FNNUE005/006/007 FT neurons for sparse SIMD skipping.")
     ap.add_argument("--input", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument(
@@ -894,7 +922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=(),
         help="Input .npy shard dir/files, .npz shards, .jsonl, or FEN text files",
     )
-    ap.add_argument("--max-positions", type=int, default=65536)
+    ap.add_argument("--max-positions", type=int, default=200000)
     ap.add_argument("--verify-fens", type=int, default=64)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
