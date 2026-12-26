@@ -1423,6 +1423,38 @@ class DeepThreatNnue(nn.Module):
             )
         _foreach_zero_rows_(pad_rows)
 
+    def _accumulate_pair_cuda_csr(
+        self,
+        stm_pad: Tensor,
+        ntm_pad: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+        """Fold virtual factorizers into effective tables and run padding-free CSR EmbeddingBag.
+
+        Eliminates CUDA backward atomicAdd contention on padding_idx and the 12-row threat
+        factorizer table while preserving mathematically identical forward outputs and gradients.
+        """
+        both = torch.cat((stm_pad, ntm_pad), dim=0)
+        mask = both < self.num_features
+        flat_idx = both[mask]
+        lens = mask.sum(dim=1, dtype=torch.int32)
+        offs = torch.zeros(both.shape[0], dtype=torch.int32, device=both.device)
+        if both.shape[0] > 1:
+            offs[1:] = lens[:-1].cumsum(0)
+        eff_ft = self._effective_ft_table(dtype=torch.bfloat16 if self.bf16_ft else None)
+        acc_both = F.embedding_bag(flat_idx, eff_ft, offsets=offs, mode="sum")
+        if self.bf16_ft:
+            acc_both = acc_both.float()
+        acc_both = acc_both + self.ft_bias
+        acc_stm, acc_ntm = acc_both.chunk(2, dim=0)
+        if self.use_psqt and self.psqt is not None:
+            eff_p = self._effective_psqt_table()
+            assert eff_p is not None
+            p_both = F.embedding_bag(flat_idx, eff_p, offsets=offs, mode="sum")
+            psqt_stm, psqt_ntm = p_both.chunk(2, dim=0)
+        else:
+            psqt_stm, psqt_ntm = None, None
+        return acc_stm, acc_ntm, psqt_stm, psqt_ntm
+
     def forward_padded_with_act(
         self,
         stm_pad: Tensor,
@@ -1431,18 +1463,21 @@ class DeepThreatNnue(nn.Module):
         *,
         use_bf16: bool = False,
     ) -> tuple[Tensor, Tensor]:
-        both_pad = torch.cat((stm_pad, ntm_pad), dim=0) if stm_pad.shape[1] == ntm_pad.shape[1] else None
-        both_virtual = (
-            self._virtual_indices(both_pad)
-            if (both_pad is not None and self.use_factorizer)
-            else None
-        )
-        acc_stm, acc_ntm = self._accumulate_pair_padded(
-            stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
-        )
-        psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(
-            stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
-        )
+        if stm_pad.is_cuda and stm_pad.shape[1] == ntm_pad.shape[1]:
+            acc_stm, acc_ntm, psqt_stm, psqt_ntm = self._accumulate_pair_cuda_csr(stm_pad, ntm_pad)
+        else:
+            both_pad = torch.cat((stm_pad, ntm_pad), dim=0) if stm_pad.shape[1] == ntm_pad.shape[1] else None
+            both_virtual = (
+                self._virtual_indices(both_pad)
+                if (both_pad is not None and self.use_factorizer)
+                else None
+            )
+            acc_stm, acc_ntm = self._accumulate_pair_padded(
+                stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
+            )
+            psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(
+                stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
+            )
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
@@ -1466,18 +1501,21 @@ class DeepThreatNnue(nn.Module):
         *,
         use_bf16: bool = False,
     ) -> Tensor:
-        both_pad = torch.cat((stm_pad, ntm_pad), dim=0) if stm_pad.shape[1] == ntm_pad.shape[1] else None
-        both_virtual = (
-            self._virtual_indices(both_pad)
-            if (both_pad is not None and self.use_factorizer)
-            else None
-        )
-        acc_stm, acc_ntm = self._accumulate_pair_padded(
-            stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
-        )
-        psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(
-            stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
-        )
+        if stm_pad.is_cuda and stm_pad.shape[1] == ntm_pad.shape[1]:
+            acc_stm, acc_ntm, psqt_stm, psqt_ntm = self._accumulate_pair_cuda_csr(stm_pad, ntm_pad)
+        else:
+            both_pad = torch.cat((stm_pad, ntm_pad), dim=0) if stm_pad.shape[1] == ntm_pad.shape[1] else None
+            both_virtual = (
+                self._virtual_indices(both_pad)
+                if (both_pad is not None and self.use_factorizer)
+                else None
+            )
+            acc_stm, acc_ntm = self._accumulate_pair_padded(
+                stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
+            )
+            psqt_stm, psqt_ntm = self._accumulate_psqt_pair_padded(
+                stm_pad, ntm_pad, both_pad=both_pad, both_virtual=both_virtual
+            )
         if buckets is None:
             piece_counts = (stm_pad < self.ps_limit).sum(dim=1)
             buckets = torch.clamp((piece_counts - 2) // 4, 0, self.num_buckets - 1)
